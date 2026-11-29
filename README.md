@@ -4,9 +4,11 @@
 
 ## 한국어
 
-**세 줄 요약:** 기존 오토EQ보다 보정 로직을 개선했고 거기에 개인화+취향 조정 기능도 추가함<br>
-추가로 유저가 원하면 직접 타겟을 수정하는 것도 가능<br>
-EqualizerAPO 등 PEQ 적용 가능한 프로그램이 필요
+### 세 줄 요약
+
+1. 기존 오토EQ보다 보정 로직을 개선했고 거기에 개인화+취향 조정 기능도 추가함
+2. 추가로 유저가 원하면 직접 타겟을 수정하는 것도 가능
+3. 필터값을 내보내는 프로그램이라 EqualizerAPO 등 PEQ 적용 가능한 프로그램이 필요
 
 ### 기존 EQ 툴들의 문제점
 
@@ -82,9 +84,11 @@ Special thanks to Dr. Sean Olive and Squiglink
 
 ## English
 
-**TL;DR:** Improved correction logic over existing AutoEQ tools, plus personalization and preference tuning.<br>
-You can also edit the target yourself if you want.<br>
-Requires a program that can apply PEQ, such as EqualizerAPO.
+### TL;DR
+
+1. Improved correction logic over existing AutoEQ tools, plus personalization and preference tuning
+2. You can also edit the target yourself if you want
+3. It exports filter values, so you need a program that can apply PEQ, such as EqualizerAPO
 
 ### Problems with existing EQ tools
 
