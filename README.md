@@ -26,7 +26,7 @@
 2. 좌우 편차 보정 가능
 3. 사인 스윕 재생(4k~13k)을 통해 실제 피크 발생 위치를 조정(만약 위치가 다를 시 보정 위치를 옮기고, 필요 이상으로 깎인 곳은 되돌릴 수 있음)
 4. 션 올리브의 2025 하만 타겟 연구로 나온 프리셋을 바탕으로 타겟에 원하는 양념 가능(저음이나 고음을 범위 내에서 더 늘리거나 줄이거나)
-5. ★ 개인 맞춤 과정을 통한 보정 필터의 커스텀. 더욱이 단순 크기 비교로 A/B 테스트를 훨씬 더 쉽게 수행 가능. 정확히는 표준 두상(5128)에서 같은 크기로 들리도록 맞춘 1k와 고역대(6k, 8k...)의 좁은 대역 노이즈를 번갈아 틀고, 둘의 크기를 비교해서 그 결과를 바탕으로 보정 필터를 맞춰 수정함. 이로 인해 5128에서 나타나는 고역대의 과장을 실제적으로 보정 가능.★
+5. ★ 개인 맞춤 과정을 통한 보정 필터의 커스텀. 더욱이 단순 크기 비교로 A/B 테스트를 훨씬 더 쉽게 수행 가능. 정확히는 표준 두상(5128)에서 같은 크기로 들리도록 맞춘 1k와 고역대(6k, 8k...)의 좁은 대역 노이즈를 번갈아 틀고, 둘의 크기를 비교해서 그 결과를 바탕으로 보정 필터를 수정함. 이로 인해 5128에서 나타나는 고역대의 과장 등을 실제적으로 보정 가능.★
 6. 유저가 마우스로 타겟을 직접 수정할 수도 있음
 
 ### 기본 사용법 (간략하게)
@@ -106,7 +106,7 @@ Special thanks to Dr. Sean Olive and Squiglink
 2. Left/right imbalance correction
 3. Sine sweep playback (4k–13k) to locate where peaks actually occur in your ear (if the position differs, the correction is moved there, and places cut more than needed can be restored)
 4. Season the target with presets from Dr. Sean Olive's 2025 Harman target research (more or less bass/treble within the studied range)
-5. ★ Customized correction filters through a personalization process — and A/B testing is much easier because it is a simple loudness comparison. Specifically, it alternates narrow-band noise at 1 kHz and at high frequencies (6k, 8k, …), level-matched to sound equally loud on a standard head (B&K 5128), and adjusts the correction filters based on which one you hear as louder. This effectively corrects the treble exaggeration seen on the 5128.★
+5. ★ Customized correction filters through a personalization process — and A/B testing is much easier because it is a simple loudness comparison. Specifically, it alternates narrow-band noise at 1 kHz and at high frequencies (6k, 8k, …), level-matched to sound equally loud on a standard head (B&K 5128), and adjusts the correction filters based on which one you hear as louder. This effectively corrects things like the treble exaggeration seen on the 5128.★
 6. You can edit the target directly with the mouse
 
 ### Basic usage (short)
