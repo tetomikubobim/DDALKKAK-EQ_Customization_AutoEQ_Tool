@@ -257,7 +257,7 @@ def page_overview(app, w):
     w.tabs.setCurrentIndex(0)
     pump(app)
     R = lambda x: widget_rect(x, w)
-    return annotate(grab(w), "딸칵EQ 화면 구성", "왼쪽 단계를 ① → ④ 순서로 따라가면 EQ 가 완성돼요", [
+    return annotate(grab(w), "딸깍EQ 화면 구성", "왼쪽 단계를 ① → ④ 순서로 따라가면 EQ 가 완성돼요", [
         (R(w.nav), "단계", "① 기기 보정 → ② 개인화 → ③ 취향 → ④ 내보내기. 순서대로 하는 걸 추천하지만 "
                           "언제든 돌아가서 고칠 수 있어요."),
         (union(R(w.profile_cb), R(w.btn_save), R(w.btn_more)), "프로필",

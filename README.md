@@ -1,4 +1,4 @@
-# DDALKKAK EQ - 딸칵EQ
+# DDALKKAK EQ - 딸깍EQ
 
 [한국어](#한국어) · [English](#english) · [Releases](https://github.com/tetomikubobim/DDALKKAK-EQ_Customization_AutoEQ_Tool/releases)
 
@@ -20,7 +20,7 @@
 
 → 이는 본래 유저가 사인 스윕 같은 것을 돌려 가며 직접 보정해야 하지만, 그 부분을 보다 쉽게, 그리고 더 정확하게 만듦
 
-### 딸칵EQ의 차별점
+### 딸깍EQ의 차별점
 
 1. Squiglink의 AutoEQ와 달리 기본 상태로도 뾰족한 딥이나 롤오프 등에 대한 과보정을 방지
 2. 좌우 편차 보정 가능

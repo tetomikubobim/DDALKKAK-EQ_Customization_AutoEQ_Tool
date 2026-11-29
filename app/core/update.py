@@ -312,7 +312,7 @@ def run_apply_mode(argv: list[str]) -> int:
         if os.name == "nt":
             import ctypes
             ctypes.windll.user32.MessageBoxW(None, msg + f"\n\n원래 버전은 그대로예요. 릴리스 페이지에서 직접 받아 주세요:\n{RELEASES_PAGE}",
-                                             "딸칵EQ 업데이트", 0x10)   # type: ignore[attr-defined]
+                                             "딸깍EQ 업데이트", 0x10)   # type: ignore[attr-defined]
         return 1
 
 

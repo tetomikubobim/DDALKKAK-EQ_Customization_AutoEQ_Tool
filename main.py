@@ -1,4 +1,4 @@
-"""DDALKKAK EQ - 딸칵EQ 실행 파일."""
+"""DDALKKAK EQ - 딸깍EQ 실행 파일."""
 import faulthandler
 import os
 import sys
@@ -29,7 +29,7 @@ def main():
         with open(log, "a", encoding="utf-8") as f:
             f.write(text + "\n")
         try:
-            QMessageBox.critical(None, "딸칵EQ 오류",
+            QMessageBox.critical(None, "딸깍EQ 오류",
                                  f"{et.__name__}: {ev}\n\n자세한 내용: {log}\n이 파일 내용을 보내 주면 원인을 찾을 수 있어요.")
         except Exception:  # noqa: BLE001
             pass
