@@ -16,11 +16,11 @@ EqualizerAPO 등 PEQ 적용 가능한 프로그램이 필요
 4. 원하는 타겟을 선택하는 것만 되고 거기서 더 양념을 치는 게 귀찮음
 5. 내 귀에서의 플랫과 타겟을 만든 HATS에서의 플랫이 다름 → 더욱이 보통 음악 하나를 틀고 EQ 전과 후를 비교하다 보니 명확한 A/B가 어려움
 
-→ 이는 본래 유저가 사인 스윕 같은 것을 돌려 가며 알아서 보정해야 하는 부분이지만, 그 부분을 보다 쉽게, 그리고 더 정확하게 만듦
+→ 이는 본래 유저가 사인 스윕 같은 것을 돌려 가며 직접 보정해야 하지만, 그 부분을 보다 쉽게, 그리고 더 정확하게 만듦
 
 ### 딸칵EQ의 차별점
 
-1. Squiglink의 AutoEQ와 달리 기본 상태로도 딥에 대한 과보정을 막음
+1. Squiglink의 AutoEQ와 달리 기본 상태로도 딥에 대한 과보정을 방지
 2. 좌우 편차 보정 가능
 3. 사인 스윕 재생(4k~13k)을 통해 실제 피크 발생 위치를 조정(만약 위치가 다를 시 보정 위치를 옮기고, 필요 이상으로 깎인 곳은 되돌릴 수 있음)
 4. 션 올리브의 2025 하만 타겟 연구로 나온 프리셋을 바탕으로 타겟에 원하는 양념 가능(저음이나 고음을 범위 내에서 더 늘리거나 줄이거나)
@@ -30,7 +30,7 @@ EqualizerAPO 등 PEQ 적용 가능한 프로그램이 필요
 ### 기본 사용법 (간략하게)
 
 0. Releases에서 zip을 받아 압축을 풀고 DDALKKAK_EQ.exe 실행
-1. 원하는 타겟을 고른 다음(기본으로 되어 있는 타겟 그대로 두는 거 추천) 프로그램 내에서 squig.link를 검색하거나 측정 파일(.txt 또는 .csv)을 직접 첨부해서 리시버의 측정치를 업로드 → 자동 보정 적용
+1. 원하는 타겟을 고른 다음(기본으로 되어 있는 타겟 그대로 두는 거 추천) 프로그램 내에서 squig.link 라이브러리를 검색하거나 측정 파일(.txt 또는 .csv)을 직접 첨부해서 리시버의 측정치를 업로드 → 자동 보정 적용
 2. (선택 과정) 착용 상태 확인과 사인 스윕으로 고역 피크 위치를 확인, 좌우 채널의 보정도 가능
 3. 좁은 대역의 노이즈 크기 비교 A/B 테스트를 통한 고역대, 초고역대의 개인화
 4. 실제 음원이나 내장 합성음의 A/B 테스트를 통해 저역과 고역의 취향 보정
@@ -108,7 +108,7 @@ Requires a program that can apply PEQ, such as EqualizerAPO.
 ### Basic usage (short)
 
 0. Download the zip from Releases, extract it, and run DDALKKAK_EQ.exe
-1. Pick a target (keeping the default is recommended), then search squig.link inside the app or attach a measurement file (.txt or .csv) to load your headphone/IEM measurement → automatic correction is applied
+1. Pick a target (keeping the default is recommended), then search the squig.link library inside the app or attach a measurement file (.txt or .csv) to load your headphone/IEM measurement → automatic correction is applied
 2. (Optional) Check the fit/seal and find treble peak positions with the sine sweep; left/right channel balance can also be corrected
 3. Personalize the treble and upper treble with narrow-band noise loudness A/B tests
 4. Tune bass and treble to taste with A/B tests on real music or the built-in synthetic mix
