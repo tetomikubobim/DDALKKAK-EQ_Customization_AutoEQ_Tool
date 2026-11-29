@@ -1,5 +1,158 @@
 # DDALKKAK EQ - 딸칵EQ
 
+[한국어](#한국어) · [English](#english) · [Releases](https://github.com/tetomikubobim/DDALKKAK-EQ_Customization_AutoEQ_Tool/releases)
+
+## 한국어
+
+**세 줄 요약:** 기존 오토EQ보다 보정 로직을 보다 개선했고 거기에 개인화+취향 조정 기능도 추가함<br>
+추가로 유저가 원하면 직접 타겟을 수정하는 것도 가능<br>
+EqualizerAPO 등 PEQ 적용 가능한 프로그램이 필요
+
+### 기존 EQ 툴들의 문제점
+
+1. 타겟에 따른 과보정(건드리는 주파수 대역을 넓게 잡거나, 딥을 필요 이상으로 메꾸려 하거나) → 필요 이상으로 더 깎이는 초고역이나 과해지는 저음 등의 문제 발생
+2. 중고역대 이상에서의 좌우 편차 미보정
+3. HATS와 내 귀에서 나타나는 공진 위치가 다름
+4. 원하는 타겟을 선택하는 것만 되고 거기서 더 양념을 치는 게 귀찮음
+5. 내 귀에서의 플랫과 타겟을 만든 HATS에서의 플랫이 다름 → 더욱이 보통 음악 하나를 틀고 EQ 전과 후를 비교하다 보니 명확한 A/B가 어려움
+
+→ 이는 본래 유저가 사인 스윕 같은 것을 돌려 가며 알아서 보정해야 하는 부분이지만, 그 부분을 보다 쉽게, 그리고 더 정확하게 만듦
+
+### 딸칵EQ의 차별점
+
+1. Squiglink의 AutoEQ와 달리 기본 상태로도 딥에 대한 과보정을 막음
+2. 좌우 편차 보정 가능
+3. 사인 스윕 재생(4k~13k)을 통해 실제 피크 발생 위치를 조정(만약 위치가 다를 시 보정 위치를 옮기고, 필요 이상으로 깎인 곳은 되돌릴 수 있음)
+4. 션 올리브의 2025 하만 타겟 연구로 나온 프리셋을 바탕으로 타겟에 원하는 양념 가능(저음이나 고음을 범위 내에서 더 늘리거나 줄이거나)
+5. ★ 개인 맞춤 과정을 통한 보정 필터의 커스텀. 더욱이 단순 크기 비교로 A/B 테스트를 훨씬 더 쉽게 수행 가능. 정확히는 표준 두상(5128)에서 같은 크기로 들리도록 맞춘 1k와 고역대(6k, 8k...)의 좁은 대역 노이즈를 번갈아 틀고, 둘의 크기를 비교해서 그 결과를 바탕으로 보정 필터를 맞춰 수정함. 이로 인해 5128에서 나타나는 고역대의 과장을 실제적으로 보정 가능.★
+6. 유저가 마우스로 타겟을 직접 수정할 수도 있음
+
+### 기본 사용법 (간략하게)
+
+0. Releases에서 zip을 받아 압축을 풀고 DDALKKAK_EQ.exe 실행
+1. 원하는 타겟을 고른 다음(기본으로 되어 있는 타겟 그대로 두는 거 추천) 프로그램 내에서 squig.link를 검색하거나 측정 파일(.txt 또는 .csv)을 직접 첨부해서 리시버의 측정치를 업로드 → 자동 보정 적용
+2. (선택 과정) 착용 상태 확인과 사인 스윕으로 고역 피크 위치를 확인, 좌우 채널의 보정도 가능
+3. 좁은 대역의 노이즈 크기 비교 A/B 테스트를 통한 고역대, 초고역대의 개인화
+4. 실제 음원이나 내장 합성음의 A/B 테스트를 통해 저역과 고역의 취향 보정
+5. 필터 파일(.txt)을 내보내서 EqualizerAPO 등에 적용
+
+### 가이드 이미지
+
+![화면 구성](docs/guide/01_화면구성.png)
+![기기 보정](docs/guide/02_기기보정.png)
+![Squiglink 검색](docs/guide/03_Squiglink검색.png)
+![타겟 다듬기](docs/guide/04_타겟다듬기.png)
+![개인화](docs/guide/05_개인화.png)
+![취향](docs/guide/06_취향.png)
+![내보내기](docs/guide/07_내보내기.png)
+
+### 타겟
+
+| 타겟 | 정의 (5128 DF 대비) | 평균 대비 |
+|---|---|---|
+| Harman 2025 MoA Average (청취자 36명 평균) | 저음 +5.6 / 고음 -1.8 | — |
+| C1 저음 조금 적게·고음 조금 어둡게 (36%) | 저음 +4.2 / 고음 -3.4 | -1.4 / -1.6 |
+| C2 저음 적게·고음 밝게 (31%) | 저음 +2.0 / 고음 0 | -3.6 / +1.8 |
+| C3 저음 많이·고음 밝게 (16.5%) | 저음 +8.6 / 고음 0 | +3.0 / +1.8 |
+| C4 저음 많이·고음 어둡게 (16.5%) | 저음 +9.0 / 고음 -4.8 | +3.4 / -3.0 |
+| 5128 DF | DF + 틸트 -1 dB/oct (Warm DF, 조절 가능) | — |
+
+- 기본 타겟: 이어폰 = Harman 2025 MoA Average, 헤드폰 = 5128 DF(틸트 -1)
+- 그래프의 회색 띠 = 연구에서 청취자들이 고른 범위 (저음 +2~+9 / 고음 -5~+2, 참고용)
+- GRAS·711 장비는 Harman IE 2019v2 / OE 2018 타겟
+
+### 알아 둘 점
+
+- Harman 2025 연구는 **이어폰** 대상이라 헤드폰에서 MoA·C1~C4는 참고용
+- 측정치와 타겟은 같은 측정 장비 기준이어야 함 (5128 측정엔 5128 타겟)
+- MP3는 16kHz 위가 잘려 있어 초고역 비교엔 내장 신호 추천
+- 처음 실행 때 SmartScreen 경고가 뜨면 '추가 정보' → '실행'
+- 새 버전은 프로그램 위쪽 '업데이트 확인' 버튼으로 받음 (프로필·설정은 그대로)
+- 자세한 동작 설명: 맨 아래 [상세 설명](#상세-설명-한국어)
+
+### 라이선스
+
+- 코드: [MIT](LICENSE)
+- 함께 배포하는 오픈소스(Qt/PySide6 LGPL 등) 고지와 데이터 출처: [release/라이선스_고지.txt](release/라이선스_고지.txt), [release/읽어주세요.txt](release/읽어주세요.txt)
+- Harman·Squiglink·EqualizerAPO와 관련 없는 개인 프로젝트
+
+Special thanks to Dr. Sean Olive and Squiglink
+
+---
+
+## English
+
+**TL;DR:** Improved correction logic over existing AutoEQ tools, plus personalization and preference tuning.<br>
+You can also edit the target yourself if you want.<br>
+Requires a program that can apply PEQ, such as EqualizerAPO.
+
+### Problems with existing EQ tools
+
+1. Over-correction toward the target (touching too wide a frequency range, or filling dips more than needed) → over-cut upper treble, exaggerated bass, etc.
+2. Left/right channel imbalance above the upper midrange is not corrected
+3. Resonance positions differ between the HATS and your own ear
+4. You can only pick a target; adding your own seasoning on top is a hassle
+5. "Flat" at your ear differs from "flat" at the HATS the target was made on → and comparing before/after EQ with a single song makes a clear A/B difficult
+
+→ Normally users have to fix this themselves by running sine sweeps and so on; DDALKKAK EQ makes it easier and more accurate.
+
+### What makes DDALKKAK EQ different
+
+1. Unlike Squiglink's AutoEQ, it prevents over-correction of dips even with default settings
+2. Left/right imbalance correction
+3. Sine sweep playback (4k–13k) to locate where peaks actually occur in your ear (if the position differs, the correction is moved there, and places cut more than needed can be restored)
+4. Season the target with presets from Dr. Sean Olive's 2025 Harman target research (more or less bass/treble within the studied range)
+5. ★ Customized correction filters through a personalization process — and A/B testing is much easier because it is a simple loudness comparison. Specifically, it alternates narrow-band noise at 1 kHz and at high frequencies (6k, 8k, …), level-matched to sound equally loud on a standard head (B&K 5128), and adjusts the correction filters based on which one you hear as louder. This effectively corrects the treble exaggeration seen on the 5128.★
+6. You can edit the target directly with the mouse
+
+### Basic usage (short)
+
+0. Download the zip from Releases, extract it, and run DDALKKAK_EQ.exe
+1. Pick a target (keeping the default is recommended), then search squig.link inside the app or attach a measurement file (.txt or .csv) to load your headphone/IEM measurement → automatic correction is applied
+2. (Optional) Check the fit/seal and find treble peak positions with the sine sweep; left/right channel balance can also be corrected
+3. Personalize the treble and upper treble with narrow-band noise loudness A/B tests
+4. Tune bass and treble to taste with A/B tests on real music or the built-in synthetic mix
+5. Export the filter file (.txt) and apply it in EqualizerAPO or similar
+
+### Targets
+
+| Target | Definition (relative to 5128 DF) | Relative to average |
+|---|---|---|
+| Harman 2025 MoA Average (mean of 36 listeners) | Bass +5.6 / Treble -1.8 | — |
+| C1 slightly less bass · slightly darker treble (36%) | Bass +4.2 / Treble -3.4 | -1.4 / -1.6 |
+| C2 less bass · brighter treble (31%) | Bass +2.0 / Treble 0 | -3.6 / +1.8 |
+| C3 more bass · brighter treble (16.5%) | Bass +8.6 / Treble 0 | +3.0 / +1.8 |
+| C4 more bass · darker treble (16.5%) | Bass +9.0 / Treble -4.8 | +3.4 / -3.0 |
+| 5128 DF | DF + tilt -1 dB/oct (Warm DF, adjustable) | — |
+
+- Default target: IEMs = Harman 2025 MoA Average, headphones = 5128 DF (tilt -1)
+- The gray band on the graph = the range listeners chose in the study (bass +2 to +9 / treble -5 to +2, for reference)
+- GRAS and 711 rigs use the Harman IE 2019v2 / OE 2018 targets
+
+### Good to know
+
+- The Harman 2025 study covered **in-ear** headphones only, so MoA/C1–C4 are for reference on over-ear headphones
+- The measurement and the target must be from the same rig (5128 measurement → 5128 target)
+- MP3 cuts everything above 16 kHz, so use the built-in signals for upper-treble comparisons
+- If Windows SmartScreen warns on first launch: "More info" → "Run anyway"
+- Get new versions with the "업데이트 확인" (Check for updates) button at the top of the app (profiles and settings are kept)
+- The UI is in Korean. Detailed technical notes (Korean): [상세 설명](#상세-설명-한국어) at the bottom
+
+### License
+
+- Code: [MIT](LICENSE)
+- Notices for bundled open-source components (Qt/PySide6 LGPL, etc.) and data sources: [release/라이선스_고지.txt](release/라이선스_고지.txt), [release/읽어주세요.txt](release/읽어주세요.txt)
+- A personal project, not affiliated with Harman, Squiglink, or EqualizerAPO
+
+Special thanks to Dr. Sean Olive and Squiglink
+
+---
+
+## 상세 설명 (한국어)
+
+<details>
+<summary>▶ 눌러서 펼치기 — 보정 구조·개인화·업데이트·빌드 등 자세한 동작 설명</summary>
+
 내 귀 맞춤 EQ
 
 측정치로 기기를 타겟에 맞추고(1), 대역 노이즈 크기 비교로 내 귀의 고역 차이를 잡고(2),
@@ -196,3 +349,5 @@ python tests\test_update.py    # 업데이트: 버전 비교·릴리스 고르�
 - 이 프로그램의 코드: [MIT](LICENSE)
 - 함께 묶는 오픈소스(Qt/PySide6 LGPL 등)와 데이터 출처: `release\라이선스_고지.txt`, `release\읽어주세요.txt`, `release\licenses\`
 - Harman·Squiglink·EqualizerAPO·AutoEQ 와 관련 없는 개인 프로젝트
+
+</details>
