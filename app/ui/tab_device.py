@@ -1,0 +1,894 @@
+"""
+1단계: EQ 화면 (Squiglink 이퀄라이저 배치를 따름)
+
+왼쪽: 기기 · 업로드 · 파라메트릭 EQ 표 · AutoEQ 설정 · EQ 미리 듣기
+오른쪽: 그래프 · 뉴트럴/선호도 타겟 버튼 · 선호도 조정(틸트·저음·고음·이어 게인)
+"""
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QComboBox, QPushButton, QLabel,
+                               QFileDialog, QSpinBox, QDoubleSpinBox, QMessageBox, QApplication, QCheckBox,
+                               QScrollArea, QGroupBox, QButtonGroup, QSplitter)
+
+from ..core import paths
+from ..core.export import equalizer_apo_text
+from ..core.filters import preamp_for
+from ..core.fr import GRID, align_to, read_fr_file
+from ..core.profile import safe_filename
+from ..core.targets import RIGS, KINDS, KIND_LABELS, TILT_RANGE
+from ..core.fitting import AUTOEQ_SAFE_HI
+from .common import FRPlot, heading, hint
+from . import theme
+from .theme import role
+
+import numpy as np
+
+
+def _hz_text(f: float) -> str:
+    return f"{f / 1000:.2f}k Hz".replace(".00k", "k") if f >= 1000 else f"{f:.0f} Hz"
+
+MEAS_COLORS = ("#1f6fd1", "#e0533d", "#2a9d55", "#8e44ad")
+
+
+def channel_label(name: str, i: int) -> str:
+    """파일 이름에서 L/R 짐작 (못 하면 1번·2번)."""
+    import re
+    stem = Path(name).stem
+    if re.search(r"(^|[^A-Za-z])(L|Left|left|LEFT)([^A-Za-z]|$)", stem):
+        return f"L ({Path(name).name})"
+    if re.search(r"(^|[^A-Za-z])(R|Right|right|RIGHT)([^A-Za-z]|$)", stem):
+        return f"R ({Path(name).name})"
+    return f"{i + 1}번 ({Path(name).name})"
+
+
+def ask_meas_pick_dialog(parent, names: list[str], chans, target, mismatch: float | None) -> int | None:
+    """
+    좌우 측정을 그래프로 보여주고 '평균 / L 만 / R 만' 고르기. 반환: -1 = 평균, i = i 번째, None = 닫음(평균).
+    """
+    from PySide6.QtWidgets import QDialog
+    import numpy as np
+    from ..core.fr import average_channels
+    dlg = QDialog(parent)
+    dlg.setWindowTitle("보정에 쓸 측정 고르기")
+    dlg.resize(820, 560)
+    lay = QVBoxLayout(dlg)
+    lay.addWidget(heading("좌우 측정이 어떻게 다른지 보고, 보정에 쓸 측정을 골라 주세요"))
+    avg = average_channels(chans)
+    ref = target if target is not None else avg
+    plot = FRPlot(y_range=(-20, 20))
+    for i, (nm, c) in enumerate(zip(names, chans)):
+        plot.set_curve(f"ch{i}", align_to(np.asarray(c), ref), MEAS_COLORS[i % len(MEAS_COLORS)], 1.6,
+                       name=channel_label(nm, i))
+    plot.set_curve("avg", align_to(avg, ref), "#111111", 1.4, dash=True, name="평균")
+    if target is not None:
+        plot.set_curve("target", target, "#8E8E93", 1.2, dash=True, name="타겟")
+    lay.addWidget(plot, 1)
+    if mismatch is not None and mismatch > 1.5:
+        txt = (f"⚠ 좌우 모양 차이가 커요 (100Hz~8kHz RMS {mismatch:.1f} dB). 한쪽이 잘못 측정됐을 수 있어요. "
+               "저음이 빠졌거나(씰 불량) 고음이 혼자 튀는 쪽을 의심하고, 믿을 만한 쪽 하나를 고르세요.")
+    else:
+        txt = (f"좌우 모양 차이 RMS {mismatch:.1f} dB — 비슷해서 평균을 추천해요." if mismatch is not None else "")
+    lay.addWidget(hint(txt + " 실제 좌우 차이(청력·착용)는 개인화 탭의 '좌우 밸런스'로 따로 맞춰요."))
+    row = QHBoxLayout()
+    choice = {"v": None}
+    opts = [("평균 (추천)" if (mismatch or 0) <= 1.5 else "평균", -1)] + \
+        [(f"{channel_label(nm, i)} 만", i) for i, nm in enumerate(names)]
+    for text, v in opts:
+        b = QPushButton(text)
+        b.setMinimumHeight(36)
+        b.clicked.connect(lambda _=False, v=v: (choice.__setitem__("v", v), dlg.accept()))
+        row.addWidget(b)
+    lay.addLayout(row)
+    dlg.exec()
+    return choice["v"]
+
+FILTER_TYPES = ("PK", "LSC", "HSC")
+NO_MEAS_TEXT = "측정치 없음 · Squiglink txt (L/R 같이 선택하면 평균)"
+
+
+def _dspin(lo, hi, step, dec, value=0.0, width=None) -> QDoubleSpinBox:
+    sb = QDoubleSpinBox()
+    sb.setRange(lo, hi)
+    sb.setSingleStep(step)
+    sb.setDecimals(dec)
+    sb.setValue(value)
+    sb.setKeyboardTracking(False)     # 입력 중이 아니라 Enter/포커스 이동 때 반영
+    if width:
+        sb.setFixedWidth(width)
+    return sb
+
+
+class PeqRow(QWidget):
+    """파라메트릭 EQ 한 줄: [사용] [타입] [주파수] [게인] [Q]"""
+
+    def __init__(self, index: int, on_change, parent=None):
+        super().__init__(parent)
+        self.index = index
+        self.on_change = on_change
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.chk = QCheckBox()
+        self.chk.setChecked(True)
+        self.type_cb = QComboBox()
+        self.type_cb.addItems(FILTER_TYPES)
+        self.type_cb.setFixedWidth(84)          # 화살표 자리(26px) 빼고 'LSC'가 잘리지 않게
+        self.fc = _dspin(20, 20000, 10, 0, 1000)
+        self.gain = _dspin(-30, 30, 0.1, 1, 0)
+        self.q = _dspin(0.1, 20, 0.05, 2, 1.0)
+        for w in (self.chk, self.type_cb, self.fc, self.gain, self.q):
+            lay.addWidget(w)
+        self.chk.toggled.connect(lambda b: self.on_change(self.index, enabled=b))
+        self.type_cb.currentTextChanged.connect(lambda t: self.on_change(self.index, kind=t))
+        self.fc.valueChanged.connect(lambda v: self.on_change(self.index, fc=v))
+        self.gain.valueChanged.connect(lambda v: self.on_change(self.index, gain=v))
+        self.q.valueChanged.connect(lambda v: self.on_change(self.index, q=v))
+
+    def set_filter(self, f):
+        for w in (self.chk, self.type_cb, self.fc, self.gain, self.q):
+            w.blockSignals(True)
+        self.chk.setChecked(f.enabled)
+        self.type_cb.setCurrentText(f.kind)
+        self.fc.setValue(f.fc)
+        self.gain.setValue(f.gain)
+        self.q.setValue(f.q)
+        for w in (self.chk, self.type_cb, self.fc, self.gain, self.q):
+            w.blockSignals(False)
+        self.setToolTip(f.label)
+
+
+class AdjustBox(QWidget):
+    """선호도 조정 한 칸: [이름 값] [-] [+]"""
+
+    def __init__(self, title: str, lo, hi, step, dec, on_change, parent=None):
+        super().__init__(parent)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(QLabel(title))
+        self.sb = _dspin(lo, hi, step, dec, 0.0)
+        self.sb.setMinimumWidth(96)          # '-1.0' + 화살표가 잘리지 않게
+        self.minus = QPushButton("−")
+        self.plus = QPushButton("+")
+        for b in (self.minus, self.plus):
+            b.setFixedWidth(30)
+            role(b, "small")
+        lay.addWidget(self.sb)
+        lay.addWidget(self.minus)
+        lay.addWidget(self.plus)
+        self.sb.valueChanged.connect(on_change)
+        self.minus.clicked.connect(lambda: self.sb.setValue(self.sb.value() - step))
+        self.plus.clicked.connect(lambda: self.sb.setValue(self.sb.value() + step))
+
+    def set(self, value: float, lo=None, hi=None, enabled=True):
+        self.sb.blockSignals(True)
+        if lo is not None:
+            self.sb.setRange(lo, hi)
+        self.sb.setValue(value)
+        self.sb.blockSignals(False)
+        for w in (self.sb, self.minus, self.plus):
+            w.setEnabled(enabled)
+
+
+class DeviceTab(QWidget):
+    def __init__(self, state, playback=None, parent=None):
+        super().__init__(parent)
+        self.state = state
+        self.pb = playback
+        self._updating = False
+        self.rows: list[PeqRow] = []
+        self._refit_timer = QTimer(self)
+        self._refit_timer.setSingleShot(True)
+        self._refit_timer.setInterval(400)
+        self._refit_timer.timeout.connect(self._auto_refit)
+        self.ask_meas_pick = ask_meas_pick_dialog      # 테스트에서 바꿔 끼울 수 있게
+        self._dragging = False                          # 그래프 점을 끄는 중
+        from .squig_dialog import pick_squig_measurement
+        self.open_squig = pick_squig_measurement        # 테스트에서 바꿔 끼울 수 있게
+
+        root = QHBoxLayout(self)
+
+        # ================= 왼쪽 =================
+        left = QWidget()
+        ll = QVBoxLayout(left)
+
+        dev = QGridLayout()
+        dev.addWidget(QLabel("기기 종류"), 0, 0)
+        self.kind_cb = QComboBox()
+        for k in KINDS:
+            self.kind_cb.addItem(KIND_LABELS[k], k)
+        dev.addWidget(self.kind_cb, 0, 1)
+        dev.addWidget(QLabel("측정 장비"), 0, 2)
+        self.rig_cb = QComboBox()
+        self.rig_cb.addItems(RIGS)
+        dev.addWidget(self.rig_cb, 0, 3)
+        ll.addLayout(dev)
+
+        ll.addWidget(heading("업로드"))
+        up = QHBoxLayout()
+        self.btn_fr = QPushButton("FR 업로드")
+        self.btn_squig = QPushButton("Squiglink에서 찾기")
+        self.btn_squig.setToolTip("모든 Squiglink 사이트에서 기기를 검색해 측정(L/R)을 바로 불러와요. "
+                                  "지금 장비·종류와 같은 측정인지는 직접 확인해 주세요 (다르면 주황색).")
+        self.btn_target_up = QPushButton("타겟 업로드")
+        for b in (self.btn_fr, self.btn_squig, self.btn_target_up):
+            up.addWidget(b)
+        ll.addLayout(up)
+        self.files_lb = hint(NO_MEAS_TEXT)
+        ll.addWidget(self.files_lb)
+        mp = QHBoxLayout()
+        mp.addWidget(QLabel("보정에 쓸 측정"))
+        self.meas_cb = QComboBox()
+        self.meas_cb.setToolTip("좌우 측정이 크게 틀어졌으면 믿을 만한 쪽 하나만 쓰세요. 좌우 차이는 개인화 탭의 '좌우 밸런스'로 맞춰요.")
+        mp.addWidget(self.meas_cb, 1)
+        ll.addLayout(mp)
+        self.meas_lb = hint("")
+        ll.addWidget(self.meas_lb)
+
+        ll.addWidget(heading("파라메트릭 EQ"))
+        self.preamp_lb = QLabel("Pre-amp: 0.0 dB")
+        self.preamp_lb.setStyleSheet("font-weight: 600;")
+        ll.addWidget(self.preamp_lb)
+        self.total_warn_lb = QLabel("")            # 합계 부스트가 게인 상한을 넘었을 때
+        self.total_warn_lb.setWordWrap(True)
+        self.total_warn_lb.setStyleSheet(f"color: {theme.ORANGE}; font-weight: 600;")
+        ll.addWidget(self.total_warn_lb)
+        hdr = QHBoxLayout()
+        for t, wdt in (("사용", 30), ("타입", 84), ("주파수", 0), ("게인", 0), ("Q", 0)):
+            lb = QLabel(t)
+            if wdt:
+                lb.setFixedWidth(wdt)
+            hdr.addWidget(lb, 0 if wdt else 1)
+        ll.addLayout(hdr)
+        self.rows_box = QVBoxLayout()
+        self.rows_box.setSpacing(2)
+        ll.addLayout(self.rows_box)
+        eqb = QHBoxLayout()
+        self.btn_add = QPushButton("+")
+        self.btn_remove = QPushButton("−")
+        self.btn_sort = QPushButton("정렬")
+        self.btn_toggle = QPushButton("비활성화")
+        self.btn_save_eq = QPushButton("EQ 저장")
+        for b in (self.btn_add, self.btn_remove, self.btn_sort, self.btn_toggle, self.btn_save_eq):
+            eqb.addWidget(b)
+        ll.addLayout(eqb)
+
+        ll.addWidget(heading("AutoEQ"))
+        ag = QGridLayout()
+        s = state.autoeq
+        self.f_lo = _dspin(20, 19000, 10, 0, s.f_lo)
+        self.f_hi = _dspin(100, 20000, 100, 0, s.f_hi)
+        self.g_lo = _dspin(-30, -0.5, 0.5, 1, s.g_lo)
+        self.g_hi = _dspin(0.5, 30, 0.5, 1, s.g_hi)
+        self.q_lo = _dspin(0.1, 10, 0.1, 2, s.q_lo)
+        self.q_hi = _dspin(0.2, 20, 0.1, 2, s.q_hi)
+        self.n_sb = QSpinBox()
+        self.n_sb.setRange(3, 30)
+        self.n_sb.setValue(s.n_filters)
+        for r, (name, a, b) in enumerate((("주파수 범위 (Hz)", self.f_lo, self.f_hi),
+                                          ("게인 범위 (dB)", self.g_lo, self.g_hi),
+                                          ("Q 범위", self.q_lo, self.q_hi))):
+            lb = QLabel(name)
+            if r == 1:
+                tip = ("기기 보정 + 취향 + 개인화를 '합친' EQ 가 이 범위를 넘지 않게 기기 보정 몫을 줄여요. "
+                       "40Hz 아래(극저역)는 따로 +6dB 까지만 올려요 — 작은 드라이버·오픈형은 그 대역을 물리적으로 못 내서 "
+                       "더 올려도 왜곡과 음량 손해만 커져요.")
+                for w_ in (lb, a, b):
+                    w_.setToolTip(tip)
+            ag.addWidget(lb, r, 0)
+            ag.addWidget(a, r, 1)
+            ag.addWidget(b, r, 2)
+        ag.addWidget(QLabel("필터 수"), 3, 0)
+        ag.addWidget(self.n_sb, 3, 1)
+        ll.addLayout(ag)
+        ab = QHBoxLayout()
+        self.btn_fit = QPushButton("AutoEQ")
+        role(self.btn_fit, "primary")
+        self.btn_defaults = QPushButton("기본값")
+        ab.addWidget(self.btn_fit, 2)
+        ab.addWidget(self.btn_defaults, 1)
+        ll.addLayout(ab)
+        self.fit_lb = hint("")
+        ll.addWidget(self.fit_lb)
+        self.range_warn_lb = QLabel("")            # AutoEQ 범위가 8kHz 위로 → 개인화 고역과 겹침
+        self.range_warn_lb.setWordWrap(True)
+        self.range_warn_lb.setStyleSheet(f"color: {theme.ORANGE}; font-weight: 600;")
+        ll.addWidget(self.range_warn_lb)
+        self.points_dirty_lb = QLabel("")          # 점 편집이 아직 AutoEQ 에 반영 안 됐을 때
+        self.points_dirty_lb.setWordWrap(True)
+        self.points_dirty_lb.setStyleSheet(f"color: {theme.RED}; font-weight: 600;")
+        ll.addWidget(self.points_dirty_lb)
+        ll.addWidget(hint("Q가 너무 크면 필터가 좁고 날카로워져서 귀에서는 오히려 이상하게 들리기 쉬워요. "
+                          "Q 범위 상한은 5kHz 아래에 적용되고, 5~8kHz는 점점 줄어서 8kHz 위는 2 이하, 셸프는 1 이하로 잡아요."))
+
+        ll.addStretch(1)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(left)
+        scroll.setMinimumWidth(340)
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.setObjectName("deviceSplit")      # theme.py 에서 잡기 쉬운 손잡이 스타일
+        split.setChildrenCollapsible(False)
+        split.setHandleWidth(6)
+        split.addWidget(scroll)
+        root.addWidget(split)
+
+        # ================= 오른쪽 =================
+        right_w = QWidget()
+        right = QVBoxLayout(right_w)
+        right.setContentsMargins(0, 0, 0, 0)
+        self.plot = FRPlot()
+        self.plot.set_watermark(paths.assets_dir() / "ui" / "watermark.png", opacity=0.5, scale=0.35)   # 배경이 투명한 흑백 초상
+        self.plot.set_point_editor(self)
+        right.addWidget(self.plot, 1)
+        prow = QHBoxLayout()
+        self.points_lb = hint("")
+        prow.addWidget(self.points_lb, 1)
+        self.btn_reset_points = QPushButton("점 편집 리셋")
+        self.btn_reset_points.setToolTip("그래프에 찍은 점을 모두 지워요. 이미 AutoEQ 에 적용했던 점이면 AutoEQ 를 다시 눌러야 원래 타겟으로 돌아가요.")
+        prow.addWidget(self.btn_reset_points)
+        right.addLayout(prow)
+
+        # 타겟 버튼: 뉴트럴 한 줄 + 선호도는 3칸씩 여러 줄 (한 줄에 다 넣으면 창이 화면보다 넓어짐)
+        tg = QGridLayout()
+        tg.setHorizontalSpacing(6)
+        tg.setVerticalSpacing(6)
+        tg.addWidget(QLabel("뉴트럴 타겟"), 0, 0)
+        nrow = QHBoxLayout()
+        self.neutral_box = QHBoxLayout()
+        nrow.addLayout(self.neutral_box)
+        nrow.addStretch(1)
+        self.btn_target_folder = QPushButton("타겟 폴더")
+        nrow.addWidget(self.btn_target_folder)
+        tg.addLayout(nrow, 0, 1)
+        tg.addWidget(QLabel("선호도 타겟"), 1, 0, Qt.AlignmentFlag.AlignTop)
+        self.pref_box = QGridLayout()
+        self.pref_box.setHorizontalSpacing(6)
+        self.pref_box.setVerticalSpacing(6)
+        tg.addLayout(self.pref_box, 1, 1)
+        tg.setColumnStretch(1, 1)
+        right.addLayout(tg)
+        self.target_group = QButtonGroup(self)
+        self.target_group.setExclusive(True)
+        self.target_btns: list[QPushButton] = []
+
+        adj = QGridLayout()
+        adj.setHorizontalSpacing(14)
+        adj.addWidget(QLabel("선호도 조정"), 0, 0)
+        self.adj_tilt = AdjustBox("틸트 (dB/Oct)", *TILT_RANGE, 0.1, 1, self._on_tilt)
+        self.adj_bass = AdjustBox("저음 (dB)", -10, 10, 0.5, 1, lambda v: self._on_pref(bass=v))
+        self.adj_treble = AdjustBox("고음 (dB)", -10, 10, 0.5, 1, lambda v: self._on_pref(treble=v))
+        self.adj_ear = AdjustBox("이어 게인 (dB)", -10, 10, 0.5, 1, lambda v: self._on_pref(mid=v))
+        for k, w in enumerate((self.adj_tilt, self.adj_bass, self.adj_treble, self.adj_ear)):
+            adj.addWidget(w, k // 2, 1 + k % 2)
+        self.btn_reset_adj = QPushButton("조정값 제거")
+        adj.addWidget(self.btn_reset_adj, 1, 3)
+        adj.setColumnStretch(4, 1)
+        right.addLayout(adj)
+        info = QHBoxLayout()
+        self.mode_lb = hint("")
+        info.addWidget(self.mode_lb, 1)
+        self.chk_range = QCheckBox("취향 범위 표시")
+        self.chk_range.setChecked(True)
+        self.chk_range.setToolTip("Harman 2025 연구(이어폰, 36명)에서 청취자들이 고른 범위: 5128 DF 대비 저음 +2~+9 / "
+                                  "고음 -5~+2 dB 를 회색 띠로 그려요. 내 타겟이 연구 범위 어디쯤인지 보는 참고용이고, "
+                                  "막거나 판정하지는 않아요. 헤드폰은 연구 근거가 없어 참고만 하세요.")
+        self.chk_range.toggled.connect(lambda _on: self.refresh("range"))
+        info.addWidget(self.chk_range)
+        right.addLayout(info)
+        right_w.setMinimumWidth(400)
+        split.addWidget(right_w)
+        split.setStretchFactor(0, 0)            # 창을 늘리면 그래프 쪽이 커지게
+        split.setStretchFactor(1, 1)
+        split.setSizes([470, 1000])             # 처음엔 예전처럼 왼쪽 470px
+
+        # ---------- 연결 ----------
+        self.kind_cb.currentIndexChanged.connect(self._on_kind)
+        self.rig_cb.currentTextChanged.connect(self._on_rig)
+        self.btn_fr.clicked.connect(self._load)
+        self.btn_squig.clicked.connect(self._load_squig)
+        self.meas_cb.currentIndexChanged.connect(self._on_meas_pick)
+        self.btn_target_up.clicked.connect(self._upload_target)
+        self.btn_add.clicked.connect(lambda: self.state.add_device_filter())
+        self.btn_remove.clicked.connect(lambda: self.state.remove_device_filter())
+        self.btn_sort.clicked.connect(self.state.sort_device_filters)
+        self.btn_toggle.clicked.connect(self.state.toggle_device_filters)
+        self.btn_save_eq.clicked.connect(self._save_eq)
+        self.btn_fit.clicked.connect(self._on_fit_btn)
+        self.btn_reset_points.clicked.connect(self._reset_points)
+        # 점 편집 되돌리기. 숫자 칸에 커서가 있으면 그 칸의 되돌리기가 먼저 (Qt 기본 동작)
+        # 다른 탭(개인화)의 Ctrl+Z 와는 보이는 탭만 동작해서 안 겹침
+        QShortcut(QKeySequence("Ctrl+Z"), self, activated=self._undo_points)
+        QShortcut(QKeySequence("Ctrl+Y"), self, activated=self._redo_points)
+        QShortcut(QKeySequence("Ctrl+Shift+Z"), self, activated=self._redo_points)
+        self.btn_defaults.clicked.connect(self._autoeq_defaults)
+        for w in (self.f_lo, self.f_hi, self.g_lo, self.g_hi, self.q_lo, self.q_hi):
+            w.valueChanged.connect(self._autoeq_changed)
+        self.n_sb.valueChanged.connect(self._autoeq_changed)
+        self.btn_reset_adj.clicked.connect(self._reset_adj)
+        self.btn_target_folder.clicked.connect(self._open_folder)
+        state.subscribe(self.refresh)
+        self.refresh("all")
+
+    # ================= 기기 / 타겟 =================
+    def _ok_to_drop_points(self) -> bool:
+        """타겟이 바뀌면 점 편집이 지워짐 → 점이 있으면 한 번 물어봄."""
+        st = self.state
+        n = len(st.target_points) or len(st.applied_points)
+        if not n:
+            return True
+        r = QMessageBox.question(self, "점 편집 지우기",
+                                 f"타겟을 바꾸면 그래프에서 편집한 점 {n}개가 지워져요. 계속할까요?")
+        if r != QMessageBox.StandardButton.Yes:
+            self.refresh("target")              # 콤보·버튼을 원래 선택으로 되돌림
+            return False
+        return True
+
+    def _on_kind(self, idx):
+        if self._updating or idx < 0:
+            return
+        if not self._ok_to_drop_points():
+            return
+        self.state.select_rig(self.state.rig, self.kind_cb.itemData(idx))
+        self.state.notify("target")
+        self._auto_refit()
+
+    def _on_rig(self, rig):
+        if self._updating:
+            return
+        if not self._ok_to_drop_points():
+            return
+        self.state.select_rig(rig)
+        self.state.notify("target")
+        self._auto_refit()
+
+    def _on_target_btn(self, idx: int):
+        specs = self.state.target_list
+        if 0 <= idx < len(specs) and specs[idx] is not self.state.target:
+            if not self._ok_to_drop_points():
+                return
+            self.state.select_target(specs[idx])
+            self._auto_refit()
+
+    # ================= 그래프 점 편집 (PointEditViewBox 가 부름) =================
+    def _point_heights(self) -> list[float]:
+        """각 점의 화면 높이 = 점 편집 뺀 타겟 + 오프셋."""
+        base = self.state.target_without_points()
+        if base is None:
+            return []
+        lg = np.log10(GRID)
+        return [float(np.interp(np.log10(f), lg, base)) + g for f, g in self.state.target_points]
+
+    def points_xy(self) -> list[tuple[float, float]]:
+        return [(float(np.log10(f)), y) for (f, _), y in zip(self.state.target_points, self._point_heights())]
+
+    def on_add(self, hz: float):
+        if self.state.add_target_point(hz) is not None:
+            self.state.notify("points")
+
+    def on_drag(self, i: int, hz: float, db: float, finish: bool = False):
+        st = self.state
+        base = st.target_without_points()
+        if base is None or not (0 <= i < len(st.target_points)):
+            return
+        if not self._dragging:                  # 끌기 시작 = 되돌리기 한 칸
+            st.push_points_undo()
+            self._dragging = True
+        off = db - float(np.interp(np.log10(hz), np.log10(GRID), base))   # 화면 높이 → 타겟 대비 오프셋
+        blocked = st.move_target_point(i, hz, off)
+        f, g = st.target_points[i]
+        if finish:
+            self._dragging = False
+            st.drop_noop_undo()
+            self.plot.set_tip(None)
+            st.notify("points")
+        else:
+            tip = f"{_hz_text(f)}  {g:+.1f} dB" + ("  · 한계" if blocked else "")
+            self.plot.set_tip(tip, f, self._point_heights()[i])
+            self._draw_points()                 # 끄는 동안엔 그래프만 (다른 탭은 놓을 때 한 번)
+
+    def _undo_points(self):
+        if self.isVisible() and not self._dragging and self.state.undo_points():
+            self.state.notify("points")
+
+    def _redo_points(self):
+        if self.isVisible() and not self._dragging and self.state.redo_points():
+            self.state.notify("points")
+
+    def on_menu(self, i: int | None, hz: float, screen_pos):
+        from PySide6.QtWidgets import QMenu
+        st = self.state
+        m = QMenu(self)
+        if i is None:
+            a_add = m.addAction(f"여기에 점 추가 ({_hz_text(hz)})")
+            a_add.setEnabled(st.base_curve is not None)
+            a_del = None
+        else:
+            f, g = st.target_points[i]
+            a_add = None
+            a_del = m.addAction(f"이 점 삭제 ({_hz_text(f)} {g:+.1f} dB)")
+        m.addSeparator()
+        a_undo = m.addAction("되돌리기 (Ctrl+Z)")
+        a_undo.setEnabled(st.can_undo_points)
+        a_redo = m.addAction("다시 하기 (Ctrl+Y)")
+        a_redo.setEnabled(st.can_redo_points)
+        m.addSeparator()
+        a_clear = m.addAction("점 모두 지우기")
+        a_clear.setEnabled(bool(st.target_points))
+        act = m.exec(screen_pos)
+        if act is None:
+            return
+        if act == a_add:
+            self.on_add(hz)
+        elif act == a_del:
+            st.remove_target_point(i)
+            st.notify("points")
+        elif act == a_undo:
+            self._undo_points()
+        elif act == a_redo:
+            self._redo_points()
+        elif act == a_clear:
+            self._reset_points()
+
+    def _reset_points(self):
+        self.state.clear_target_points()
+        self.state.notify("points")
+
+    def _draw_points(self):
+        """점 · 편집 전 타겟 · 타겟 선 · 취향 범위 띠 — 점이 움직일 때 바뀌는 것만."""
+        st = self.state
+        pts = st.target_points
+        self.plot.set_markers("points", [f for f, _ in pts], self._point_heights(), theme.RED)
+        self.plot.set_curve("target_orig", st.target_without_points() if pts else None, "#E9A49B", 1.2,
+                            dash=True, name="편집 전 타겟")
+        band = st.pref_range_band() if self.chk_range.isChecked() else None
+        self.plot.set_band("range", band, name="취향 범위 (Harman 2025)")
+        self.plot.set_curve("target", st.personal_target_curve(), "#e0533d", 2, dash=True, name=st.target_label())
+        if pts:
+            self.points_lb.setText(f"점 {len(pts)}개 편집 중 · 점을 끌어서 조정, 우클릭으로 삭제")
+        else:
+            self.points_lb.setText("그래프를 더블클릭하거나 우클릭 → '여기에 점 추가'로 타겟 위에 점을 찍고, 끌어서 타겟을 바꿔요.")
+        self.points_dirty_lb.setText("⚠ 타겟을 점으로 바꿨어요 — AutoEQ 를 눌러야 EQ 에 적용돼요" if st.points_dirty else "")
+        self.btn_reset_points.setEnabled(bool(pts))
+
+    PREF_COLS = 3          # 선호도 타겟 버튼 한 줄에 몇 개
+
+    def _rebuild_target_buttons(self):
+        for b in self.target_btns:
+            self.target_group.removeButton(b)
+            b.setParent(None)
+            b.deleteLater()
+        self.target_btns = []
+        n_moa = 0
+        for i, spec in enumerate(self.state.target_list):
+            b = QPushButton(spec.name)
+            if spec.tooltip:
+                b.setToolTip(spec.tooltip)
+            b.setCheckable(True)
+            b.clicked.connect(lambda _=False, i=i: self._on_target_btn(i))
+            self.target_group.addButton(b)
+            if spec.is_moa:
+                self.pref_box.addWidget(b, n_moa // self.PREF_COLS, n_moa % self.PREF_COLS)
+                n_moa += 1
+            else:
+                self.neutral_box.addWidget(b)
+            self.target_btns.append(b)
+        self._target_names = [s.name for s in self.state.target_list]
+
+    def _open_folder(self):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        d = paths.user_targets_dir() / self.state.rig / self.state.kind
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(d)))
+
+    def _upload_target(self):
+        files, _ = QFileDialog.getOpenFileNames(self, "타겟 txt 선택", "", "타겟 (*.txt);;모든 파일 (*)")
+        if not files:
+            return
+        dest = paths.user_targets_dir() / self.state.rig / self.state.kind
+        for f in files:
+            try:
+                read_fr_file(f)                     # 형식 확인
+                shutil.copy(f, dest / Path(f).name)
+            except Exception as e:  # noqa: BLE001
+                QMessageBox.warning(self, "타겟 업로드 실패", f"{Path(f).name}\n{e}")
+        self.state.rescan_targets()
+        self.state.notify("target")
+
+    # ================= 측정치 / AutoEQ =================
+    def _load(self):
+        files, _ = QFileDialog.getOpenFileNames(self, "측정치 txt 선택 (L/R 같이 선택 가능)", "",
+                                                "측정치 (*.txt *.csv);;모든 파일 (*)")
+        if files:
+            self._load_files(files)
+
+    def _load_squig(self):
+        got = self.open_squig(self, self.state.rig, self.state.kind)
+        if not got:
+            return
+        files, phone = got
+        src = (f"{phone.title}" + (f" ({phone.variant})" if phone.variant else "")
+               + f" · Squiglink {phone.db.label} [{phone.db.kind_label} · 장비 {phone.db.rig_label}]")
+        self._load_files([str(f) for f in files], source=src)
+
+    def _load_files(self, files: list[str], source: str | None = None):
+        try:
+            self.state.load_measurements(files, source=source)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "불러오기 실패", str(e))
+            return
+        st = self.state
+        if len(st.measurement_channels) > 1:
+            # 좌우 측정이 틀어진 경우가 많아서, 처음 불러올 때 그래프로 보고 고르게 함
+            names = [Path(f).name for f in st.measurement_files]
+            pick = self.ask_meas_pick(self, names, st.measurement_channels, st.device_target(),
+                                      st.channel_mismatch_db())
+            if pick is not None and pick != st.meas_pick:
+                st.set_meas_pick(pick)
+        self._auto_refit()
+
+    def _on_meas_pick(self, i):
+        if self._updating or i < 0:
+            return
+        pick = self.meas_cb.itemData(i)
+        if pick is None or pick == self.state.meas_pick:
+            return
+        self.state.set_meas_pick(pick)
+        self._auto_refit()
+
+    def _sync_meas_pick(self):
+        st = self.state
+        names = [Path(f).name for f in st.measurement_files] if st.measurement_files else []
+        n = len(st.measurement_channels)
+        if len(names) != n:
+            names = [f"측정 {i + 1}" for i in range(n)]
+        self.meas_cb.blockSignals(True)
+        self.meas_cb.clear()
+        self.meas_cb.addItem("평균 (L/R)" if n > 1 else "측정 1개", -1)
+        if n > 1:
+            for i, nm in enumerate(names):
+                self.meas_cb.addItem(f"{channel_label(nm, i)} 만", i)
+        idx = 0 if st.meas_pick < 0 else st.meas_pick + 1
+        self.meas_cb.setCurrentIndex(min(idx, self.meas_cb.count() - 1))
+        self.meas_cb.blockSignals(False)
+        self.meas_cb.setEnabled(n > 1)
+        mm = st.channel_mismatch_db()
+        if mm is None:
+            self.meas_lb.setText("")
+        elif mm > 1.5:
+            self.meas_lb.setText(f"⚠ 좌우 측정 모양 차이가 커요 (RMS {mm:.1f} dB). 한쪽이 잘못 측정됐을 수 있어요 — "
+                                 "그래프의 회색 선을 보고 믿을 만한 쪽 하나를 고르세요.")
+            self.meas_lb.setStyleSheet(f"color: {theme.RED};")
+        else:
+            self.meas_lb.setText(f"좌우 측정 차이 RMS {mm:.1f} dB — 평균을 써도 괜찮아요.")
+            self.meas_lb.setStyleSheet(f"color: {theme.TEXT2};")
+
+    def _autoeq_changed(self, *_):
+        a = self.state.autoeq
+        a.f_lo, a.f_hi = self.f_lo.value(), self.f_hi.value()
+        a.g_lo, a.g_hi = self.g_lo.value(), self.g_hi.value()
+        a.q_lo, a.q_hi = self.q_lo.value(), self.q_hi.value()
+        a.n_filters = int(self.n_sb.value())
+        self._update_range_warn()
+
+    def _autoeq_defaults(self):
+        from ..core.fitting import AutoEQSettings
+        self.state.autoeq = AutoEQSettings()
+        self._show_autoeq()
+
+    def _show_autoeq(self):
+        a = self.state.autoeq
+        pairs = ((self.f_lo, a.f_lo), (self.f_hi, a.f_hi), (self.g_lo, a.g_lo), (self.g_hi, a.g_hi),
+                 (self.q_lo, a.q_lo), (self.q_hi, a.q_hi), (self.n_sb, a.n_filters))
+        for w, v in pairs:
+            w.blockSignals(True)
+            w.setValue(v)
+            w.blockSignals(False)
+
+    def _on_fit_btn(self, *_):
+        """AutoEQ 버튼 = 재계산: 편집 중인 점을 타겟에 반영하고 맞춤 (자동 재계산은 점을 반영 안 함)."""
+        st = self.state
+        self._autoeq_changed()
+        if st.measurement is not None and st.base_curve is not None:
+            if self._range_overlaps_ear() and self._ear_high_keys():
+                r = QMessageBox.question(
+                    self, "개인화 고역과 겹쳐요",
+                    f"AutoEQ 범위가 {AUTOEQ_SAFE_HI / 1000:g}kHz 위({st.autoeq.f_hi / 1000:g}kHz)까지예요.\n"
+                    f"개인화에서 맞춘 {', '.join(self._ear_high_keys())} 결과는 예전 기기 보정을 깔고 고른 값이라, "
+                    "이대로 다시 맞추면 같은 구간이 두 번 보정될 수 있어요.\n\n"
+                    "계속하면 AutoEQ 를 돌리고, 끝난 뒤 개인화 탭에서 고역을 다시 해 주세요. 계속할까요?")
+                if r != QMessageBox.StandardButton.Yes:
+                    return
+            st.apply_target_points()
+        self._fit()
+
+    def _update_total_warn(self, flt=None):
+        over = self.state.total_over_cap()
+        if over:
+            g = self.state.autoeq.g_hi
+            self.total_warn_lb.setText(
+                f"⚠ 기기 보정 + 취향 + 개인화를 합친 부스트가 {g + over:.1f}dB로 게인 상한(+{g:g}dB)을 넘어요. "
+                "AutoEQ 를 다시 누르면 합계가 상한 안으로 들어오게 기기 보정을 줄여요.")
+        else:
+            self.total_warn_lb.setText("")
+
+    def _range_overlaps_ear(self) -> bool:
+        return self.state.autoeq.f_hi > AUTOEQ_SAFE_HI + 1e-6
+
+    def _ear_high_keys(self) -> list[str]:
+        """개인화에서 이미 값을 정한 고역 단계 (6k·8k·10k·초고역)."""
+        g = self.state.ear.gains
+        names = {"6k": "6k", "8k": "8k", "10k": "10k", "air": "초고역"}
+        return [n for k, n in names.items() if abs(g.get(k, 0.0)) >= 0.05]
+
+    def _update_range_warn(self):
+        if not self._range_overlaps_ear():
+            self.range_warn_lb.setText("")
+            return
+        lim = f"{AUTOEQ_SAFE_HI / 1000:g}kHz"
+        if self._ear_high_keys():
+            self.range_warn_lb.setText(
+                f"⚠ AutoEQ 범위가 {lim} 위까지라 개인화 고역({', '.join(self._ear_high_keys())})과 같은 구간을 건드려요. "
+                "AutoEQ 를 다시 돌렸다면 개인화 탭에서 고역을 다시 해 주세요.")
+        else:
+            self.range_warn_lb.setText(
+                f"⚠ {lim} 위 측정은 측정 더미의 삽입 깊이에 따라 크게 달라서 내 귀와 안 맞을 수 있어요. "
+                "개인화(6k·8k·10k·초고역)는 이 AutoEQ 결과를 깔고 해 주세요. "
+                "(2kHz 위 부스트는 +6dB, 넓은 추세보다 더 메우는 좁은 골은 +3dB 까지만)")
+
+    def _auto_refit(self):
+        if self.state.measurement is not None and self.state.base_curve is not None:
+            self._fit(silent=True)
+
+    def _fit(self, silent: bool = False):
+        if self.state.measurement is None:
+            if not silent:
+                QMessageBox.information(self, "측정치 필요", "먼저 'FR 업로드'로 측정치를 불러와 주세요.")
+            return
+        if self.state.base_curve is None:
+            if not silent:
+                QMessageBox.information(self, "타겟 필요", "이 장비·종류에 타겟이 없어요. '타겟 업로드'로 넣어 주세요.")
+            return
+        self._autoeq_changed()
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self.state.run_fit()
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "AutoEQ 실패", str(e))
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    # ================= PEQ 표 =================
+    def _on_row_change(self, index: int, **kw):
+        if self._updating or index >= len(self.state.device_fit):
+            return
+        self.state.edit_device_filter(index, **kw)
+
+    def _sync_rows(self):
+        flt = self.state.device_fit
+        while len(self.rows) < len(flt):
+            r = PeqRow(len(self.rows), self._on_row_change)
+            self.rows_box.addWidget(r)
+            self.rows.append(r)
+        while len(self.rows) > len(flt):
+            r = self.rows.pop()
+            r.setParent(None)
+            r.deleteLater()
+        for r, f in zip(self.rows, flt):
+            r.set_filter(f)
+        self.btn_toggle.setText("활성화" if flt and not any(f.enabled for f in flt) else "비활성화")
+
+    def _save_eq(self):
+        name = safe_filename(self.state.profile_name) + " ParametricEQ.txt"
+        path, _ = QFileDialog.getSaveFileName(self, "EQ 저장 (EqualizerAPO)", name, "텍스트 (*.txt)")
+        if not path:
+            return
+        try:
+            Path(path).write_text(equalizer_apo_text(self.state.all_filters(), self.state.profile_name),
+                                  encoding="utf-8")
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "저장 실패", str(e))
+
+    # ================= 선호도 조정 =================
+    def _on_tilt(self, v):
+        if self._updating:
+            return
+        if self.state.set_tilt(v):
+            self.state.notify("tilt")
+
+    def _on_pref(self, **kw):
+        if self._updating:
+            return
+        self.state.set_pref_rel(**kw)
+        self.state.notify("pref_live")
+
+    def _reset_adj(self):
+        tilt_before = self.state.tilt
+        self.state.reset_adjustments()
+        self.state.notify("tilt" if self.state.tilt != tilt_before else "pref_live")
+
+    # ================= 화면 갱신 =================
+    def refresh(self, what="all"):
+        st = self.state
+        if what == "tilt":
+            self._refit_timer.start()            # 틸트가 바뀌면 기기 보정 다시
+        self._updating = True
+        try:
+            ki = KINDS.index(st.kind)
+            if self.kind_cb.currentIndex() != ki:
+                self.kind_cb.setCurrentIndex(ki)
+            if self.rig_cb.currentText() != st.rig:
+                self.rig_cb.setCurrentText(st.rig)
+            if getattr(self, "_target_names", None) != [s.name for s in st.target_list]:
+                self._rebuild_target_buttons()
+            for b, spec in zip(self.target_btns, st.target_list):
+                b.setChecked(spec is st.target)
+            if what == "all":
+                self._show_autoeq()
+
+            rel = st.pref_rel()
+            locked = st.target is None or st.target.tilt_locked
+            on = st.target is not None
+            self.adj_tilt.set(st.tilt, enabled=not locked)
+            self.adj_bass.set(rel.bass, -12, 12, enabled=on)
+            self.adj_treble.set(rel.treble, -12, 12, enabled=on)
+            self.adj_ear.set(rel.mid, -6, 6, enabled=on)
+            if st.target:
+                txt = f"{st.target.name}: {st.target.mode_label}"
+                if (not st.target.is_moa and abs(st.tilt) >= 0.05
+                        and (abs(rel.bass) >= 0.05 or abs(rel.treble) >= 0.05)):
+                    txt += "  ⚠ 틸트와 저음·고음을 같이 쓰면 기울기가 두 번 들어가요 (둘 중 하나만 추천)"
+                g35 = st.ear.gains.get("3.5k", 0.0)
+                if abs(rel.mid) >= 0.5 and abs(g35) >= 0.5 and rel.mid * g35 < 0:
+                    # 이어 게인(취향, 3kHz)과 개인화 이어 게인(3.5kHz)은 같은 대역 — 반대 방향이면 서로 상쇄
+                    txt += (f"  ⚠ 이어 게인({rel.mid:+.1f})과 개인화 이어 게인 3.5kHz({g35:+.1f})가 반대 방향이라 "
+                            "서로 상쇄돼요 (한쪽만 쓰는 걸 추천)")
+                self.mode_lb.setText(txt)
+            else:
+                self.mode_lb.setText("이 장비·종류에 타겟이 없어요. '타겟 업로드'로 넣어 주세요.")
+            self._sync_rows()
+            self._sync_meas_pick()
+            self._update_range_warn()
+        finally:
+            self._updating = False
+
+        if st.measurement_files and getattr(st, "measurement_source", None):
+            self.files_lb.setText("측정치: " + st.measurement_source)
+        elif st.measurement_files:
+            self.files_lb.setText("측정치: " + ", ".join(Path(f).name for f in st.measurement_files))
+        elif st.measurement is not None:
+            self.files_lb.setText("측정치: (프로필에 저장된 값)")
+        else:
+            self.files_lb.setText(NO_MEAS_TEXT)
+        flt = st.all_filters()
+        self.preamp_lb.setText(f"Pre-amp: {preamp_for(flt):.1f} dB")
+        self._update_total_warn(flt)
+
+        if st.fit is not None:
+            self.plot.set_curve("meas", st.fit.measurement_aligned, "#111111", 1.4, name="측정치")
+            self.plot.set_curve("result", st.corrected_curve(), "#1f6fd1", 2.2, name="보정 결과 (개인화 포함)" if st.ear.filters() else "보정 결과")
+            self.fit_lb.setText(f"오차 {st.fit.error_before:.2f} → {st.fit.error_after:.2f} dB  ·  "
+                                f"필터 {len(st.device_fit)}개")
+        else:
+            m, tgt = st.measurement, st.device_target()
+            if m is not None and tgt is not None:
+                m = align_to(m, tgt)
+            self.plot.set_curve("meas", m, "#111111", 1.4, name="측정치")
+            self.plot.set_curve("result", None, "#1f6fd1", name="보정 결과 (개인화 포함)" if st.ear.filters() else "보정 결과")
+            self.fit_lb.setText("")
+        # 좌우 측정이 여러 개면 고르지 않은 쪽을 옅은 회색으로 (보정 결과와 같은 높이에 맞춰)
+        ref = st.fit.measurement_aligned if st.fit is not None else None
+        tgt = st.device_target()
+        for i in range(2):
+            y = None
+            if len(st.measurement_channels) > 1 and i < len(st.measurement_channels) and i != st.meas_pick \
+                    and tgt is not None:
+                y = align_to(st.measurement_channels[i], tgt if ref is None else ref)
+            name = (Path(st.measurement_files[i]).name if i < len(st.measurement_files) else f"측정 {i + 1}") \
+                if y is not None else None
+            self.plot.set_curve(f"meas_ch{i}", y, "#A1A1A8", 1.0, name=name)
+        self._draw_points()

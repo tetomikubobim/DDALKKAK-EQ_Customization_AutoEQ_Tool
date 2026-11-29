@@ -1,0 +1,292 @@
+"""UI 공용 부품."""
+from __future__ import annotations
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import Qt, QPointF
+from PySide6.QtGui import QPainter, QPixmap
+from PySide6.QtWidgets import QLabel, QFrame, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView
+
+from ..core.fr import GRID
+from . import theme
+
+pg.setConfigOptions(antialias=True, background="w", foreground=theme.TEXT2)
+
+FREQ_TICKS = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000]
+
+
+def _tick_label(f: int) -> str:
+    return f"{f // 1000}k" if f >= 1000 else str(f)
+
+
+class PointEditViewBox(pg.ViewBox):
+    """
+    점 편집을 받는 ViewBox. editor 가 None 이면 보통 ViewBox 와 같음.
+    editor 가 갖출 것: points_xy() -> [(log10 Hz, dB)], on_add(hz), on_drag(i, hz, db, finish),
+    on_menu(i 또는 None, hz, 화면 좌표)
+    """
+    HIT_PX = 9
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.editor = None
+        self._drag: int | None = None
+
+    def _hit(self, scene_pos) -> int | None:
+        best, bd = None, float(self.HIT_PX)
+        for i, (x, y) in enumerate(self.editor.points_xy()):
+            p = self.mapViewToScene(QPointF(x, y))
+            d = ((p.x() - scene_pos.x()) ** 2 + (p.y() - scene_pos.y()) ** 2) ** 0.5
+            if d <= bd:
+                best, bd = i, d
+        return best
+
+    def _hz_db(self, scene_pos) -> tuple[float, float]:
+        p = self.mapSceneToView(scene_pos)
+        return float(10 ** p.x()), float(p.y())
+
+    def mouseDragEvent(self, ev, axis=None):
+        if self.editor is not None and axis is None and ev.button() == Qt.MouseButton.LeftButton:
+            if ev.isStart():
+                self._drag = self._hit(ev.buttonDownScenePos())
+            if self._drag is not None:            # 점을 잡았으면 그래프 이동 대신 점을 끔
+                ev.accept()
+                hz, db = self._hz_db(ev.scenePos())
+                i, fin = self._drag, ev.isFinish()
+                if fin:
+                    self._drag = None
+                self.editor.on_drag(i, hz, db, fin)
+                return
+        super().mouseDragEvent(ev, axis)
+
+    def mouseClickEvent(self, ev):
+        if self.editor is not None:
+            if ev.button() == Qt.MouseButton.RightButton:
+                ev.accept()
+                hz, _ = self._hz_db(ev.scenePos())
+                self.editor.on_menu(self._hit(ev.scenePos()), hz, ev.screenPos().toPoint())
+                return
+            if ev.button() == Qt.MouseButton.LeftButton and ev.double():
+                ev.accept()
+                if self._hit(ev.scenePos()) is None:
+                    self.editor.on_add(self._hz_db(ev.scenePos())[0])
+                return
+        super().mouseClickEvent(ev)
+
+    def hoverEvent(self, ev):
+        if self.editor is None or self._drag is not None:
+            return
+        if not ev.isExit() and self._hit(ev.scenePos()) is not None:
+            self.setCursor(Qt.CursorShape.SizeAllCursor)
+        else:
+            self.unsetCursor()
+
+
+class FRPlot(pg.PlotWidget):
+    """로그 주파수 축 그래프."""
+
+    def __init__(self, parent=None, y_range=(-15, 20), y_label="dB"):
+        super().__init__(parent, viewBox=PointEditViewBox())
+        self.setLogMode(x=True, y=False)
+        self.showGrid(x=True, y=True, alpha=0.3)
+        for ax in ("left", "bottom"):
+            self.getAxis(ax).setPen(pg.mkPen("#B4B4BC"))   # 격자도 이 색을 씀
+            self.getAxis(ax).setTextPen(pg.mkPen(theme.TEXT2))
+        self.setXRange(np.log10(20), np.log10(20000), padding=0)
+        self.setYRange(*y_range, padding=0)
+        self.getAxis("bottom").setTicks([[(np.log10(f), _tick_label(f)) for f in FREQ_TICKS]])
+        self.setLabel("left", y_label)
+        self.setMouseEnabled(x=False, y=True)
+        self.setMinimumHeight(260)
+        self.legend = self.addLegend(offset=(10, 10))
+        self._curves: dict[str, pg.PlotDataItem] = {}
+        self._names: dict[str, str] = {}
+        self._bands: dict = {}
+        self._wm: QPixmap | None = None
+        self._wm_opacity = 0.12
+
+    def set_watermark(self, path, opacity: float = 0.12, scale: float = 0.3, margin: int = 10):
+        """그래프 영역 왼쪽 아래에 반투명 그림을 작게 깔아 둠 (곡선보다 뒤). 파일이 없으면 조용히 생략.
+        scale = 그래프 영역 높이 대비 그림 높이."""
+        pm = QPixmap(str(path))
+        self._wm = None if pm.isNull() else pm
+        self._wm_opacity = opacity
+        self._wm_scale = scale
+        self._wm_margin = margin
+        self.resetCachedContent()
+        self.viewport().update()
+
+    def drawBackground(self, painter: QPainter, rect):
+        super().drawBackground(painter, rect)
+        if self.__dict__.get("_wm") is None:
+            return
+        area = self.mapFromScene(self.plotItem.vb.sceneBoundingRect()).boundingRect()
+        if area.width() < 40 or area.height() < 40:
+            return
+        side = int(min(area.width(), area.height()) * self._wm_scale)
+        if side < 24:
+            return
+        pm = self._wm.scaled(side, side, Qt.AspectRatioMode.KeepAspectRatio,
+                             Qt.TransformationMode.SmoothTransformation)
+        x = area.x() + self._wm_margin                        # 왼쪽 아래 구석
+        y = area.y() + area.height() - pm.height() - self._wm_margin
+        painter.save()
+        painter.resetTransform()                               # 화면(viewport) 좌표로 그림
+        painter.setOpacity(self._wm_opacity)
+        painter.drawPixmap(x, y, pm)
+        painter.restore()
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        if self.__dict__.get("_wm") is not None:      # 부모 __init__ 중에도 불려서 아직 없을 수 있음
+            self.resetCachedContent()
+
+    def set_curve(self, key: str, y: np.ndarray | None, color: str, width: float = 2,
+                  dash: bool = False, name: str | None = None, x: np.ndarray = GRID):
+        if y is None:
+            if key in self._curves:
+                item = self._curves.pop(key)
+                self.legend.removeItem(item)
+                self.removeItem(item)
+            return
+        pen = pg.mkPen(color, width=width, style=Qt.PenStyle.DashLine if dash else Qt.PenStyle.SolidLine)
+        label = name or key
+        if key in self._curves and self._names.get(key) != label:      # 범례 이름이 바뀌면 다시 만듦
+            item = self._curves.pop(key)
+            self.legend.removeItem(item)
+            self.removeItem(item)
+        self._names[key] = label
+        if key in self._curves:
+            self._curves[key].setData(x, y)
+            self._curves[key].setPen(pen)
+        else:
+            self._curves[key] = self.plot(x, y, pen=pen, name=name or key)
+
+    def set_point_editor(self, editor):
+        """점 편집 켜기(editor) / 끄기(None). 켜면 pyqtgraph 기본 우클릭 메뉴는 끔."""
+        vb = self.plotItem.vb
+        vb.editor = editor
+        vb.setMenuEnabled(editor is None)
+
+    def set_markers(self, key: str, x, y, color: str, size: float = 11):
+        """범례 없는 점 표시. x 가 비었으면 지움."""
+        it = self._curves.get(key)
+        if x is None or len(x) == 0:
+            if it is not None:
+                self.removeItem(self._curves.pop(key))
+            return
+        x, y = np.asarray(x, float), np.asarray(y, float)
+        if it is None:
+            it = pg.PlotDataItem(x, y, pen=None, symbol="o", symbolSize=size,
+                                 symbolBrush=pg.mkBrush(color), symbolPen=pg.mkPen("w", width=1.5))
+            it.setZValue(20)
+            self.addItem(it)
+            self._curves[key] = it
+        else:
+            it.setData(x, y)
+
+    def set_tip(self, text: str | None, hz: float = 1000.0, db: float = 0.0):
+        """그래프 위 작은 글씨 (점 끌 때 값 표시). text=None 이면 숨김."""
+        tip = self.__dict__.get("_tip")
+        if tip is None:
+            tip = pg.TextItem(color=theme.TEXT, anchor=(0.5, 1.6), fill=pg.mkBrush(255, 255, 255, 220))
+            tip.setZValue(30)
+            self.addItem(tip, ignoreBounds=True)
+            self._tip = tip
+        if text is None:
+            tip.hide()
+            return
+        tip.setText(text)
+        tip.setPos(float(np.log10(hz)), db)          # 로그 축이라 x 는 log10
+        tip.show()
+
+    def set_band(self, key: str, band, name: str = "", color=(150, 150, 150, 60)):
+        """회색 띠 (취향 범위). band = (위, 아래) 또는 None."""
+        if band is None:
+            if key in self._bands:
+                up_i, lo_i, fill, proxy = self._bands.pop(key)
+                self.legend.removeItem(proxy)
+                for it in (fill, up_i, lo_i):
+                    self.removeItem(it)
+            return
+        up, lo = band
+        if key in self._bands:
+            up_i, lo_i, _, _ = self._bands[key]
+            up_i.setData(GRID, up)
+            lo_i.setData(GRID, lo)
+            return
+        pen = pg.mkPen((140, 140, 140, 120), width=1)
+        up_i = self.plot(GRID, up, pen=pen)
+        lo_i = self.plot(GRID, lo, pen=pen)
+        fill = pg.FillBetweenItem(up_i, lo_i, brush=pg.mkBrush(*color))
+        self.addItem(fill)
+        fill.setZValue(-10)
+        # 범례에는 띠(FillBetweenItem)를 직접 넣으면 안 됨: 범례 견본이 item.opts 를 읽는데 띠에는 없어서
+        # 그릴 때마다 에러 → 하얀 화면/크래시. 대신 화면에 안 올리는 굵은 회색 선을 견본으로 씀
+        proxy = pg.PlotDataItem(pen=pg.mkPen(color[:3], width=8))
+        self.legend.addItem(proxy, name or key)
+        self._bands[key] = (up_i, lo_i, fill, proxy)
+
+    def clear_curves(self):
+        for k in list(self._curves):
+            self.removeItem(self._curves.pop(k))
+        self.legend.clear()
+
+
+def heading(text: str) -> QLabel:
+    lb = QLabel(text)
+    return theme.role(lb, "heading")
+
+
+def hint(text: str) -> QLabel:
+    lb = QLabel(text)
+    lb.setWordWrap(True)
+    return theme.role(lb, "hint")
+
+
+def hline() -> QFrame:
+    f = QFrame()
+    f.setFrameShape(QFrame.Shape.HLine)
+    f.setStyleSheet(f"color: {theme.LINE};")
+    return f
+
+
+class FilterTable(QTableWidget):
+    """필터 목록. editable_rows 로 지정한 행의 주파수/게인/Q 는 더블클릭으로 수정 가능."""
+    COLS = ["단계", "종류", "주파수 (Hz)", "게인 (dB)", "Q"]
+    EDIT_COLS = (2, 3, 4)
+
+    def __init__(self, parent=None, editable: bool = False):
+        super().__init__(0, len(self.COLS), parent)
+        self.setHorizontalHeaderLabels(self.COLS)
+        self.verticalHeader().setVisible(False)
+        self.editable = editable
+        if editable:
+            self.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked
+                                 | QAbstractItemView.EditTrigger.EditKeyPressed)
+        else:
+            self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.setMinimumHeight(160)
+
+    def set_filters(self, filters, editable_rows: int = 0):
+        self.blockSignals(True)
+        self.setRowCount(len(filters))
+        for r, f in enumerate(filters):
+            vals = [f.label, f.kind, f"{f.fc:.0f}" if f.fc >= 100 else f"{f.fc:.1f}", f"{f.gain:+.1f}", f"{f.q:.2f}"]
+            for c, v in enumerate(vals):
+                it = QTableWidgetItem(v)
+                if c > 0:
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if not (self.editable and r < editable_rows and c in self.EDIT_COLS):
+                    it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self.setItem(r, c, it)
+        self.blockSignals(False)
+
+    @staticmethod
+    def parse(text: str) -> float | None:
+        try:
+            return float(text.replace("+", "").replace("Hz", "").replace("dB", "").strip())
+        except ValueError:
+            return None

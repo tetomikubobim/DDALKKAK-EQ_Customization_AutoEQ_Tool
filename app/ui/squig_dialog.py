@@ -1,0 +1,238 @@
+"""Squiglink 검색 창: 모든 Squiglink 사이트에서 기기를 찾아 측정(L/R)을 바로 불러옴."""
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLineEdit, QComboBox, QPushButton, QLabel,
+                               QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView, QMessageBox,
+                               QApplication)
+
+from ..core import paths
+from ..core import squig
+from .common import hint
+from . import theme
+
+_INDEX: squig.SquigIndex | None = None
+
+
+def get_index() -> squig.SquigIndex:
+    """앱이 켜져 있는 동안 하나만 (두 번째 열 때는 바로 검색됨)."""
+    global _INDEX
+    if _INDEX is None:
+        _INDEX = squig.SquigIndex(squig.Cache(paths.user_dir() / "squiglink"))
+    return _INDEX
+
+
+KIND_NAMES = {"IEM": "이어폰", "HP": "헤드폰"}
+MAX_ROWS = 300
+
+
+class SquigDialog(QDialog):
+    COLS = ["기기", "변형", "사이트", "종류", "장비"]
+
+    def __init__(self, parent, rig: str, kind: str, index: squig.SquigIndex | None = None):
+        super().__init__(parent)
+        self.setWindowTitle("Squiglink에서 측정 찾기")
+        self.resize(900, 600)
+        self.rig, self.kind = rig, kind
+        self.index = index or get_index()
+        self.result: tuple[list, squig.SquigPhone] | None = None
+        self._shown: list[squig.SquigPhone] = []
+        self._seen_version = -1
+
+        lay = QVBoxLayout(self)
+        lay.addWidget(hint(
+            f"지금 설정: 장비 {rig} · {KIND_NAMES.get(kind, kind)}. 검색은 모든 Squiglink 사이트에서 돼요. "
+            f"{KIND_NAMES.get(kind, kind)} 측정, 그리고 {rig} 장비로 잰 측정을 골라야 타겟이 맞아요 — "
+            "다른 종류이거나 장비가 다르거나 표시가 없는 측정은 주황색으로 보여요."))
+        row = QHBoxLayout()
+        self.search_ed = QLineEdit()
+        self.search_ed.setPlaceholderText("기기 이름 (예: blessing 3) 또는 Squiglink 공유 링크")
+        self.search_ed.setClearButtonEnabled(True)
+        row.addWidget(self.search_ed, 1)
+        self.kind_cb = QComboBox()
+        for label, v in (("모든 종류", None), ("이어폰", "IEM"), ("헤드폰", "HP")):
+            self.kind_cb.addItem(label, v)
+        row.addWidget(self.kind_cb)
+        self.rig_cb = QComboBox()
+        for label, v in (("모든 장비", None), ("5128 표시", "5128"), ("장비 표시 없음", "none")):
+            self.rig_cb.addItem(label, v)
+        row.addWidget(self.rig_cb)
+        self.btn_reload = QPushButton("목록 새로 받기")
+        self.btn_reload.setToolTip("사이트 목록과 기기 목록을 다시 받아요 (평소엔 하루 동안 저장해 둔 걸 써요).")
+        row.addWidget(self.btn_reload)
+        lay.addLayout(row)
+        self.status_lb = hint("")
+        lay.addWidget(self.status_lb)
+
+        self.table = QTableWidget(0, len(self.COLS))
+        self.table.setHorizontalHeaderLabels(self.COLS)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.table.setWordWrap(False)
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        hh = self.table.horizontalHeader()
+        # 기기 = 남는 폭 전부, 나머지는 고정 폭 (변형 이름이 아주 긴 측정이 있어서 내용 맞춤을 쓰면 표가 옆으로 밀림)
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for c, w in ((1, 170), (2, 230), (3, 70), (4, 80)):
+            hh.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
+            hh.resizeSection(c, w)
+        lay.addWidget(self.table, 1)
+
+        self.note_lb = QLabel("")
+        self.note_lb.setWordWrap(True)
+        self.note_lb.setStyleSheet(f"color: {theme.ORANGE}; font-weight: 600;")
+        lay.addWidget(self.note_lb)
+        bot = QHBoxLayout()
+        bot.addWidget(hint("측정은 각 사이트 운영자의 자료예요. 개인 보정용으로만 쓰세요."), 1)
+        self.btn_load = QPushButton("불러오기")
+        theme.role(self.btn_load, "primary")
+        self.btn_close = QPushButton("닫기")
+        bot.addWidget(self.btn_load)
+        bot.addWidget(self.btn_close)
+        lay.addLayout(bot)
+
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(250)
+        self._search_timer.timeout.connect(self.run_search)
+        self._poll = QTimer(self)
+        self._poll.setInterval(300)
+        self._poll.timeout.connect(self._on_poll)
+
+        self.search_ed.textChanged.connect(lambda _: self._search_timer.start())
+        self.search_ed.returnPressed.connect(self.run_search)
+        self.kind_cb.currentIndexChanged.connect(lambda _: self.run_search())
+        self.rig_cb.currentIndexChanged.connect(lambda _: self.run_search())
+        self.btn_reload.clicked.connect(lambda: (self.index.start(force=True), self._on_poll()))
+        self.table.itemSelectionChanged.connect(self._on_select)
+        self.table.cellDoubleClicked.connect(lambda *_: self.load_selected())
+        self.btn_load.clicked.connect(self.load_selected)
+        self.btn_close.clicked.connect(self.reject)
+
+        self.index.start()
+        self._poll.start()
+        self._on_poll()
+        self._on_select()
+
+    # ---------- 목록 / 검색 ----------
+    def _on_poll(self):
+        done, total, failed, finished = self.index.progress()
+        n = len(self.index.phones())
+        if not total and not finished:
+            txt = "Squiglink 사이트 목록을 받는 중…"
+        elif finished:
+            txt = f"사이트 DB {total}곳에서 측정 {n:,}개"
+            if failed:
+                txt += f" · {failed}곳은 못 불러옴"
+        else:
+            txt = f"기기 목록 받는 중… {done}/{total} (측정 {n:,}개, 받는 대로 검색돼요)"
+        self.status_lb.setText(txt + self._result_suffix())
+        if failed:
+            self.status_lb.setToolTip("\n".join(f"{db.label if db else '사이트 목록'}: {e}"
+                                                for db, e in self.index.failed[:20]))
+        if self.index.version != self._seen_version:
+            self._seen_version = self.index.version
+            if self.search_ed.text().strip():
+                self.run_search()
+        if finished and self._poll.isActive() and self.index.version == self._seen_version:
+            self._poll.stop()
+
+    def _result_suffix(self) -> str:
+        if not self.search_ed.text().strip():
+            return ""
+        n = len(self._shown)
+        return f"  ·  결과 {n}개" + (f" (앞 {MAX_ROWS}개만)" if n >= MAX_ROWS else "")
+
+    def run_search(self):
+        q = self.search_ed.text().strip()
+        phones = self.index.phones()
+        kind, rig = self.kind_cb.currentData(), self.rig_cb.currentData()
+        db, names = squig.parse_share(q, self.index.dbs) if q.startswith("http") else (None, [])
+        if db is not None:
+            want = {squig._norm(n) for n in names}
+            res = [p for p in phones if p.db == db and (squig._norm(p.file) in want or squig._norm(p.name) in want)]
+        else:
+            res = squig.search(phones, q, MAX_ROWS, kind=kind, rig=rig, prefer=(self.rig, self.kind))
+        self._fill(res)
+        self._on_poll_text_only()
+
+    def _on_poll_text_only(self):
+        txt = self.status_lb.text().split("  ·  결과")[0]
+        self.status_lb.setText(txt + self._result_suffix())
+
+    def _fill(self, res: list[squig.SquigPhone]):
+        self._shown = res
+        self.table.setRowCount(len(res))
+        warn = QColor(theme.ORANGE)
+        for r, p in enumerate(res):
+            bad = bool(squig.mismatch_notes(p.db, self.rig, self.kind))
+            blocked = p.db.base_url in self.index.blocked
+            site = p.db.label + ("  (직접 받기 막힘)" if blocked else "")
+            vals = [p.title, p.variant, site, p.db.kind_label, p.db.rig_label]
+            for c, v in enumerate(vals):
+                it = QTableWidgetItem(v)
+                it.setToolTip(v if c != 2 else f"{v}\n{p.db.base_url}")
+                if bad or blocked:
+                    it.setForeground(warn)
+                self.table.setItem(r, c, it)
+        if res:
+            self.table.selectRow(0)
+        self._on_select()
+
+    def selected(self) -> squig.SquigPhone | None:
+        rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []
+        r = rows[0].row() if rows else self.table.currentRow()
+        return self._shown[r] if 0 <= r < len(self._shown) else None
+
+    def _on_select(self):
+        p = self.selected()
+        self.btn_load.setEnabled(p is not None)
+        if p is None:
+            self.note_lb.setText("")
+            return
+        notes = squig.mismatch_notes(p.db, self.rig, self.kind)
+        if p.db.base_url in self.index.blocked:
+            notes.append("이 사이트는 측정 파일을 직접 받는 걸 막아 뒀어요. 사이트에서 txt 를 받아 'FR 업로드'로 넣어 주세요.")
+        self.note_lb.setText("\n".join("⚠ " + n for n in notes))
+
+    # ---------- 불러오기 ----------
+    def load_selected(self):
+        p = self.selected()
+        if p is None:
+            return
+        notes = squig.mismatch_notes(p.db, self.rig, self.kind)
+        if notes:
+            r = QMessageBox.question(self, "주의", "\n\n".join(notes) + "\n\n그래도 불러올까요?")
+            if r != QMessageBox.StandardButton.Yes:
+                return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            files = squig.download(p, self.index.cache)
+        except squig.DownloadBlocked as e:
+            QApplication.restoreOverrideCursor()
+            self.index.mark_blocked(p.db)
+            self.run_search()
+            QMessageBox.warning(self, "받기 막힘", f"{e}\n\n사이트에서 측정 txt 를 받아 'FR 업로드'로 넣어 주세요.")
+            return
+        except Exception as e:  # noqa: BLE001
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "받기 실패", f"{p.title} ({p.db.label})\n{e}")
+            return
+        QApplication.restoreOverrideCursor()
+        self.result = (files, p)
+        self.accept()
+
+    def done(self, r):
+        self._poll.stop()
+        super().done(r)
+
+
+def pick_squig_measurement(parent, rig: str, kind: str):
+    """창을 띄워 고르게 함 → (파일 경로들, SquigPhone) 또는 None."""
+    dlg = SquigDialog(parent, rig, kind)
+    dlg.exec()
+    return dlg.result

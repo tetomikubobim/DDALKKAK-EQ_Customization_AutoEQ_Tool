@@ -1,0 +1,16 @@
+# 파이썬
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 빌드 결과 (배포 zip 은 GitHub 릴리스에 올림)
+build/
+dist/
+*.spec
+
+# 도구·편집기
+.claude/
+.vscode/
+.idea/
+*.log

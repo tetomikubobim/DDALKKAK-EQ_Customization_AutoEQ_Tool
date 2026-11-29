@@ -1,0 +1,41 @@
+딸칵EQ — 오픈소스 라이선스 고지 (Third-party notices)
+=====================================================
+
+이 배포본(_internal 폴더)에는 아래 오픈소스 소프트웨어가 들어 있어요.
+각 라이선스 원문은 'licenses' 폴더에 있어요.
+
+| 구성 요소                  | 라이선스                         | 원문 파일 (licenses\)
+|---------------------------|----------------------------------|------------------------------
+| Python 3.10 런타임          | PSF License                      | Python-LICENSE.txt
+| Qt 6 / PySide6 / Shiboken6 | LGPL-3.0 (GPL-3.0 포함 조건)      | LGPL-3.0.txt, GPL-3.0.txt
+| NumPy                     | BSD-3-Clause (+ 포함된 라이브러리) | numpy-LICENSE.txt
+| SciPy                     | BSD-3-Clause (+ 포함된 라이브러리) | scipy-LICENSE.txt
+| pyqtgraph                 | MIT                              | pyqtgraph-LICENSE.txt
+| sounddevice               | MIT                              | sounddevice-LICENSE.txt
+| PortAudio                 | MIT 스타일 (PortAudio License)    | PortAudio-LICENSE.txt
+| soundfile (pysoundfile)   | BSD-3-Clause                     | soundfile-LICENSE.txt
+| libsndfile                | LGPL-2.1                         | libsndfile-COPYING.txt
+| cffi                      | MIT                              | cffi-LICENSE.txt
+| pycparser                 | BSD-3-Clause                     | pycparser-LICENSE.txt
+| certifi                   | MPL-2.0                          | MPL-2.0.txt (소스: https://github.com/certifi/python-certifi)
+| PyInstaller 부트로더        | GPL-2.0 + 부트로더 예외 조항       | (배포물 라이선스에 영향 없음)
+
+
+■ LGPL 구성 요소 (Qt / PySide6, libsndfile) 에 대해
+- 이 프로그램은 위 라이브러리를 수정하지 않고 동적 라이브러리(DLL) 그대로 써요.
+  (Qt6*.dll, PySide6, shiboken6, libsndfile_x64.dll — 모두 _internal 폴더 안)
+- 사용자는 이 DLL 들을 호환되는 다른 빌드로 바꿔 끼워 쓸 수 있어요.
+- 원본 소스:
+    Qt          https://download.qt.io/  ,  https://code.qt.io/
+    PySide6     https://code.qt.io/cgit/pyside/pyside-setup.git/
+    libsndfile  https://github.com/libsndfile/libsndfile
+  (쓴 버전: PySide6 / Qt 6.12.0, soundfile 0.14.0 에 들어 있는 libsndfile)
+
+
+■ 쓴 버전
+Python 3.10, PySide6 6.12.0, NumPy 2.2.6, SciPy 1.15.3, pyqtgraph 0.14.0,
+sounddevice 0.5.6, soundfile 0.14.0, cffi 2.1.1, pycparser 3.11, certifi 2026.11.20
+
+
+■ 데이터 출처
+'읽어주세요.txt' 의 '데이터 출처' 를 봐 주세요.
