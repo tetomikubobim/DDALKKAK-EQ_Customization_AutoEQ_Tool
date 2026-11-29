@@ -20,7 +20,7 @@ EqualizerAPO 등 PEQ 적용 가능한 프로그램이 필요
 
 ### 딸칵EQ의 차별점
 
-1. Squiglink의 AutoEQ와 달리 기본 상태로도 딥에 대한 과보정을 방지
+1. Squiglink의 AutoEQ와 달리 기본 상태로도 뾰족한 딥이나 롤오프 등에 대한 과보정을 방지
 2. 좌우 편차 보정 가능
 3. 사인 스윕 재생(4k~13k)을 통해 실제 피크 발생 위치를 조정(만약 위치가 다를 시 보정 위치를 옮기고, 필요 이상으로 깎인 곳은 되돌릴 수 있음)
 4. 션 올리브의 2025 하만 타겟 연구로 나온 프리셋을 바탕으로 타겟에 원하는 양념 가능(저음이나 고음을 범위 내에서 더 늘리거나 줄이거나)
@@ -98,7 +98,7 @@ Requires a program that can apply PEQ, such as EqualizerAPO.
 
 ### What makes DDALKKAK EQ different
 
-1. Unlike Squiglink's AutoEQ, it prevents over-correction of dips even with default settings
+1. Unlike Squiglink's AutoEQ, it prevents over-correction of sharp dips, roll-offs, etc. even with default settings
 2. Left/right imbalance correction
 3. Sine sweep playback (4k–13k) to locate where peaks actually occur in your ear (if the position differs, the correction is moved there, and places cut more than needed can be restored)
 4. Season the target with presets from Dr. Sean Olive's 2025 Harman target research (more or less bass/treble within the studied range)
