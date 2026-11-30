@@ -243,16 +243,32 @@ def main():
     (TMP / "Ref L.txt").write_text("\n".join(f"{f}\t{v}" for f, v in zip(GRID, ref0 + 2)))
     (TMP / "Ref R.txt").write_text("\n".join(f"{f}\t{v}" for f, v in zip(GRID, ref0 + 4)))
     dt.open_squig = lambda parent, rig, kind, mode="meas": ([TMP / "Ref L.txt", TMP / "Ref R.txt"], tgt_ph)
+    asked_ear = []
+    # 다른 기기 측정 타겟 → 개인화를 쓸지 물어봄 (측정에서 만든 타겟이라 빼기 추천). 빼기 + 다음에도 물어봄
+    dt.ask_ear_off = lambda parent, name, from_meas, cur: asked_ear.append((name, from_meas, cur)) or (
+        (True, True) if from_meas else None)
+    st.ear.gains["8k"] = 2.0
+    n_with_ear = len(st.all_filters())
     dt.btn_target_up.click()
     assert st.target is not None and st.target.name == tgt_ph.title, (st.target, tgt_ph.title)
+    assert asked_ear == [(tgt_ph.title, True, None)], asked_ear
+    assert st.ear_off and dt.chk_ear_off.isChecked() and not st.ear_applied()
+    assert not any("개인화" in f.label for f in st.all_filters()), "저장 EQ 에서 개인화 빠짐"
+    assert any("개인화" in f.label for f in st.all_filters(ear=st.ear)), "개인화 탭 예측(ear 직접 넘김)은 그대로"
+    dt.chk_ear_off.setChecked(False)                      # 기기 보정 탭 체크로 다시 켜기
+    assert not st.ear_off and st.ear_applied()
+    dt.chk_ear_off.setChecked(True)
+    assert st.ear_off
     assert user_items() == ["My", tgt_ph.title] and st.fit is not None, user_items()
     assert dt.user_cb.currentText() == tgt_ph.title, "지금 타겟이 드롭다운에 표시"
     assert not any(b.isChecked() for b in dt.target_btns), "내 타겟을 쓰는 중엔 버튼은 모두 꺼짐"
     # 드롭다운으로 다른 내 타겟 고르기 → 버튼으로 돌아가면 드롭다운은 '고르기…'
     dt.user_cb.setCurrentIndex(1); dt.user_cb.activated.emit(1)
     assert st.target.name == "My" and st.fit is not None
+    assert asked_ear[-1] == ("My", False, None) and not st.ear_off, "측정 아닌 내 타겟: 물어보되 닫으면 그대로"
     dt.target_btns[DF_I].click()
     assert st.target.name == "5128 DF" and dt.user_cb.currentIndex() == 0 and dt.target_btns[DF_I].isChecked()
+    assert not st.ear_off and not st.is_user_target() and len(asked_ear) == 2, "내장 타겟은 안 물어보고 개인화 그대로"
     # 내 타겟 삭제: 지금 쓰는 타겟을 지우면 기본 타겟으로
     dt.user_cb.setCurrentIndex(1); dt.user_cb.activated.emit(1)
     my_path = st.target.path
@@ -260,7 +276,12 @@ def main():
     assert not my_path.exists() and user_items() == [tgt_ph.title], user_items()
     assert st.target is not None and st.target.name != "My" and st.fit is not None
     dt.user_cb.setCurrentIndex(1); dt.user_cb.activated.emit(1)
-    assert st.target.name == tgt_ph.title
+    assert st.target.name == tgt_ph.title and st.ear_off and asked_ear[-1] == (tgt_ph.title, True, True), "결정은 타겟마다 저장"
+    st.set_ear_off(True, ask=False)                        # '다시 묻지 않기'
+    n_ask = len(asked_ear)
+    dt.target_btns[DF_I].click(); dt.user_cb.setCurrentIndex(1); dt.user_cb.activated.emit(1)
+    assert len(asked_ear) == n_ask and st.ear_off
+    st.ear.gains.pop("8k", None)
     from app.core.fr import load_on_grid as _log
     from app.core.fr import normalize_at as _na
     assert np.allclose(_log(st.target.path), _na(ref0), atol=2e-3), "L/R 평균, 1kHz = 0dB"

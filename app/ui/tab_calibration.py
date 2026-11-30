@@ -336,7 +336,11 @@ class CalibrationTab(QWidget):
         return self.pb.listen_spl - REF_BELOW_LISTEN_DB
 
     def _update_fit_note(self):
-        self.fit_lb.setText(FIT_NOTE.get(self.state.kind, FIT_NOTE["IEM"]))
+        note = FIT_NOTE.get(self.state.kind, FIT_NOTE["IEM"])
+        if self.state.ear_off:
+            note = ("⚠ 지금 타겟은 '개인화 빼기'로 되어 있어서 여기서 맞춘 고역 개인화는 저장 EQ 에 안 들어가요 "
+                    "(좌우 밸런스는 들어가요). 다시 쓰려면 '1. EQ (기기 보정)' 탭에서 체크를 푸세요.\n" + note)
+        self.fit_lb.setText(note)
 
     def _fit_notice(self):
         """처음 단계를 시작할 때 한 번: 착용 주의."""
@@ -441,6 +445,8 @@ class CalibrationTab(QWidget):
         if self.state.fill_version != self._fill_seen:
             self._fill_seen = self.state.fill_version
             self._drop_fill_progress()
+        if what == "ear":
+            self._update_fit_note()
         if what in ("all", "ear", "target", "pref_live", "tilt", "fit"):
             self._fill_list()
 

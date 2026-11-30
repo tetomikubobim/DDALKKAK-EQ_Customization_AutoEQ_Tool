@@ -229,7 +229,7 @@ class ExportTab(QWidget):
                 m = align_to(m, tgt)
         self.plot.set_curve("meas", m, "#111111", 1.4, name="측정치")
         self.plot.set_curve("target", st.personal_target_curve(), "#e0533d", 2, dash=True, name=st.target_label())
-        self.plot.set_curve("result", st.corrected_curve(), "#1f6fd1", 2.2, name="보정 결과 (개인화 포함)" if st.ear.filters() else "보정 결과")
+        self.plot.set_curve("result", st.corrected_curve(), "#1f6fd1", 2.2, name="보정 결과 (개인화 포함)" if st.ear_applied() else "보정 결과")
 
     on_save = None                    # MainWindow 연결: 상단 '저장'과 같은 동작 (이름 묻기·덮어쓰기 확인)
 

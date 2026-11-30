@@ -424,7 +424,16 @@ def test_profile_roundtrip():
 
 
 def test_scan_targets():
-    t = scan_targets()
+    # 내장 타겟만 보기: 실제 사용자 타겟 폴더(%APPDATA%)에 넣어 둔 내 타겟이 목록에 끼지 않게 빈 폴더로
+    import tempfile
+    from app.core import paths
+    real = paths.user_targets_dir
+    empty = Path(tempfile.mkdtemp())
+    paths.user_targets_dir = lambda: empty
+    try:
+        t = scan_targets()
+    finally:
+        paths.user_targets_dir = real
     iem = [s.name for s in t[("5128", "IEM")]]
     hp = [s.name for s in t[("5128", "HP")]]
     print("  5128 이어폰:", iem, "/ 헤드폰:", hp)

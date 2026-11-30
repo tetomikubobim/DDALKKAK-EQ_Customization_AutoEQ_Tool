@@ -6,6 +6,8 @@
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 
 from .core.filters import Biquad, chain_sos, chain_response_db
@@ -17,6 +19,7 @@ from .core.calibration import EarOffsets, HIGH_KEYS
 from .core.balance import balance_channels, ChannelEQ
 from .core.export import final_filters
 from .core.profile import Profile
+from .core import paths, ui_prefs
 
 
 class AppState:
@@ -136,7 +139,11 @@ class AppState:
         df = next((s for s in specs if s.is_df and not s.is_moa), None)
         # 기본 타겟: 이어폰 = 목록 첫째(5128 은 Harman 2025 MoA 평균), 헤드폰 = DF (+ 기본 틸트 -1 = Squig WARM DF)
         # — Harman 2025 연구는 이어폰만 대상이라 헤드폰엔 근거가 없음 (MoA·C1~C4 는 고를 수는 있게 목록에 둠)
-        default = df if (self.kind == "HP" and df is not None) else (specs[0] if specs else None)
+        # 711·GRAS 는 Harman IE 2019v2 / OE 2018 이 기본 (DF 는 개인화 예측용으로 같이 넣은 것 — 목록 정렬상 맨 앞이라 건너뜀)
+        if self.rig == "5128":
+            default = df if (self.kind == "HP" and df is not None) else (specs[0] if specs else None)
+        else:
+            default = next((s for s in specs if not s.is_df), specs[0] if specs else None)
         spec = next((s for s in specs if s.name == prefer), default)
         self.df_curve = df.curve() if df else None
         self.select_target(spec, notify=False)
@@ -525,7 +532,9 @@ class AppState:
         p = pref or self.pref
         # 취향 필터는 선보정(MoA 평균)에서 달라진 만큼만 — 취향을 안 건드리면 없음
         pf = self.pref_delta(p).filters() if lay.get("pref", True) else []
-        ef = (ear or self.ear).filters(treble_rel=self.treble_rel(p)) if lay.get("ear", True) else []
+        # 개인화를 뺀 타겟(다른 기기 측정 등)이면 빼기. ear 를 직접 넘긴 계산(개인화 탭의 크기 예측)은 그대로
+        ear_on = lay.get("ear", True) and (ear is not None or not self.ear_off)
+        ef = (ear or self.ear).filters(treble_rel=self.treble_rel(p)) if ear_on else []
         flt = final_filters(dev, pf, ef)
         if extra:
             flt = flt + [f for f in extra if abs(f.gain) >= 0.05]
@@ -544,6 +553,52 @@ class AppState:
     def treble_rel(self, pref: Pref | None = None) -> float:
         """고음 셸프의 타겟 기준 조정값 (고역 피크 합계 제한에 씀)."""
         return (pref or self.pref).treble - self.pref_base.treble
+
+    # ---------- 다른 기기 타겟일 때 개인화 빼기 ----------
+    # 개인화는 '평균 귀 → 내 귀' 보정이라 평균 귀 기준 타겟(DF·Harman·리뷰어 선호 타겟)에서만 의미가 있음.
+    # 다른 이어폰 측정을 타겟으로 쓰면 그 이어폰도 내 귀를 거쳐 들리므로, 얹으면 내 귀 보정이 두 번 들어감.
+    # 파일만으로는 구분이 안 돼서 내 타겟(사용자 폴더)을 고를 때 물어보고, 타겟마다 결정을 앱 설정에 저장.
+    EAR_OFF_PREF = "ear_off_targets"
+
+    def is_user_target(self, spec: TargetSpec | None = None) -> bool:
+        spec = spec if spec is not None else self.target
+        if spec is None or spec.is_moa:
+            return False
+        try:
+            Path(spec.path).resolve().relative_to(paths.user_targets_dir().resolve())
+            return True
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _ear_key(spec: TargetSpec) -> str:
+        return f"{spec.rig}|{spec.kind}|{spec.name}"
+
+    def ear_off_decision(self, spec: TargetSpec | None = None) -> dict | None:
+        """{'off': 개인화 뺌, 'ask': 고를 때 다시 물어봄} 또는 None (아직 안 물어봄)."""
+        spec = spec if spec is not None else self.target
+        if not self.is_user_target(spec):
+            return None
+        d = ui_prefs.get(self.EAR_OFF_PREF, {}).get(self._ear_key(spec))
+        return d if isinstance(d, dict) else None
+
+    @property
+    def ear_off(self) -> bool:
+        d = self.ear_off_decision()
+        return bool(d and d.get("off"))
+
+    def set_ear_off(self, off: bool, ask: bool = True, spec: TargetSpec | None = None):
+        spec = spec if spec is not None else self.target
+        if not self.is_user_target(spec):
+            return
+        allp = dict(ui_prefs.get(self.EAR_OFF_PREF, {}))
+        allp[self._ear_key(spec)] = {"off": bool(off), "ask": bool(ask)}
+        ui_prefs.put(self.EAR_OFF_PREF, allp)
+        self.notify("ear")
+
+    def ear_applied(self) -> bool:
+        """저장 EQ 에 개인화 필터가 실제로 들어가는지 (그래프 범례용)."""
+        return bool(self.ear.filters()) and not self.ear_off
 
     def ear_filters(self, pref: Pref | None = None, ear: EarOffsets | None = None, skip=()) -> list:
         return (ear or self.ear).filters(skip=skip, treble_rel=self.treble_rel(pref))
@@ -570,10 +625,10 @@ class AppState:
     def pref_range_band(self) -> tuple[np.ndarray, np.ndarray] | None:
         """
         그래프용 '취향 범위' 띠 (위, 아래) = DF + Harman 2025 연구에서 관찰된 저음·고음 범위
-        (DF 대비 저음 +2~+9 / 고음 -5~+2, 같은 셸프 필터). 이어폰·헤드폰 모두 표시, DF 가 없는 장비는 None.
+        (DF 대비 저음 +2~+9 / 고음 -5~+2, 같은 셸프 필터). 이어폰·헤드폰 모두 표시, 5128 만 (711·GRAS 는 None).
         틸트·점 편집과 상관없이 DF 기준 고정 (내 타겟이 연구 범위 어디쯤인지 보는 용도 — 판정·제한은 안 함).
         """
-        if self.df_curve is None:
+        if self.df_curve is None or self.rig != "5128":     # 연구 값은 5128 DF 기준이라 다른 장비엔 안 그림
             return None
         from .core.targets import BOUNDS_MOA
         b, t = BOUNDS_MOA["bass"], BOUNDS_MOA["treble"]
@@ -711,7 +766,7 @@ class AppState:
         t = self.personal_target_curve(pending=False)
         if t is None:
             return None
-        return t + chain_response_db(self.ear_filters(), GRID)
+        return t if self.ear_off else t + chain_response_db(self.ear_filters(), GRID)
 
     def corrected_curve(self) -> np.ndarray | None:
         """측정치 + 최종 EQ (화면 표시용)."""

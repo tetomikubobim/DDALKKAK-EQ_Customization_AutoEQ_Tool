@@ -20,7 +20,7 @@ from ..core.export import equalizer_apo_text
 from ..core.filters import preamp_for
 from ..core.fr import GRID, align_to, load_on_grid, read_fr_file
 from ..core.profile import safe_filename
-from ..core.targets import RIGS, KINDS, KIND_LABELS, TILT_RANGE, measurement_target_text
+from ..core.targets import RIGS, KINDS, KIND_LABELS, TILT_RANGE, measurement_target_text, is_measurement_target
 from ..core.fitting import AUTOEQ_SAFE_HI
 from .common import FRPlot, Y_SPANS, heading, hint, y_span
 from . import theme
@@ -86,6 +86,42 @@ def ask_meas_pick_dialog(parent, names: list[str], chans, target, mismatch: floa
     lay.addLayout(row)
     dlg.exec()
     return choice["v"]
+
+def ask_ear_off_dialog(parent, name: str, from_meas: bool, current_off: bool | None) -> tuple[bool, bool] | None:
+    """
+    내 타겟을 고를 때: 이 타겟에 개인화를 쓸지. 반환 (개인화 뺌, 다음에도 물어봄) 또는 None (닫음 = 그대로).
+    from_meas: '타겟 업로드'로 다른 기기의 측정에서 만든 타겟 (이때는 빼기를 추천).
+    """
+    from PySide6.QtWidgets import QDialog
+    dlg = QDialog(parent)
+    dlg.setWindowTitle("이 타겟에 개인화를 쓸까요?")
+    lay = QVBoxLayout(dlg)
+    lay.addWidget(heading(f"'{name}' — 개인화를 쓸까요?"))
+    first = ("이 타겟은 다른 기기의 측정에서 만들었어요. " if from_meas else
+             "이 타겟이 다른 이어폰·헤드폰의 측정이라면 개인화는 빼는 게 좋아요. ")
+    lay.addWidget(hint(
+        first + "개인화는 '측정 더미(평균 귀)와 내 귀의 차이'를 메우는 보정이에요. 다른 기기를 따라 할 때는 "
+        "그 기기도 내 귀에 끼면 같은 차이를 겪어서, 개인화를 얹으면 내 귀 보정이 두 번 들어가 오히려 달라져요.\n"
+        "DF 를 바탕으로 만든 선호 타겟(리뷰어 타겟 등)이라면 그대로 써도 돼요. "
+        "좌우 밸런스는 어느 쪽이든 그대로 들어가요. 개인화 값은 지우지 않아서 나중에 다시 켤 수 있어요."))
+    again = QCheckBox("이 타겟은 다음에 고를 때 다시 묻지 않기")
+    lay.addWidget(again)
+    row = QHBoxLayout()
+    choice = {"v": None}
+    rec_off = from_meas if current_off is None else current_off
+    opts = [("개인화 빼기" + (" (추천)" if rec_off else ""), True),
+            ("개인화 그대로 쓰기" + ("" if rec_off else " (추천)"), False)]
+    if not rec_off:
+        opts.reverse()
+    for text, v in opts:
+        b = QPushButton(text)
+        b.setMinimumHeight(36)
+        b.clicked.connect(lambda _=False, v=v: (choice.__setitem__("v", v), dlg.accept()))
+        row.addWidget(b)
+    lay.addLayout(row)
+    dlg.exec()
+    return None if choice["v"] is None else (choice["v"], not again.isChecked())
+
 
 FILTER_TYPES = ("PK", "LSC", "HSC")
 NO_MEAS_TEXT = "측정치 없음 · Squiglink txt (L/R 같이 선택하면 평균)"
@@ -185,6 +221,7 @@ class DeviceTab(QWidget):
         self._refit_timer.setInterval(400)
         self._refit_timer.timeout.connect(self._auto_refit)
         self.ask_meas_pick = ask_meas_pick_dialog      # 테스트에서 바꿔 끼울 수 있게
+        self.ask_ear_off = ask_ear_off_dialog
         self._dragging = False                          # 그래프 점을 끄는 중
         from .squig_dialog import pick_squig_measurement
         self.open_squig = pick_squig_measurement        # 테스트에서 바꿔 끼울 수 있게
@@ -370,6 +407,11 @@ class DeviceTab(QWidget):
         self.btn_target_folder = QPushButton("타겟 폴더")
         mrow.addWidget(self.btn_target_folder)
         tg.addLayout(mrow, 2, 1)
+        # 내 타겟일 때만: 다른 기기를 따라 하는 타겟이면 개인화를 뺌 (고를 때 물어본 결과, 여기서 바꿀 수 있음)
+        self.chk_ear_off = QCheckBox("이 타겟엔 개인화 빼기 (다른 기기를 따라 할 때)")
+        self.chk_ear_off.setToolTip("개인화는 평균 귀와 내 귀의 차이를 메우는 보정이라, 다른 이어폰·헤드폰의 측정을 "
+                                    "타겟으로 쓸 때는 빼는 게 맞아요. 좌우 밸런스는 그대로 들어가요.")
+        tg.addWidget(self.chk_ear_off, 3, 1)
         tg.setColumnStretch(1, 1)
         right.addLayout(tg)
         self.target_group = QButtonGroup(self)
@@ -435,6 +477,7 @@ class DeviceTab(QWidget):
         self.span_cb.currentIndexChanged.connect(lambda i: FRPlot.set_y_span(self.span_cb.itemData(i)) if i >= 0 else None)
         self.user_cb.activated.connect(self._on_user_cb)
         self.btn_user_del.clicked.connect(self._delete_user_target)
+        self.chk_ear_off.toggled.connect(self._on_ear_off)
         state.subscribe(self.refresh)
         self.refresh("all")
 
@@ -481,6 +524,27 @@ class DeviceTab(QWidget):
             return
         self.state.select_target(spec)
         self._auto_refit()
+        self._check_ear_off()
+
+    def _check_ear_off(self):
+        """내 타겟을 골랐으면 개인화를 쓸지 물어봄 ('다시 묻지 않기'를 골랐으면 저장된 결정 그대로)."""
+        st = self.state
+        if not st.is_user_target():
+            return
+        d = st.ear_off_decision()
+        if d is not None and not d.get("ask", True):
+            return
+        r = self.ask_ear_off(self, st.target.name, is_measurement_target(st.target.path),
+                             None if d is None else bool(d.get("off")))
+        if r is not None:
+            st.set_ear_off(*r)
+
+    def _on_ear_off(self, on: bool):
+        st = self.state
+        if self._updating or not st.is_user_target() or bool(on) == st.ear_off:
+            return
+        d = st.ear_off_decision()
+        st.set_ear_off(bool(on), True if d is None else bool(d.get("ask", True)))
 
     def _on_user_cb(self, i: int):
         if 1 <= i <= len(self._user_specs):
@@ -697,6 +761,7 @@ class DeviceTab(QWidget):
         if spec is not self.state.target and self._ok_to_drop_points():
             self.state.select_target(spec)              # 불러온 기기를 바로 타겟으로
             self._auto_refit()
+            self._check_ear_off()
 
     # ================= 측정치 / AutoEQ =================
     @staticmethod
@@ -936,6 +1001,9 @@ class DeviceTab(QWidget):
                 self.user_cb.setCurrentIndex(ui)
                 self.user_cb.blockSignals(False)
             self.btn_user_del.setEnabled(bool(self._user_specs))
+            mine = st.is_user_target()
+            self.chk_ear_off.setVisible(mine)
+            self.chk_ear_off.setChecked(mine and st.ear_off)
             if what == "all":
                 self._show_autoeq()
 
@@ -977,17 +1045,29 @@ class DeviceTab(QWidget):
         self.preamp_lb.setText(f"Pre-amp: {preamp_for(flt):.1f} dB")
         self._update_total_warn(flt)
 
+        # 범례: 실제로 쓰는 측정이 어느 쪽인지 같이 표시 (안 고른 쪽은 아래 회색 선)
+        names = [Path(f).name for f in st.measurement_files]
+        if len(st.measurement_channels) > 1:
+            if st.meas_pick < 0:
+                used = "L/R 평균"
+            elif st.meas_pick < len(names):
+                used = channel_label(names[st.meas_pick], st.meas_pick)
+            else:
+                used = f"측정 {st.meas_pick + 1}"
+            meas_name = f"측정치 · {used}"
+        else:
+            meas_name = "측정치"
         if st.fit is not None:
-            self.plot.set_curve("meas", st.fit.measurement_aligned, "#111111", 1.4, name="측정치")
-            self.plot.set_curve("result", st.corrected_curve(), "#1f6fd1", 2.2, name="보정 결과 (개인화 포함)" if st.ear.filters() else "보정 결과")
+            self.plot.set_curve("meas", st.fit.measurement_aligned, "#111111", 1.4, name=meas_name)
+            self.plot.set_curve("result", st.corrected_curve(), "#1f6fd1", 2.2, name="보정 결과 (개인화 포함)" if st.ear_applied() else "보정 결과")
             self.fit_lb.setText(f"오차 {st.fit.error_before:.2f} → {st.fit.error_after:.2f} dB  ·  "
                                 f"필터 {len(st.device_fit)}개")
         else:
             m, tgt = st.measurement, st.device_target()
             if m is not None and tgt is not None:
                 m = align_to(m, tgt)
-            self.plot.set_curve("meas", m, "#111111", 1.4, name="측정치")
-            self.plot.set_curve("result", None, "#1f6fd1", name="보정 결과 (개인화 포함)" if st.ear.filters() else "보정 결과")
+            self.plot.set_curve("meas", m, "#111111", 1.4, name=meas_name)
+            self.plot.set_curve("result", None, "#1f6fd1", name="보정 결과 (개인화 포함)" if st.ear_applied() else "보정 결과")
             self.fit_lb.setText("")
         # 좌우 측정이 여러 개면 고르지 않은 쪽을 옅은 회색으로 (보정 결과와 같은 높이에 맞춰)
         ref = st.fit.measurement_aligned if st.fit is not None else None
@@ -997,7 +1077,9 @@ class DeviceTab(QWidget):
             if len(st.measurement_channels) > 1 and i < len(st.measurement_channels) and i != st.meas_pick \
                     and tgt is not None:
                 y = align_to(st.measurement_channels[i], tgt if ref is None else ref)
-            name = (Path(st.measurement_files[i]).name if i < len(st.measurement_files) else f"측정 {i + 1}") \
-                if y is not None else None
+            name = None
+            if y is not None:      # 한쪽만 고르면 '안 쓴 쪽', 평균이면 평균에 들어간 각 채널
+                name = ("안 쓴 쪽 · " if st.meas_pick >= 0 else "") + \
+                    (channel_label(names[i], i) if i < len(names) else f"측정 {i + 1}")
             self.plot.set_curve(f"meas_ch{i}", y, "#A1A1A8", 1.0, name=name)
         self._draw_points()

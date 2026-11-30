@@ -302,9 +302,21 @@ def level_at(levels: list[float], idx: float) -> float:
     return levels[lo] * (1 - t) + levels[hi] * t
 
 
+MEAS_TARGET_HEAD = "* DDALKKAK EQ target from measurement"
+
+
+def is_measurement_target(path) -> bool:
+    """'타겟 업로드'로 다른 기기의 측정에서 만든 타겟 파일인지 (첫 줄 주석으로 판단)."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.readline().startswith(MEAS_TARGET_HEAD)
+    except OSError:
+        return False
+
+
 def measurement_target_text(curves: list, source: str = "") -> str:
     """다른 기기의 측정(L/R)을 타겟 txt 로: 채널 평균, 1kHz = 0dB. 첫 줄은 출처 주석."""
     from .fr import average_channels, normalize_at
     y = normalize_at(average_channels([np.asarray(c, float) for c in curves]))
-    head = "* DDALKKAK EQ target from measurement" + (f": {source}" if source else "")
+    head = MEAS_TARGET_HEAD + (f": {source}" if source else "")
     return head + "\n" + "\n".join(f"{f:.4f}\t{v:.3f}" for f, v in zip(GRID, y)) + "\n"
