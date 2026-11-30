@@ -26,13 +26,15 @@
 2. 좌우 편차 보정 가능
 3. 사인 스윕 재생(4k~13k)을 통해 실제 피크 발생 위치를 조정(만약 위치가 다를 시 보정 위치를 옮기고, 필요 이상으로 깎인 곳은 되돌릴 수 있음)
 4. 션 올리브의 2025 하만 타겟 연구로 나온 프리셋을 바탕으로 타겟에 원하는 양념 가능(저음이나 고음을 범위 내에서 더 늘리거나 줄이거나)
-5. ★ 개인화 과정을 통한 보정 필터의 커스텀 가능. 정확히는 표준 두상(5128)에서 같은 크기로 들리도록 맞춘 기준대역과 고역대(6k, 8k...) 간의 노이즈를 번갈아 틀고, 둘의 크기를 비교해서 그 결과를 바탕으로 보정 필터를 수정함. 이로 인해 5128에서 나타나는 고역대의 과장 등을 실질적으로 보정 가능.★
-6. 유저가 마우스로 타겟을 직접 수정할 수도 있음
+5. ★ 개인화 과정을 통한 보정 필터의 커스텀 가능. 정확히는 기준 대역(1k)과 고역대(3.5k, 6k, 8k...) 노이즈를 평균적인 귀라면 같은 크기로 들리도록(측정 장비의 DF와 등청감 곡선 기준) 맞춰 번갈아 재생함. 사용자가 어느 쪽이 더 큰지 고르면, 그 차이(= 평균 귀와 내 귀의 차이)만큼 보정 필터를 수정함. 이로 인해 5128에서 나타나는 고역대의 과장 등을 실질적으로 보정 가능.★
+6. 유저가 마우스로 타겟을 직접 수정할 수 있음
+7. 스크린샷으로 타겟을 불러오기 가능(x축y축 단위까지 전부, 타겟대비 보정값이 아닌 RAW 데이터를 한쪽 채널만 보이게 캡쳐)
+8. 다른 이어폰을 타겟으로 불러와 모사 가능(이 경우 개인화는 빼는 걸 추천 — 좌우 매칭은 그대로 적용)
 
 ### 기본 사용법 (간략하게)
 
 0. Releases에서 zip을 받아 압축을 풀고 DDALKKAK_EQ.exe 실행
-1. 원하는 타겟을 고른 다음(기본으로 되어 있는 타겟 그대로 두는 거 추천) 프로그램 내에서 squig.link 라이브러리를 검색하거나 측정 파일(.txt 또는 .csv)을 직접 첨부해서 리시버의 측정치를 업로드 → 자동 보정 적용
+1. 원하는 타겟을 고른 다음(기본으로 되어 있는 타겟 그대로 두는 거 추천) 프로그램 내에서 squig.link 라이브러리를 검색하거나 측정 파일(txt/csv/jpg/png)을 직접 첨부해서 리시버의 측정치를 업로드 → 자동 보정 적용
 2. (선택 과정) 착용 상태 확인과 사인 스윕으로 고역 피크 위치를 확인, 좌우 채널의 보정도 가능
 3. 좁은 대역의 노이즈 크기 비교 A/B 테스트를 통한 고역대, 초고역대의 개인화
 4. 실제 음원이나 내장 합성음의 A/B 테스트를 통해 저역과 고역의 취향 보정
@@ -107,13 +109,15 @@ Special thanks to Dr. Sean Olive and Squiglink
 2. Left/right imbalance correction
 3. Sine sweep playback (4k–13k) to locate where peaks actually occur in your ear (if the position differs, the correction is moved there, and places cut more than needed can be restored)
 4. Season the target with presets from Dr. Sean Olive's 2025 Harman target research (more or less bass/treble within the studied range)
-5. ★ Customizable correction filters through a personalization process. Specifically, it alternates noise between a reference band and high frequencies (6k, 8k, …), level-matched to sound equally loud on a standard head (B&K 5128), and adjusts the correction filters based on which one you hear as louder. This effectively corrects things like the treble exaggeration seen on the 5128.★
+5. ★ Customizable correction filters through a personalization process. Specifically, it alternates noise between a reference band (1k) and high frequencies (3.5k, 6k, 8k, …), level-matched so that an average ear would hear them equally loud (based on the measurement rig's DF and equal-loudness contours). You pick which one sounds louder, and the correction filters are adjusted by that difference (= the difference between an average ear and yours). This effectively corrects things like the treble exaggeration seen on the 5128.★
 6. You can edit the target directly with the mouse
+7. Load a graph screenshot (with the x/y axis labels visible; capture the raw measurement, not a target-compensated one, with only one channel shown)
+8. Use another IEM as the target to emulate it (leaving personalization out is recommended in this case — left/right matching still applies)
 
 ### Basic usage (short)
 
 0. Download the zip from Releases, extract it, and run DDALKKAK_EQ.exe
-1. Pick a target (keeping the default is recommended), then search the squig.link library inside the app or attach a measurement file (.txt or .csv) to load your headphone/IEM measurement → automatic correction is applied
+1. Pick a target (keeping the default is recommended), then search the squig.link library inside the app or attach a measurement file (txt/csv/jpg/png) to load your headphone/IEM measurement → automatic correction is applied
 2. (Optional) Check the fit/seal and find treble peak positions with the sine sweep; left/right channel balance can also be corrected
 3. Personalize the treble and upper treble with narrow-band noise loudness A/B tests
 4. Tune bass and treble to taste with A/B tests on real music or the built-in synthetic mix
