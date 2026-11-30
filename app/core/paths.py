@@ -8,7 +8,7 @@ from pathlib import Path
 
 APP_NAME = "DDALKKAK EQ"          # 영문 이름
 APP_NAME_KO = "딸깍EQ"             # 한글 이름
-APP_VERSION = "1.0.0"             # 릴리스 태그(v1.0.0)와 같게 — 업데이트 확인이 이 값과 비교함
+APP_VERSION = "1.1.0"             # 릴리스 태그(v1.0.0)와 같게 — 업데이트 확인이 이 값과 비교함
 APP_TITLE = f"{APP_NAME} - {APP_NAME_KO}"
 DATA_DIR_NAME = "DDALKKAK_EQ"     # %APPDATA% 폴더 · exe 이름 (공백 없이)
 OLD_DATA_DIR_NAME = "PersonalEQ"  # 예전 이름 — 처음 실행 때 프로필 등을 새 폴더로 복사

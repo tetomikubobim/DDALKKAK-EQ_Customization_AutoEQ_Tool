@@ -1,14 +1,18 @@
-"""Squiglink 검색 창: 모든 Squiglink 사이트에서 기기를 찾아 측정(L/R)을 바로 불러옴."""
+"""
+불러오기 창: 모든 Squiglink 사이트에서 기기를 찾아 측정(L/R)을 바로 불러오거나, PC 의 파일을 고름.
+mode = "meas" (보정할 기기의 측정) | "target" (다른 기기의 측정을 타겟으로 삼기, 또는 타겟 txt)
+"""
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLineEdit, QComboBox, QPushButton, QLabel,
                                QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView, QMessageBox,
-                               QApplication)
+                               QApplication, QFileDialog)
 
 from ..core import paths
 from ..core import squig
+from ..core.digitize import CAUTION, is_image
 from .common import hint
 from . import theme
 
@@ -30,21 +34,32 @@ MAX_ROWS = 300
 class SquigDialog(QDialog):
     COLS = ["기기", "변형", "사이트", "종류", "장비"]
 
-    def __init__(self, parent, rig: str, kind: str, index: squig.SquigIndex | None = None):
+    def __init__(self, parent, rig: str, kind: str, index: squig.SquigIndex | None = None, mode: str = "meas"):
         super().__init__(parent)
-        self.setWindowTitle("Squiglink에서 측정 찾기")
+        self.mode = mode
+        self.setWindowTitle("타겟 불러오기" if mode == "target" else "측정치 불러오기")
         self.resize(900, 600)
         self.rig, self.kind = rig, kind
         self.index = index or get_index()
-        self.result: tuple[list, squig.SquigPhone] | None = None
+        # (파일 경로들, SquigPhone) — PC 에서 고른 파일이면 SquigPhone 자리가 None
+        self.result: tuple[list, squig.SquigPhone | None] | None = None
         self._shown: list[squig.SquigPhone] = []
         self._seen_version = -1
+        self.read_capture = _read_capture                # 테스트에서 바꿔 끼울 수 있게
 
         lay = QVBoxLayout(self)
-        lay.addWidget(hint(
-            f"지금 설정: 장비 {rig} · {KIND_NAMES.get(kind, kind)}. 검색은 모든 Squiglink 사이트에서 돼요. "
-            f"{KIND_NAMES.get(kind, kind)} 측정, 그리고 {rig} 장비로 잰 측정을 골라야 타겟이 맞아요 — "
-            "다른 종류이거나 장비가 다르거나 표시가 없는 측정은 주황색으로 보여요."))
+        kn = KIND_NAMES.get(kind, kind)
+        if mode == "target":
+            top = (f"다른 기기의 측정을 타겟으로 삼을 수 있어요 (L/R 평균). 지금 설정: 장비 {rig} · {kn}. "
+                   f"{rig} 장비로 잰 {kn} 측정을 골라야 비교가 맞아요 — 다른 종류이거나 장비가 다르거나 "
+                   "표시가 없는 측정은 주황색으로 보여요. 갖고 있는 타겟(txt/csv)나 그래프 캡처(png/jpg)는 아래 'PC에서 파일 선택'으로 넣어요.")
+        else:
+            top = (f"지금 설정: 장비 {rig} · {kn}. 검색은 모든 Squiglink 사이트에서 돼요. "
+                   f"{kn} 측정, 그리고 {rig} 장비로 잰 측정을 골라야 타겟이 맞아요 — "
+                   "다른 종류이거나 장비가 다르거나 표시가 없는 측정은 주황색으로 보여요. "
+                   "갖고 있는 측정 파일(txt/csv)이나 그래프 캡처(png/jpg)는 아래 'PC에서 파일 선택'으로 넣어요 "
+                   "(L/R 같이 선택하면 평균).")
+        lay.addWidget(hint(top + " 캡처는 " + CAUTION))
         row = QHBoxLayout()
         self.search_ed = QLineEdit()
         self.search_ed.setPlaceholderText("기기 이름 (예: blessing 3) 또는 Squiglink 공유 링크")
@@ -88,9 +103,12 @@ class SquigDialog(QDialog):
         lay.addWidget(self.note_lb)
         bot = QHBoxLayout()
         bot.addWidget(hint("측정은 각 사이트 운영자의 자료예요. 개인 보정용으로만 쓰세요."), 1)
-        self.btn_load = QPushButton("불러오기")
+        self.btn_local = QPushButton("PC에서 파일 선택…")
+        self.btn_local.setToolTip("측정(txt/csv) 또는 그래프 캡처(png/jpg). 캡처는 x축(Hz)·y축(dB) 숫자와 격자선이 보이게 찍어 주세요.")
+        self.btn_load = QPushButton("타겟으로 불러오기" if mode == "target" else "불러오기")
         theme.role(self.btn_load, "primary")
         self.btn_close = QPushButton("닫기")
+        bot.addWidget(self.btn_local)
         bot.addWidget(self.btn_load)
         bot.addWidget(self.btn_close)
         lay.addLayout(bot)
@@ -111,6 +129,7 @@ class SquigDialog(QDialog):
         self.table.itemSelectionChanged.connect(self._on_select)
         self.table.cellDoubleClicked.connect(lambda *_: self.load_selected())
         self.btn_load.clicked.connect(self.load_selected)
+        self.btn_local.clicked.connect(self.load_local)
         self.btn_close.clicked.connect(self.reject)
 
         self.index.start()
@@ -196,7 +215,7 @@ class SquigDialog(QDialog):
             return
         notes = squig.mismatch_notes(p.db, self.rig, self.kind)
         if p.db.base_url in self.index.blocked:
-            notes.append("이 사이트는 측정 파일을 직접 받는 걸 막아 뒀어요. 사이트에서 txt 를 받아 'FR 업로드'로 넣어 주세요.")
+            notes.append("이 사이트는 측정 파일을 직접 받는 걸 막아 뒀어요. 사이트에서 txt 를 받아 'PC에서 파일 선택'으로 넣어 주세요.")
         self.note_lb.setText("\n".join("⚠ " + n for n in notes))
 
     # ---------- 불러오기 ----------
@@ -216,7 +235,7 @@ class SquigDialog(QDialog):
             QApplication.restoreOverrideCursor()
             self.index.mark_blocked(p.db)
             self.run_search()
-            QMessageBox.warning(self, "받기 막힘", f"{e}\n\n사이트에서 측정 txt 를 받아 'FR 업로드'로 넣어 주세요.")
+            QMessageBox.warning(self, "받기 막힘", f"{e}\n\n사이트에서 측정 txt 를 받아 'PC에서 파일 선택'으로 넣어 주세요.")
             return
         except Exception as e:  # noqa: BLE001
             QApplication.restoreOverrideCursor()
@@ -226,13 +245,39 @@ class SquigDialog(QDialog):
         self.result = (files, p)
         self.accept()
 
+    def load_local(self):
+        if self.mode == "target":
+            files, _ = QFileDialog.getOpenFileNames(self, "타겟 txt 또는 그래프 캡처 선택", "",
+                                                    "타겟 (*.txt *.csv *.png *.jpg *.jpeg);;모든 파일 (*)")
+        else:
+            files, _ = QFileDialog.getOpenFileNames(self, "측정치 txt 또는 그래프 캡처 선택 (L/R 같이 선택 가능)", "",
+                                                    "측정치 (*.txt *.csv *.png *.jpg *.jpeg);;모든 파일 (*)")
+        if not files:
+            return
+        out = []
+        for f in files:
+            if is_image(f):
+                got = self.read_capture(self, f, self.mode)   # 캡처 → txt (취소하면 전체 취소)
+                if not got:
+                    return
+                out += [str(p) for p in got]
+            else:
+                out.append(f)
+        self.result = (out, None)
+        self.accept()
+
     def done(self, r):
         self._poll.stop()
         super().done(r)
 
 
-def pick_squig_measurement(parent, rig: str, kind: str):
-    """창을 띄워 고르게 함 → (파일 경로들, SquigPhone) 또는 None."""
-    dlg = SquigDialog(parent, rig, kind)
+def _read_capture(parent, path, mode):
+    from .capture_dialog import read_capture            # 쓸 때만 (이미지 처리 Qt 모듈)
+    return read_capture(parent, path, mode)
+
+
+def pick_squig_measurement(parent, rig: str, kind: str, mode: str = "meas"):
+    """창을 띄워 고르게 함 → (파일 경로들, SquigPhone 또는 None(PC 파일)) 또는 None(취소)."""
+    dlg = SquigDialog(parent, rig, kind, mode=mode)
     dlg.exec()
     return dlg.result

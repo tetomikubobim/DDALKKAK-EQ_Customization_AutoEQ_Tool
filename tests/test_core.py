@@ -18,7 +18,9 @@ from app.core.export import equalizer_apo_text, graphic_eq_text, final_filters  
 from app.core.profile import Profile, save_profile, load_profile  # noqa: E402
 
 DF_PATH = ROOT / "assets" / "targets" / "5128" / "IEM" / "5128 DF Target.txt"
-HARMAN_PATH = Path("/mnt/user-data/uploads/5169bada-Harman_2025_MoA_Average_Target.txt")
+# Squiglink 에서 받은 Harman 2025 MoA Average 파일 (저장소에 넣지 않음): 환경 변수나 저장소 최상위 'HARMAN MOA.txt'
+import os  # noqa: E402
+HARMAN_PATH = Path(os.environ.get("DDALKKAK_HARMAN_MOA", ROOT / "HARMAN MOA.txt"))
 
 
 def test_parser_variants():
@@ -35,18 +37,18 @@ def test_grid_matches_squiglink():
 
 
 def test_harman_moa_reproduction():
-    """DF + 평균 프리셋 필터 == Harman 2025 MoA Average (16k 이하, 레벨 오프셋 제외)"""
+    """DF + 평균 프리셋 필터(논문 셸프 그대로) == Harman 2025 MoA Average (18k 이하, 레벨 오프셋 제외)"""
     if not HARMAN_PATH.exists():
         print("  (Harman 파일 없음 — 건너뜀)")
         return
     df = load_on_grid(DF_PATH)
     h = load_on_grid(HARMAN_PATH)
     mine = personal_target(df, Pref(*MOA_AVG))
-    d = (mine - h)[GRID < 16000]
+    d = (mine - h)[GRID < 18500]
     d -= d.mean()
     rms = float(np.sqrt(np.mean(d ** 2)))
-    print(f"  Harman MoA 재현 RMS 오차: {rms:.3f} dB")
-    assert rms < 0.1
+    print(f"  Harman MoA 재현 RMS 오차: {rms:.3f} dB, 최대 {np.abs(d).max():.2f} dB")
+    assert rms < 0.1 and np.abs(d).max() < 0.25, "12kHz 위도 원본과 같아야 함 (초고역 되돌림 없음)"
 
 
 def test_shelf_matches_scipy():
@@ -260,21 +262,21 @@ def test_export_and_preamp():
 
 
 def test_air_shelf_and_merge():
-    # A안: 고음 셸프를 올리고 내려도 초고역(18k~)은 원래대로
+    # 논문 셸프 그대로: 고음 셸프는 초고역(18k~20k)까지 거의 다 걸림 (12kHz 되돌림 없음)
     f = np.array([4000.0, 8000.0, 18000.0, 20000.0])
     for t in (-4.8, -1.8, 4.0):
         r = chain_response_db(Pref(0, t, 0).filters(), f)
-        assert abs(r[2]) < 0.35 and abs(r[3]) < 0.35 and abs(r[1]) > 0.4 * abs(t), (t, r)
-    # 초고역 단계와 되돌림 셸프는 같은 HSC 12k 로 합쳐짐
+        assert abs(r[2] - t) < 0.15 * abs(t) and abs(r[3] - t) < 0.15 * abs(t) and abs(r[1]) > 0.4 * abs(t), (t, r)
+    assert len(Pref(5.6, -1.8, 0).filters()) == 3 and not [x for x in Pref(5.6, -1.8, 0).filters() if x.fc == 12000]
+    # 12k 셸프는 개인화 '초고역' 단계만
     flt = final_filters([], Pref(5.6, -1.8, 0).filters(), EarOffsets({"air": 2.0, "10k": -1.0}).filters())
     hsc = [x for x in flt if x.kind == "HSC" and x.fc == 12000]
-    assert len(hsc) == 1 and abs(hsc[0].gain - 3.8) < 1e-6, hsc
-    # 초고역 0 + 고음 0 이면 12k 필터 없음
-    assert not [x for x in final_filters([], Pref(5, 0, 0).filters(), []) if x.fc == 12000]
+    assert len(hsc) == 1 and abs(hsc[0].gain - 2.0) < 1e-6, hsc
+    assert not [x for x in final_filters([], Pref(5, -3, 0).filters(), []) if x.fc == 12000]
     # 고역 합계 제한: 10k 포함, 올리는 쪽 +3 (고음 셸프 포함), 깎는 쪽 -5
     from app.core.calibration import HIGH_KEYS, CAL_STEPS as CS
     def boost(e, tr=0.0):
-        flt = e.filters(treble_rel=tr) + ([Biquad("HSC", 4304, tr, 0.41), Biquad("HSC", 12000, -tr, 0.71)] if tr else [])
+        flt = e.filters(treble_rel=tr) + ([Biquad("HSC", 4304, tr, 0.41)] if tr else [])
         r = chain_response_db(flt, GRID)
         return float(r[(GRID > 2500) & (GRID < 14000)].max())
     assert EarOffsets({"8k": 4, "10k": 4}).high_scale() < 1.0
@@ -591,6 +593,151 @@ def test_balance_and_export():
     assert txt.count("Filter") == 1 + len(L.filters) + len(R.filters)
     assert "Channel" not in equalizer_apo_text([Biquad("PK", 1000, 3, 1)], "t")
     assert "balance not included" in graphic_eq_text([], has_balance=True)
+
+
+def test_convolution_export():
+    import tempfile
+    import soundfile as sf
+    from app.core.balance import balance_channels
+    from app.core.export import (CONV_RATES, _written, conv_warnings, fmt_num, impulse_response,
+                                 write_convolution_wavs)
+    # 좌우 필터·프리앰프는 txt 에 적히는 반올림 값 그대로 (txt 와 같은 소리)
+    flt = [Biquad("LSC", 105, 6.0, 0.7), Biquad("PK", 3000, -4, 2), Biquad("HSC", 10000, 3, 0.7),
+           Biquad("PK", 20, 5, 4)]
+    L, R = balance_channels({"1k": 1.0, "8k": -1.0})
+    lens = []
+    for fs in CONV_RATES:
+        ir, pre = impulse_response(flt, fs, channels=(L, R))
+        assert ir.dtype == np.float32 and ir.shape[1] == 2
+        assert pre == preamp_for(flt), "txt 와 같은 프리앰프"
+        lens.append(len(ir))
+        m = 4 * len(ir)
+        fr = np.fft.rfftfreq(m, 1 / fs)
+        sel = (fr > 20) & (fr < 20000)
+        for k, c in enumerate((L, R)):
+            got = 20 * np.log10(np.abs(np.fft.rfft(ir[:, k], m)[sel]))
+            want = chain_response_db(flt + _written(c.filters), fr[sel], fs) + float(fmt_num(c.preamp)) + pre
+            assert np.max(np.abs(got - want)) < 0.02, (fs, k, np.max(np.abs(got - want)))
+        assert conv_warnings(flt, fs) == []
+    assert lens == sorted(lens) and lens[-1] >= 8 * lens[1], "레이트가 높을수록 탭이 길어짐"
+    assert conv_warnings([Biquad("PK", 22000, 2, 1)], 44100) and not conv_warnings([Biquad("PK", 22000, 2, 1)], 48000)
+    ir, pre = impulse_response([], 48000)
+    assert pre == 0 and ir[0, 0] == 1 and np.all(ir[1:] == 0) and np.array_equal(ir[:, 0], ir[:, 1])
+    tmp = Path(tempfile.mkdtemp())
+    paths = write_convolution_wavs(tmp, "IE200: 폼팁", flt, (44100, 48000))
+    assert [p.name for p in paths] == ["IE200_ 폼팁_44100.wav", "IE200_ 폼팁_48000.wav"]
+    info = sf.info(str(paths[1]))
+    assert info.samplerate == 48000 and info.channels == 2 and info.subtype == "FLOAT"
+
+
+SQUIG_LINES = (30, 40, 50, 60, 80, 100, 150, 200, 300, 400, 500, 600, 800, 1000, 1500, 2000, 3000, 4000,
+               5000, 6000, 8000, 10000, 15000)              # squig 처럼: 20Hz·20kHz 자리엔 선 없음, 150·1.5k·15k 있음
+
+
+def _render_graph(curves, W=800, H=460, f_lo=20, f_hi=20000, db_lo=40, db_hi=100, step=5, ss=4, lw=2.5,
+                  bg=(255, 255, 255), grid=(215, 215, 215), minor=None, freqs=None, watermark=None):
+    """
+    테스트용 FR 그래프 이미지 (numpy, 4배로 그린 뒤 줄여서 안티앨리어싱). curves = [(GRID 위 dB, (r,g,b))].
+    minor = 가로 격자 사이사이 흐린 보조선 색, watermark = 그래프 위 큰 글씨 띠 색.
+    """
+    from app.core.digitize import GRID_FREQS
+    Wh, Hh = W * ss, H * ss
+    img = np.empty((Hh, Wh, 3))
+    img[:] = bg
+    L, R, T, B = 60 * ss, (W - 20) * ss, 30 * ss, (H - 50) * ss
+    lx = lambda f: L + (np.log10(f) - np.log10(f_lo)) / (np.log10(f_hi) - np.log10(f_lo)) * (R - L)
+    ly = lambda d: B - (np.asarray(d) - db_lo) / (db_hi - db_lo) * (B - T)
+    for f in (GRID_FREQS if freqs is None else freqs):
+        if f_lo <= f <= f_hi:
+            x = int(round(lx(f)))
+            img[T:B, x:x + ss] = grid
+    for d in np.arange(db_lo, db_hi + 0.1, step):
+        y = int(round(float(ly(d))))
+        img[y:y + ss, L:R] = grid
+        if minor is not None and d + step / 2 < db_hi:
+            y2 = int(round(float(ly(d + step / 2))))
+            img[y2:y2 + ss, L:R] = minor
+    if watermark is not None:                                         # 워터마크 글자 띠 (선처럼 보이는 줄)
+        for k in range(3):
+            yw = int(B - (0.15 + 0.03 * k) * (B - T))
+            img[yw:yw + 2 * ss, L + (R - L) // 5:L + 3 * (R - L) // 5] = watermark
+    img[B + 6 * ss:B + 10 * ss, L:L + 200 * ss] = 40 if np.mean(bg) > 128 else 200   # 축 글자 대신 띠
+    half = lw * ss / 2
+    for y, rgb in curves:
+        xs = np.arange(int(lx(max(f_lo, GRID[0]))), int(lx(min(f_hi, GRID[-1]))))
+        fx = 10 ** (np.log10(f_lo) + (xs - L) / (R - L) * (np.log10(f_hi) - np.log10(f_lo)))
+        yy = ly(np.interp(np.log10(fx), np.log10(GRID), y))
+        for x, ya, yb in zip(xs, yy, np.r_[yy[1:], yy[-1]]):
+            lo, hi = int(min(ya, yb) - half), int(np.ceil(max(ya, yb) + half))
+            img[lo:hi, x] = rgb
+    return img.reshape(H, ss, W, ss, 3).mean(axis=(1, 3)).astype(np.uint8)
+
+
+def test_digitize_capture():
+    from app.core import digitize as dg
+    from app.core.fr import to_grid
+    rng = np.random.default_rng(3)
+    base = 70 + smooth(np.cumsum(rng.normal(0, 0.6, len(GRID))), 1 / 6)
+    base += 8 * np.exp(-((np.log10(GRID) - np.log10(6000)) / 0.03) ** 2)        # 고역 피크
+    other = base + 1.5 * np.sin(np.log10(GRID) * 3)
+    for step, lo, hi in ((5, 40, 100), (10, 20, 120)):
+        img = _render_graph([(base, (31, 119, 180)), (other, (214, 39, 40))], step=step, db_lo=lo, db_hi=hi)
+        ax = dg.detect_axes(img)
+        f0, f1 = ax.f_range
+        assert abs(np.log10(f0 / 20)) < 0.01 and abs(np.log10(f1 / 20000)) < 0.01, ax.f_range
+        assert ax.matched >= 20
+        cands = dg.candidates(img, ax)
+        assert len(cands) == 2, [(c.rgb, c.pixels) for c in cands]
+        for truth, want in ((base, (31, 119, 180)), (other, (214, 39, 40))):
+            c = min(cands, key=lambda c: np.abs(np.subtract(c.rgb, want)).sum())
+            cv = dg.trace(img, ax, c.rgb, db_step=step, others=[o.rgb for o in cands if o is not c])
+            g = to_grid(cv.f, cv.db)
+            m = (GRID >= 25) & (GRID <= 18000)
+            d = (g - truth)[m]
+            d -= np.median(d)
+            assert np.sqrt(np.mean(d ** 2)) < 0.3 and np.max(np.abs(d)) < 1.5, (step, want, np.sqrt(np.mean(d ** 2)))
+            k = np.argmax(np.where((GRID > 4000) & (GRID < 9000), g, -np.inf))
+            assert abs(np.log2(GRID[k] / 6000)) < 0.05, ("피크 위치", GRID[k])
+    # 자릿수가 한 칸 밀린 배치와 구분 (그래프가 200Hz~20kHz 면 그 범위로)
+    img = _render_graph([(base, (31, 119, 180))], f_lo=200, f_hi=20000)
+    ax = dg.detect_axes(img)
+    f0, f1 = ax.freq(min(ax.x_lines)), ax.freq(max(ax.x_lines))
+    assert abs(np.log10(f0 / 200)) < 0.01 and abs(np.log10(f1 / 20000)) < 0.01, (f0, f1)
+    assert ax.f_range[0] > 120, ("그래프 밖(y축 숫자 쪽)까지 넓히지 않음", ax.f_range)
+    # 축 직접 맞추기: 몇 px 빗나간 클릭도 가장 가까운 격자선에 붙음
+    img = _render_graph([(base, (31, 119, 180))])
+    ax = dg.detect_axes(img)
+    ax2 = dg.axes_from_anchors(img, [(float(ax.x_of(100)) + 4, 100), (float(ax.x_of(10000)) - 5, 10000)])
+    assert np.allclose(ax2.f_range, ax.f_range, rtol=0.01), (ax2.f_range, ax.f_range)
+    # 실제 캡처에서 나온 모양들: 어두운 배경(squig) + 흐린 보조 격자, 갈색 배경 + 황갈색 격자 + 워터마크
+    styles = (dict(bg=(24, 26, 27), grid=(45, 45, 45), minor=(31, 33, 34), freqs=SQUIG_LINES, step=10),
+              dict(bg=(60, 40, 4), grid=(95, 80, 50), freqs=SQUIG_LINES, watermark=(110, 90, 60)))
+    for st in styles:
+        img = _render_graph([(base, (120, 172, 228))], **st)
+        ax = dg.detect_axes(img)
+        f0, f1 = ax.f_range
+        assert abs(np.log10(f0 / 20)) < 0.02 and abs(np.log10(f1 / 20000)) < 0.02, (st["bg"], ax.f_range)
+        step = st.get("step", 5) / (2 if st.get("minor") else 1)   # 보조선까지 = 한 칸
+        assert abs(ax.y_spacing - (460 - 80) / ((100 - 40) / step)) < 0.5, (st["bg"], ax.y_spacing)
+        assert dg.guess_db_step(ax) == step, (st["bg"], dg.guess_db_step(ax))
+        cands = dg.candidates(img, ax)
+        assert cands and np.abs(np.subtract(cands[0].rgb, (120, 172, 228))).max() < 30, [c.rgb for c in cands]
+        assert all(c.name != "검정" for c in cands), "어두운 배경을 검정 선으로 잡으면 안 됨"
+        cv = dg.trace(img, ax, cands[0].rgb, db_step=step, others=dg.occluders(cands, cands[0]))
+        g = to_grid(cv.f, cv.db)
+        m = (GRID >= 25) & (GRID <= 18000)
+        d = (g - base)[m]
+        d -= np.median(d)
+        assert np.sqrt(np.mean(d ** 2)) < 0.3, (st["bg"], np.sqrt(np.mean(d ** 2)))
+    # 격자 없는 이미지 → 알기 쉬운 오류
+    try:
+        dg.detect_axes(np.full((300, 500, 3), 255, np.uint8))
+        raise AssertionError("격자 없는 이미지는 실패해야 함")
+    except dg.DigitizeError:
+        pass
+    txt = dg.curve_text(cv, "x.png")
+    f, d = read_fr_text(txt)
+    assert len(f) == len(cv.f) and txt.startswith("* DDALKKAK EQ digitized")
 
 
 def test_profile_v3_fields():

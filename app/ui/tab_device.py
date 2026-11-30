@@ -18,11 +18,11 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, Q
 from ..core import paths
 from ..core.export import equalizer_apo_text
 from ..core.filters import preamp_for
-from ..core.fr import GRID, align_to, read_fr_file
+from ..core.fr import GRID, align_to, load_on_grid, read_fr_file
 from ..core.profile import safe_filename
-from ..core.targets import RIGS, KINDS, KIND_LABELS, TILT_RANGE
+from ..core.targets import RIGS, KINDS, KIND_LABELS, TILT_RANGE, measurement_target_text
 from ..core.fitting import AUTOEQ_SAFE_HI
-from .common import FRPlot, heading, hint
+from .common import FRPlot, Y_SPANS, heading, hint, y_span
 from . import theme
 from .theme import role
 
@@ -70,7 +70,7 @@ def ask_meas_pick_dialog(parent, names: list[str], chans, target, mismatch: floa
     lay.addWidget(plot, 1)
     if mismatch is not None and mismatch > 1.5:
         txt = (f"⚠ 좌우 모양 차이가 커요 (100Hz~8kHz RMS {mismatch:.1f} dB). 한쪽이 잘못 측정됐을 수 있어요. "
-               "저음이 빠졌거나(씰 불량) 고음이 혼자 튀는 쪽을 의심하고, 믿을 만한 쪽 하나를 고르세요.")
+               "저음이 빠졌거나(씰 불량) 고음이 혼자 튀는 쪽을 의심하고, 믿을 만한(보다 매끄러운) 쪽 하나를 고르세요.")
     else:
         txt = (f"좌우 모양 차이 RMS {mismatch:.1f} dB — 비슷해서 평균을 추천해요." if mismatch is not None else "")
     lay.addWidget(hint(txt + " 실제 좌우 차이(청력·착용)는 개인화 탭의 '좌우 밸런스'로 따로 맞춰요."))
@@ -210,11 +210,12 @@ class DeviceTab(QWidget):
         ll.addWidget(heading("업로드"))
         up = QHBoxLayout()
         self.btn_fr = QPushButton("FR 업로드")
-        self.btn_squig = QPushButton("Squiglink에서 찾기")
-        self.btn_squig.setToolTip("모든 Squiglink 사이트에서 기기를 검색해 측정(L/R)을 바로 불러와요. "
-                                  "지금 장비·종류와 같은 측정인지는 직접 확인해 주세요 (다르면 주황색).")
+        self.btn_fr.setToolTip("Squiglink 사이트에서 기기를 검색해 측정(L/R)을 바로 불러오거나, PC 의 측정 파일(txt/csv)이나 "
+                               "그래프 캡처(png/jpg)를 골라요. "
+                               "지금 장비·종류와 같은 측정인지는 직접 확인해 주세요 (다르면 주황색).")
         self.btn_target_up = QPushButton("타겟 업로드")
-        for b in (self.btn_fr, self.btn_squig, self.btn_target_up):
+        self.btn_target_up.setToolTip("PC 의 타겟 txt 를 넣거나, Squiglink 에서 다른 기기의 측정을 찾아 타겟으로 삼아요.")
+        for b in (self.btn_fr, self.btn_target_up):
             up.addWidget(b)
         ll.addLayout(up)
         self.files_lb = hint(NO_MEAS_TEXT)
@@ -222,7 +223,7 @@ class DeviceTab(QWidget):
         mp = QHBoxLayout()
         mp.addWidget(QLabel("보정에 쓸 측정"))
         self.meas_cb = QComboBox()
-        self.meas_cb.setToolTip("좌우 측정이 크게 틀어졌으면 믿을 만한 쪽 하나만 쓰세요. 좌우 차이는 개인화 탭의 '좌우 밸런스'로 맞춰요.")
+        self.meas_cb.setToolTip("좌우 측정이 크게 틀어졌으면 믿을 만한(보다 매끄러운) 쪽 하나만 쓰세요. 좌우 차이는 개인화 탭의 '좌우 밸런스'로 맞춰요.")
         mp.addWidget(self.meas_cb, 1)
         ll.addLayout(mp)
         self.meas_lb = hint("")
@@ -331,9 +332,19 @@ class DeviceTab(QWidget):
         self.btn_reset_points = QPushButton("점 편집 리셋")
         self.btn_reset_points.setToolTip("그래프에 찍은 점을 모두 지워요. 이미 AutoEQ 에 적용했던 점이면 AutoEQ 를 다시 눌러야 원래 타겟으로 돌아가요.")
         prow.addWidget(self.btn_reset_points)
+        prow.addSpacing(12)
+        prow.addWidget(QLabel("세로 범위"))
+        self.span_cb = QComboBox()
+        for sp, note in zip(Y_SPANS, ("자세히", "기본값", "넓게")):
+            self.span_cb.addItem(f"{sp} dB ({note})", sp)
+        self.span_cb.setCurrentIndex(Y_SPANS.index(y_span()))
+        self.span_cb.setToolTip("모든 그래프의 세로(dB) 범위. 넓을수록 Squiglink 처럼 덜 과장돼 보이고, "
+                                "좁을수록 작은 굴곡이 잘 보여요. 마우스 휠로 잠깐 확대할 수도 있어요.")
+        prow.addWidget(self.span_cb)
         right.addLayout(prow)
 
         # 타겟 버튼: 뉴트럴 한 줄 + 선호도는 3칸씩 여러 줄 (한 줄에 다 넣으면 창이 화면보다 넓어짐)
+        # 업로드한 타겟은 '내 타겟' 드롭다운 하나에 (몇 개든 한 줄)
         tg = QGridLayout()
         tg.setHorizontalSpacing(6)
         tg.setVerticalSpacing(6)
@@ -342,19 +353,30 @@ class DeviceTab(QWidget):
         self.neutral_box = QHBoxLayout()
         nrow.addLayout(self.neutral_box)
         nrow.addStretch(1)
-        self.btn_target_folder = QPushButton("타겟 폴더")
-        nrow.addWidget(self.btn_target_folder)
         tg.addLayout(nrow, 0, 1)
         tg.addWidget(QLabel("선호도 타겟"), 1, 0, Qt.AlignmentFlag.AlignTop)
         self.pref_box = QGridLayout()
         self.pref_box.setHorizontalSpacing(6)
         self.pref_box.setVerticalSpacing(6)
         tg.addLayout(self.pref_box, 1, 1)
+        tg.addWidget(QLabel("내 타겟"), 2, 0)
+        mrow = QHBoxLayout()
+        self.user_cb = QComboBox()
+        self.user_cb.setToolTip("'타겟 업로드'로 넣은 타겟 (지금 장비·종류용). 고르면 그 타겟으로 바뀌어요.")
+        mrow.addWidget(self.user_cb, 1)
+        self.btn_user_del = QPushButton("삭제")
+        self.btn_user_del.setToolTip("고른 내 타겟 파일을 지워요.")
+        mrow.addWidget(self.btn_user_del)
+        self.btn_target_folder = QPushButton("타겟 폴더")
+        mrow.addWidget(self.btn_target_folder)
+        tg.addLayout(mrow, 2, 1)
         tg.setColumnStretch(1, 1)
         right.addLayout(tg)
         self.target_group = QButtonGroup(self)
         self.target_group.setExclusive(True)
         self.target_btns: list[QPushButton] = []
+        self._btn_specs: list = []                       # target_btns 와 같은 순서의 타겟
+        self._user_specs: list = []                      # user_cb 항목 (0번 '고르기…' 제외)
 
         adj = QGridLayout()
         adj.setHorizontalSpacing(14)
@@ -390,7 +412,6 @@ class DeviceTab(QWidget):
         self.kind_cb.currentIndexChanged.connect(self._on_kind)
         self.rig_cb.currentTextChanged.connect(self._on_rig)
         self.btn_fr.clicked.connect(self._load)
-        self.btn_squig.clicked.connect(self._load_squig)
         self.meas_cb.currentIndexChanged.connect(self._on_meas_pick)
         self.btn_target_up.clicked.connect(self._upload_target)
         self.btn_add.clicked.connect(lambda: self.state.add_device_filter())
@@ -411,6 +432,9 @@ class DeviceTab(QWidget):
         self.n_sb.valueChanged.connect(self._autoeq_changed)
         self.btn_reset_adj.clicked.connect(self._reset_adj)
         self.btn_target_folder.clicked.connect(self._open_folder)
+        self.span_cb.currentIndexChanged.connect(lambda i: FRPlot.set_y_span(self.span_cb.itemData(i)) if i >= 0 else None)
+        self.user_cb.activated.connect(self._on_user_cb)
+        self.btn_user_del.clicked.connect(self._delete_user_target)
         state.subscribe(self.refresh)
         self.refresh("all")
 
@@ -447,12 +471,52 @@ class DeviceTab(QWidget):
         self._auto_refit()
 
     def _on_target_btn(self, idx: int):
-        specs = self.state.target_list
-        if 0 <= idx < len(specs) and specs[idx] is not self.state.target:
-            if not self._ok_to_drop_points():
-                return
-            self.state.select_target(specs[idx])
+        if 0 <= idx < len(self._btn_specs):
+            self._choose_target(self._btn_specs[idx])
+
+    def _choose_target(self, spec):
+        if spec is self.state.target:
+            return
+        if not self._ok_to_drop_points():
+            return
+        self.state.select_target(spec)
+        self._auto_refit()
+
+    def _on_user_cb(self, i: int):
+        if 1 <= i <= len(self._user_specs):
+            self._choose_target(self._user_specs[i - 1])
+        else:
+            self.refresh("target")                       # '고르기…' 를 고르면 지금 타겟 표시로 되돌림
+
+    def _delete_user_target(self):
+        i = self.user_cb.currentIndex()
+        if not 1 <= i <= len(self._user_specs):
+            QMessageBox.information(self, "내 타겟 삭제", "지울 타겟을 드롭다운에서 먼저 골라 주세요.")
+            return
+        spec = self._user_specs[i - 1]
+        r = QMessageBox.question(self, "내 타겟 삭제", f"'{spec.name}' 타겟 파일을 지울까요? 되돌릴 수 없어요.\n{spec.path}")
+        if r != QMessageBox.StandardButton.Yes:
+            return
+        was_current = spec is self.state.target
+        if was_current and not self._ok_to_drop_points():
+            return
+        try:
+            Path(spec.path).unlink()
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "삭제 실패", str(e))
+            return
+        self.state.rescan_targets()                      # 지운 게 지금 타겟이면 기본 타겟으로
+        self.state.notify("target")
+        if was_current:
             self._auto_refit()
+
+    @staticmethod
+    def _is_user_target(spec) -> bool:
+        try:
+            Path(spec.path).resolve().relative_to(paths.user_targets_dir().resolve())
+            return not spec.is_moa
+        except ValueError:
+            return False
 
     # ================= 그래프 점 편집 (PointEditViewBox 가 부름) =================
     def _point_heights(self) -> list[float]:
@@ -563,8 +627,18 @@ class DeviceTab(QWidget):
             b.setParent(None)
             b.deleteLater()
         self.target_btns = []
+        self._btn_specs = [s for s in self.state.target_list if not self._is_user_target(s)]
+        self._user_specs = [s for s in self.state.target_list if self._is_user_target(s)]
+        self.user_cb.blockSignals(True)
+        self.user_cb.clear()
+        self.user_cb.addItem(f"업로드한 타겟 {len(self._user_specs)}개 — 고르기…" if self._user_specs
+                             else "업로드한 타겟 없음 ('타겟 업로드'로 추가)")
+        for s in self._user_specs:
+            self.user_cb.addItem(s.name)
+        self.user_cb.blockSignals(False)
+        self.user_cb.setEnabled(bool(self._user_specs))
         n_moa = 0
-        for i, spec in enumerate(self.state.target_list):
+        for i, spec in enumerate(self._btn_specs):
             b = QPushButton(spec.name)
             if spec.tooltip:
                 b.setToolTip(spec.tooltip)
@@ -586,34 +660,57 @@ class DeviceTab(QWidget):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(d)))
 
     def _upload_target(self):
-        files, _ = QFileDialog.getOpenFileNames(self, "타겟 txt 선택", "", "타겟 (*.txt);;모든 파일 (*)")
-        if not files:
-            return
-        dest = paths.user_targets_dir() / self.state.rig / self.state.kind
-        for f in files:
-            try:
-                read_fr_file(f)                     # 형식 확인
-                shutil.copy(f, dest / Path(f).name)
-            except Exception as e:  # noqa: BLE001
-                QMessageBox.warning(self, "타겟 업로드 실패", f"{Path(f).name}\n{e}")
-        self.state.rescan_targets()
-        self.state.notify("target")
-
-    # ================= 측정치 / AutoEQ =================
-    def _load(self):
-        files, _ = QFileDialog.getOpenFileNames(self, "측정치 txt 선택 (L/R 같이 선택 가능)", "",
-                                                "측정치 (*.txt *.csv);;모든 파일 (*)")
-        if files:
-            self._load_files(files)
-
-    def _load_squig(self):
-        got = self.open_squig(self, self.state.rig, self.state.kind)
+        """타겟 업로드 창: PC 의 타겟 txt, 또는 Squiglink 에서 고른 다른 기기의 측정(L/R 평균)을 타겟으로."""
+        got = self.open_squig(self, self.state.rig, self.state.kind, mode="target")
         if not got:
             return
         files, phone = got
-        src = (f"{phone.title}" + (f" ({phone.variant})" if phone.variant else "")
-               + f" · Squiglink {phone.db.label} [{phone.db.kind_label} · 장비 {phone.db.rig_label}]")
-        self._load_files([str(f) for f in files], source=src)
+        dest = paths.user_targets_dir() / self.state.rig / self.state.kind
+        dest.mkdir(parents=True, exist_ok=True)
+        if phone is None:
+            for f in files:
+                try:
+                    read_fr_file(f)                     # 형식 확인
+                    shutil.copy(f, dest / (Path(f).stem + ".txt"))   # 타겟 목록은 .txt 만 읽음 (csv 도 내용은 같이 읽힘)
+                except Exception as e:  # noqa: BLE001
+                    QMessageBox.warning(self, "타겟 업로드 실패", f"{Path(f).name}\n{e}")
+            self.state.rescan_targets()
+            self.state.notify("target")
+            return
+        name = phone.title + (f" {phone.variant}" if phone.variant else "")
+        path = dest / (safe_filename(name) + ".txt")
+        if path.exists() and QMessageBox.question(
+                self, "덮어쓰기", f"'{path.stem}' 타겟이 이미 있어요. 덮어쓸까요?") != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            curves = [load_on_grid(f) for f in files]
+            path.write_text(measurement_target_text(curves, self._squig_source(phone)), encoding="utf-8")
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "타겟 업로드 실패", f"{name}\n{e}")
+            return
+        self.state.rescan_targets()
+        self.state.notify("target")
+        spec = next((s for s in self.state.target_list if Path(s.path) == path), None)
+        if spec is None:
+            QMessageBox.warning(self, "타겟 업로드", f"'{path.stem}' 를 타겟 목록에 넣지 못했어요.\n{path}")
+            return
+        if spec is not self.state.target and self._ok_to_drop_points():
+            self.state.select_target(spec)              # 불러온 기기를 바로 타겟으로
+            self._auto_refit()
+
+    # ================= 측정치 / AutoEQ =================
+    @staticmethod
+    def _squig_source(phone) -> str:
+        return (f"{phone.title}" + (f" ({phone.variant})" if phone.variant else "")
+                + f" · Squiglink {phone.db.label} [{phone.db.kind_label} · 장비 {phone.db.rig_label}]")
+
+    def _load(self):
+        """FR 업로드 창: Squiglink 검색 또는 PC 의 측정 파일."""
+        got = self.open_squig(self, self.state.rig, self.state.kind, mode="meas")
+        if not got:
+            return
+        files, phone = got
+        self._load_files([str(f) for f in files], source=self._squig_source(phone) if phone else None)
 
     def _load_files(self, files: list[str], source: str | None = None):
         try:
@@ -661,7 +758,7 @@ class DeviceTab(QWidget):
             self.meas_lb.setText("")
         elif mm > 1.5:
             self.meas_lb.setText(f"⚠ 좌우 측정 모양 차이가 커요 (RMS {mm:.1f} dB). 한쪽이 잘못 측정됐을 수 있어요 — "
-                                 "그래프의 회색 선을 보고 믿을 만한 쪽 하나를 고르세요.")
+                                 "그래프의 회색 선을 보고 믿을 만한(보다 매끄러운) 쪽 하나를 고르세요.")
             self.meas_lb.setStyleSheet(f"color: {theme.RED};")
         else:
             self.meas_lb.setText(f"좌우 측정 차이 RMS {mm:.1f} dB — 평균을 써도 괜찮아요.")
@@ -825,8 +922,20 @@ class DeviceTab(QWidget):
                 self.rig_cb.setCurrentText(st.rig)
             if getattr(self, "_target_names", None) != [s.name for s in st.target_list]:
                 self._rebuild_target_buttons()
-            for b, spec in zip(self.target_btns, st.target_list):
+            # 다시 스캔하면 이름은 같아도 객체가 새로 생김 → 매번 지금 목록에서 다시 나눔 (순서는 같음)
+            self._btn_specs = [s for s in st.target_list if not self._is_user_target(s)]
+            self._user_specs = [s for s in st.target_list if self._is_user_target(s)]
+            # 내 타겟을 고르면 버튼은 모두 꺼짐 (배타 그룹이라 잠깐 풀어야 다 끌 수 있음)
+            self.target_group.setExclusive(False)
+            for b, spec in zip(self.target_btns, self._btn_specs):
                 b.setChecked(spec is st.target)
+            self.target_group.setExclusive(True)
+            ui = next((k + 1 for k, s in enumerate(self._user_specs) if s is st.target), 0)
+            if self.user_cb.currentIndex() != ui:
+                self.user_cb.blockSignals(True)
+                self.user_cb.setCurrentIndex(ui)
+                self.user_cb.blockSignals(False)
+            self.btn_user_del.setEnabled(bool(self._user_specs))
             if what == "all":
                 self._show_autoeq()
 

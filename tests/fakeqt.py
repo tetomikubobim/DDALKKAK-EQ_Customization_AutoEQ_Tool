@@ -327,6 +327,7 @@ class PlotWidget(QWidget):
         return it
 
     def addLegend(self, **k): return _Any()
+    def setYRange(self, lo, hi, **k): self._yr = (lo, hi)
     def addItem(self, it, **k): self.items.append(it)
     def removeItem(self, it): self.items.remove(it)
 
@@ -365,6 +366,7 @@ def install():
     pyside.QtCore, pyside.QtGui, pyside.QtWidgets = qtcore, qtgui, qtw
     pg = types.ModuleType("pyqtgraph")
     pg.PlotWidget = PlotWidget
+    pg.AxisItem = type("AxisItem", (QWidget,), {})
     pg.setConfigOptions = lambda **k: None
     pg.mkPen = lambda *a, **k: None
     pg.mkBrush = lambda *a, **k: None

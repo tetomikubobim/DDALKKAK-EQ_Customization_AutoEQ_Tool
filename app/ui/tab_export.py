@@ -1,13 +1,16 @@
 """4단계: 결과 확인 · EQ 미리 듣기 · 프로필 저장 · EqualizerAPO txt 내보내기."""
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtGui import QGuiApplication
 import numpy as np
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QLineEdit,
                                QPlainTextEdit, QFileDialog, QMessageBox, QSplitter, QCheckBox)
 from PySide6.QtCore import Qt, QTimer
 
-from ..core.export import equalizer_apo_text, graphic_eq_text
+from ..core.export import (CONV_RATES, CONV_RECOMMENDED, conv_filename, conv_warnings, equalizer_apo_text,
+                           graphic_eq_text, write_convolution_wavs)
 from ..core.filters import chain_response_db, preamp_for
 from ..core.fr import GRID, align_to
 from ..core.profile import save_profile, safe_filename
@@ -73,7 +76,7 @@ class ExportTab(QWidget):
         top = QWidget()
         tl = QVBoxLayout(top)
         tl.setContentsMargins(0, 0, 0, 0)
-        self.plot = FRPlot(y_range=(-15, 20))
+        self.plot = FRPlot()
         tl.addWidget(self.plot)
         self.table = FilterTable()
         tl.addWidget(self.table)
@@ -96,8 +99,24 @@ class ExportTab(QWidget):
             bh.addWidget(b)
         bh.addStretch(1)
         bl.addLayout(bh)
+        ch_row = QHBoxLayout()
+        ch_row.addWidget(QLabel("컨볼루션 WAV:"))
+        self.rate_chks = {}
+        for fs in CONV_RATES:
+            txt = f"{fs / 1000:g}k" + (" (권장)" if fs == CONV_RECOMMENDED else "")
+            c = QCheckBox(txt)
+            c.setChecked(fs == CONV_RECOMMENDED)
+            ch_row.addWidget(c)
+            self.rate_chks[fs] = c
+        self.btn_conv = QPushButton("WAV 저장…")
+        ch_row.addWidget(self.btn_conv)
+        ch_row.addStretch(1)
+        bl.addLayout(ch_row)
         bl.addWidget(hint("EqualizerAPO: 저장한 txt를 EqualizerAPO\\config 폴더에 넣고 Configuration Editor에서 "
                           "'Include'로 불러오거나, config.txt 내용을 이걸로 바꾸면 돼요. Peace에서도 'Load'로 불러올 수 있어요."))
+        bl.addWidget(hint("컨볼루션 WAV: PEQ 를 못 읽는 재생기(foobar2000 Convolver, Roon, HQPlayer, JamesDSP 등)용. "
+                          "txt 와 같은 소리이고 좌우 밸런스·프리앰프까지 들어가요. 재생 샘플레이트와 같은 파일을 쓰세요 "
+                          "(다르면 보정 주파수가 어긋나요). 잘 모르겠으면 48k."))
         split.addWidget(bottom)
         lay.addWidget(split, 1)
 
@@ -105,6 +124,7 @@ class ExportTab(QWidget):
         self.btn_save.clicked.connect(self._save_profile)
         self.btn_apo.clicked.connect(self._save_apo)
         self.btn_geq.clicked.connect(self._save_geq)
+        self.btn_conv.clicked.connect(self._save_conv)
         self.btn_copy.clicked.connect(lambda: QGuiApplication.clipboard().setText(self._apo_text()))
         if music is None:
             self.btn_music.clicked.connect(self._open_music)
@@ -245,3 +265,34 @@ class ExportTab(QWidget):
         if has_bal:
             QMessageBox.information(self, "GraphicEQ", "GraphicEQ 형식은 좌우를 따로 못 담아서 좌우 밸런스는 빠졌어요. "
                                                        "좌우까지 쓰려면 EqualizerAPO용 txt 를 쓰세요.")
+
+    def selected_rates(self) -> list[int]:
+        return [fs for fs, c in self.rate_chks.items() if c.isChecked()]
+
+    def _save_conv(self):
+        rates = self.selected_rates()
+        if not rates:
+            QMessageBox.information(self, "컨볼루션 WAV", "저장할 샘플레이트를 하나 이상 골라 주세요.")
+            return
+        folder = QFileDialog.getExistingDirectory(self, "WAV 를 저장할 폴더")
+        if not folder:
+            return
+        self.save_conv_to(folder, rates)
+
+    def save_conv_to(self, folder: str, rates: list[int]):
+        flt = self.state.all_filters()
+        name = self.state.profile_name
+        exist = [conv_filename(name, fs) for fs in rates if (Path(folder) / conv_filename(name, fs)).exists()]
+        if exist and QMessageBox.question(self, "덮어쓰기", "이미 있는 파일을 덮어쓸까요?\n" + "\n".join(exist)) \
+                != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            paths = write_convolution_wavs(folder, name, flt, rates, channels=self.state.channel_eq())
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "저장 실패", str(e))
+            return
+        warns = [w for fs in rates for w in conv_warnings(flt, fs)]
+        msg = "저장했어요.\n" + "\n".join(p.name for p in paths)
+        if warns:
+            msg += "\n\n⚠ 나이퀴스트 근처라 주파수가 눌린 필터:\n" + "\n".join(warns)
+        QMessageBox.information(self, "컨볼루션 WAV", msg)

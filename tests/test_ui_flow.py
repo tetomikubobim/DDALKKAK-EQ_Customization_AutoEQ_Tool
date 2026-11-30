@@ -39,6 +39,16 @@ def main():
     print("  타겟 버튼(이어폰):", names)
     assert names[0] == "Harman 2025 MoA Average" and names[5:] == ["5128 DF"] and len(names) == 6
     DF_I = names.index("5128 DF")
+    # 그래프 세로 범위: 기본 50dB, 바꾸면 모든 그래프가 같이 바뀌고 설정 파일에 남음
+    from app.core import ui_prefs
+    assert dt.plot._yr == (-22.0, 28.0) and w.export_tab.plot._yr == (-22.0, 28.0), dt.plot._yr
+    assert dt.span_cb.currentText() == "50 dB (기본값)" and [dt.span_cb.itemData(i) for i in range(3)] == [40, 50, 60]
+    dt.span_cb.setCurrentIndex(0)
+    assert dt.plot._yr == (-17.0, 23.0) and w.export_tab.plot._yr == (-17.0, 23.0)
+    ui_prefs._cache = None
+    assert ui_prefs.get("graph_y_span") == 40, "다시 켜도 유지"
+    dt.span_cb.setCurrentIndex(1)
+    assert dt.plot._yr == (-22.0, 28.0)
     dt.target_btns[4].click()                           # C4
     assert (st.pref.bass, st.pref.treble) == (9.0, -4.8) and st.tilt == 0.0 and dt.adj_bass.sb.value() == 0.0
     dt.target_btns[0].click()
@@ -64,11 +74,15 @@ def main():
     m = _fake_iem(st.base_curve)
     for ch in "LR":
         (TMP / f"IEM {ch}.txt").write_text("\n".join(f"{f:.4f}\t{v:.3f}" for f, v in zip(GRID, m)))
-    QFD.next_open = [str(TMP / "IEM L.txt"), str(TMP / "IEM R.txt")]
+    modes = []
+    dt.open_squig = lambda parent, rig, kind, mode="meas": modes.append(mode) or (
+        [str(TMP / "IEM L.txt"), str(TMP / "IEM R.txt")], None)       # 불러오기 창에서 'PC에서 파일 선택'
     asked = []
     dt.ask_meas_pick = lambda parent, names, chans, tgt, mm: asked.append((names, len(chans), mm)) or 1
     dt.btn_fr.click()                                              # 처음 불러올 때 그래프 창에서 고름 → 'R 만'
     assert asked and asked[0][0] == ["IEM L.txt", "IEM R.txt"] and asked[0][1] == 2, asked
+    assert modes == ["meas"]
+    local_pick = dt.open_squig
     assert st.meas_pick == 1 and st.fit is not None and dt.meas_cb.currentIndex() == 2
     from app.ui.tab_device import channel_label
     assert channel_label("IEM L.txt", 0).startswith("L") and channel_label("x_R.txt", 1).startswith("R")
@@ -88,15 +102,17 @@ def main():
     from app.core.squig import SquigDB, SquigPhone
     sph = SquigPhone(SquigDB("Archive (IEMs)", "arc", "5128", "/", "https://arc.squig.link/"), "Test", "IEM", "Test IEM")
     asked_sq = []
-    dt.open_squig = lambda parent, rig, kind: asked_sq.append((rig, kind)) or ([TMP / "IEM L.txt", TMP / "IEM R.txt"], sph)
-    dt.btn_squig.click()
+    dt.open_squig = lambda parent, rig, kind, mode="meas": asked_sq.append((rig, kind)) or (
+        [TMP / "IEM L.txt", TMP / "IEM R.txt"], sph)
+    dt.btn_fr.click()
     assert asked_sq == [("5128", "IEM")] and st.fit is not None and len(st.measurement_channels) == 2
     assert "Squiglink Archive (IEMs)" in dt.files_lb.text() and "장비 5128" in dt.files_lb.text(), dt.files_lb.text()
     assert st.to_profile().measurement_source.startswith("Test IEM")
     fit_sq = st.fit
-    dt.open_squig = lambda *a: None
-    dt.btn_squig.click()                                           # 창에서 취소 → 그대로
+    dt.open_squig = lambda *a, **k: None
+    dt.btn_fr.click()                                              # 창에서 취소 → 그대로
     assert st.fit is fit_sq
+    dt.open_squig = local_pick
     dt.btn_fr.click()                                              # 파일로 다시 넣으면 출처 표시는 파일 이름
     assert "IEM L.txt" in dt.files_lb.text() and st.measurement_source is None
     assert all(0.5 <= f.q <= 3.0 for f in st.device_fit)
@@ -214,9 +230,42 @@ def main():
     assert (TMP / "eq.txt").read_text(encoding="utf-8").count("Filter") == len(st.all_filters())
     # 타겟 업로드
     (TMP / "My Target.txt").write_text("\n".join(f"{f}\t{v}" for f, v in zip(GRID, st.base_curve + 1)))
-    QFD.next_open = [str(TMP / "My Target.txt")]
+    tmodes = []
+    dt.open_squig = lambda parent, rig, kind, mode="meas": tmodes.append(mode) or ([str(TMP / "My Target.txt")], None)
     dt.btn_target_up.click()
-    assert "My" in [b.text() for b in dt.target_btns], [b.text() for b in dt.target_btns]
+    user_items = lambda: [dt.user_cb.itemText(i) for i in range(1, dt.user_cb.count())]
+    assert tmodes == ["target"] and user_items() == ["My"], user_items()
+    assert "My" not in [b.text() for b in dt.target_btns], "업로드한 타겟은 버튼이 아니라 '내 타겟' 드롭다운에"
+    assert len(dt.target_btns) == 6 and dt.user_cb.isEnabled()
+    # 다른 기기의 측정(L/R)을 타겟으로 → L/R 평균으로 타겟 파일을 만들고 바로 그 타겟으로
+    tgt_ph = SquigPhone(SquigDB("Archive (IEMs)", "arc", "5128", "/", "https://arc.squig.link/"), "Ref", "IEM", "Ref IEM")
+    ref0 = np.array(st.base_curve, float)
+    (TMP / "Ref L.txt").write_text("\n".join(f"{f}\t{v}" for f, v in zip(GRID, ref0 + 2)))
+    (TMP / "Ref R.txt").write_text("\n".join(f"{f}\t{v}" for f, v in zip(GRID, ref0 + 4)))
+    dt.open_squig = lambda parent, rig, kind, mode="meas": ([TMP / "Ref L.txt", TMP / "Ref R.txt"], tgt_ph)
+    dt.btn_target_up.click()
+    assert st.target is not None and st.target.name == tgt_ph.title, (st.target, tgt_ph.title)
+    assert user_items() == ["My", tgt_ph.title] and st.fit is not None, user_items()
+    assert dt.user_cb.currentText() == tgt_ph.title, "지금 타겟이 드롭다운에 표시"
+    assert not any(b.isChecked() for b in dt.target_btns), "내 타겟을 쓰는 중엔 버튼은 모두 꺼짐"
+    # 드롭다운으로 다른 내 타겟 고르기 → 버튼으로 돌아가면 드롭다운은 '고르기…'
+    dt.user_cb.setCurrentIndex(1); dt.user_cb.activated.emit(1)
+    assert st.target.name == "My" and st.fit is not None
+    dt.target_btns[DF_I].click()
+    assert st.target.name == "5128 DF" and dt.user_cb.currentIndex() == 0 and dt.target_btns[DF_I].isChecked()
+    # 내 타겟 삭제: 지금 쓰는 타겟을 지우면 기본 타겟으로
+    dt.user_cb.setCurrentIndex(1); dt.user_cb.activated.emit(1)
+    my_path = st.target.path
+    dt.btn_user_del.click()
+    assert not my_path.exists() and user_items() == [tgt_ph.title], user_items()
+    assert st.target is not None and st.target.name != "My" and st.fit is not None
+    dt.user_cb.setCurrentIndex(1); dt.user_cb.activated.emit(1)
+    assert st.target.name == tgt_ph.title
+    from app.core.fr import load_on_grid as _log
+    from app.core.fr import normalize_at as _na
+    assert np.allclose(_log(st.target.path), _na(ref0), atol=2e-3), "L/R 평균, 1kHz = 0dB"
+    assert "Squiglink Archive" in st.target.path.read_text(encoding="utf-8").splitlines()[0]
+    dt.open_squig = local_pick
     # 헤드폰 / 다른 장비
     dt.kind_cb.setCurrentIndex(1)
     assert st.kind == "HP" and [s.name for s in st.target_list][-1] == "5128 DF" and len(st.target_list) == 6
@@ -305,8 +354,9 @@ def main():
     print(f"  개인화 → {st.ear.gains}")
     assert cal.ranges["air"] == (-4, 4, False), "초고역은 고정 범위"
     hsc12 = [f for f in st.all_filters() if f.kind == "HSC" and f.fc == 12000]
-    # 12k 셸프 = 취향 고음 '차이'(선보정 MoA 평균 대비)의 되돌림 + 개인화 초고역, 하나로 합쳐짐
-    assert len(hsc12) == 1 and abs(hsc12[0].gain - (-st.pref_delta().treble + st.ear.gains["air"])) < 0.06, hsc12
+    # 12k 셸프 = 개인화 초고역만 (취향 고음은 논문 셸프 그대로 20kHz 까지, 되돌림 없음)
+    air = st.ear.gains["air"]
+    assert (len(hsc12) == 1 and abs(hsc12[0].gain - air) < 0.06) if abs(air) >= 0.05 else not hsc12, (hsc12, air)
     # AutoEQ 범위를 8kHz 위로: 개인화 고역과 겹친다는 경고 + AutoEQ 누르면 확인
     assert dt.range_warn_lb.text() == ""
     fit_prev = st.fit
@@ -630,6 +680,13 @@ def main():
     QFD.next_save = str(TMP / "geq.txt")
     ex._save_geq()
     assert "balance not included" in (TMP / "geq.txt").read_text(encoding="utf-8")
+    assert ex.selected_rates() == [48000] and "권장" in ex.rate_chks[48000].text()
+    ex.rate_chks[44100].setChecked(True)
+    ex.save_conv_to(str(TMP), ex.selected_rates())
+    import soundfile as _sf
+    for fs in (44100, 48000):
+        assert _sf.info(str(TMP / f"테스트 IEM_{fs}.wav")).samplerate == fs
+    ex.rate_chks[44100].setChecked(False)
     ex.layer_chks["balance"].setChecked(False); assert st.listen_layers["balance"] is False
     ex.layer_chks["balance"].setChecked(True)
 

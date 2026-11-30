@@ -43,7 +43,7 @@ class CalStep:
 # 개인화 단계 (물리: 내 귀 vs 더미 귀)
 # - 3.5k(이어 게인)·6k·8k·10k·초고역: 삽입 깊이·얹은 위치에 따라 사람마다 다른 외이도 공진 구간.
 #   합성 신호로 '자연스러움'을 고르는 건 구분이 안 돼서 대역 노이즈 크기 비교로 찾음 (bandmatch.py)
-# - 초고역: HSC 12kHz. 고음 셸프의 되돌림 셸프와 같은 필터라 내보낼 때 하나로 합쳐짐. 고정 범위 -4~+4, 크기 비교 기준 8kHz
+# - 초고역: HSC 12kHz. 고정 범위 -4~+4, 크기 비교 기준 8kHz
 # 개인화는 고정 범위 + 이웃 차이 제한 (내 귀 보정이라 연구 범위로 좁히지 않음)
 # 취향(저음·고음)은 취향 탭: 프리셋 값 중에서 A/B → 가장 가까운 프리셋(MoA 평균·C1~C4)으로
 
@@ -492,8 +492,7 @@ class EarOffsets:
         base = np.zeros_like(r)
         if abs(treble_rel) >= 0.05:
             from .targets import TREBLE_FC, TREBLE_Q
-            base = chain_response_db([Biquad("HSC", TREBLE_FC, treble_rel, TREBLE_Q),
-                                      Biquad("HSC", AIR_FC, -treble_rel, AIR_Q)], GRID)[m]
+            base = chain_response_db([Biquad("HSC", TREBLE_FC, treble_rel, TREBLE_Q)], GRID)[m]
         up_lim = max(EAR_BOOST_LIMIT_DB, float(base.max()))
         for k in np.linspace(1.0, 0.0, 101):
             if float((base + k * r).max()) <= up_lim + 1e-6 and float((k * r).min()) >= -EAR_SUM_LIMIT_DB - 1e-6:

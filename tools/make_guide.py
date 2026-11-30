@@ -278,17 +278,19 @@ def page_device(app, w):
     return annotate(grab(w), "① 기기 보정", "측정치를 타겟에 맞추는 EQ 를 자동으로 만들어요 (AutoEQ)", [
         (union(R(dt.kind_cb), R(dt.rig_cb)), "기기 종류 · 측정 장비",
          "이어폰/헤드폰, 그리고 측정치를 잰 장비(5128 등)를 먼저 고르세요. 측정치와 타겟은 반드시 같은 장비 기준이어야 해요."),
-        (union(R(dt.btn_fr), R(dt.btn_squig), R(dt.btn_target_up)), "측정치 불러오기",
-         "'FR 업로드'로 txt 를 넣거나(L/R 같이 선택), 'Squiglink에서 찾기'로 바로 검색해요. "
-         "좌우 측정이 많이 다르면 믿을 만한 한쪽만 고를 수 있어요."),
-        (union(*[R(b) for b in dt.target_btns]), "타겟 고르기",
+        (union(R(dt.btn_fr), R(dt.btn_target_up)), "측정치 · 타겟 불러오기",
+         "'FR 업로드' 한 창에서 Squiglink 검색, PC 파일(txt/csv), 그래프 캡처(png/jpg)를 다 넣을 수 있어요. "
+         "좌우 측정이 많이 다르면 믿을 만한(보다 매끄러운) 한쪽만 골라요. '타겟 업로드'는 타겟 파일이나 "
+         "Squiglink 에서 고른 다른 기기의 측정을 타겟으로 삼아요."),
+        (union(*[R(b) for b in dt.target_btns], R(dt.user_cb), R(dt.btn_target_folder)), "타겟 고르기",
          "이어폰은 Harman 2025 MoA Average, 헤드폰은 5128 DF(틸트 -1)가 기본이에요. C1~C4 는 연구의 청취자 그룹별 "
-         "취향(평균 대비 저음·고음)이에요. ③ 취향 탭에서 내 귀로 다시 고를 수 있어요."),
+         "취향(평균 대비 저음·고음)이에요. 업로드한 타겟은 '내 타겟' 드롭다운에 모이고 '삭제'로 지울 수 있어요."),
         (union(R(dt.btn_fit), R(dt.fit_lb)), "AutoEQ",
          "측정치·타겟이 정해지면 자동으로 계산돼요. 설정을 바꾸거나 그래프 점을 편집했다면 이 버튼을 다시 누르세요."),
-        (R(dt.plot), "그래프",
+        (union(R(dt.plot), R(dt.span_cb)), "그래프",
          "검은 선 = 측정치, 빨간 점선 = 타겟, 파란 선 = 보정 결과, 회색 띠 = 취향 범위 "
-         "(Harman 2025 연구에서 사람들이 고른 저음·고음 범위, 참고용). 파란 선이 빨간 점선을 따라가면 잘 된 거예요."),
+         "(Harman 2025 연구에서 사람들이 고른 저음·고음 범위, 참고용). 파란 선이 빨간 점선을 따라가면 잘 된 거예요. "
+         "아래 '세로 범위'로 40 / 50(기본값) / 60 dB 를 고를 수 있어요."),
         (union(R(dt.rows[0]), R(dt.rows[-1])), "파라메트릭 EQ 표",
          "계산된 필터예요. 값을 직접 고칠 수도 있고, 'EQ 저장'으로 바로 EqualizerAPO txt 를 만들 수 있어요."),
     ])
@@ -306,7 +308,7 @@ def page_squig(app, w):
     pump(app)
     R = lambda x: widget_rect(x, dlg)
     tbl = R(dlg.table)
-    img = annotate(grab(dlg), "Squiglink에서 측정치 찾기", "모든 Squiglink 사이트에서 검색해 L/R 측정을 바로 불러와요", [
+    img = annotate(grab(dlg), "측정치 불러오기 (FR 업로드)", "Squiglink 사이트 검색과 PC 파일·그래프 캡처를 한 창에서 불러와요", [
         (R(dlg.search_ed), "검색",
          "기기 이름 일부만 써도 돼요 (대소문자·띄어쓰기 무시). Squiglink 공유 링크를 붙여 넣어도 찾아요."),
         (union(R(dlg.kind_cb), R(dlg.rig_cb)), "거르기",
@@ -318,7 +320,10 @@ def page_squig(app, w):
          "고른 측정이 지금 설정과 왜 안 맞는지 알려 줘요. 그래도 불러오면 한 번 더 확인해요."),
         (R(dlg.btn_load), "불러오기",
          "더블클릭해도 돼요. 측정 파일을 직접 받지 못하게 막아 둔 사이트는 '직접 받기 막힘'으로 표시돼요 — "
-         "그 사이트에서 txt 를 받아 'FR 업로드'로 넣으세요."),
+         "그 사이트에서 txt 를 받거나 그래프를 캡처해서 'PC에서 파일 선택'으로 넣으세요."),
+        (R(dlg.btn_local), "PC에서 파일 선택",
+         "측정(txt/csv)이나 그래프 캡처(png/jpg)를 넣어요. 캡처는 x축(Hz)·y축(dB) 숫자와 격자선이 보이게, "
+         "한 채널(또는 평균)만 보이게 찍어 주세요 — 다음 장 참고."),
     ])
     dlg.close()
     return img
@@ -428,7 +433,77 @@ def page_export(app, w):
          "'EqualizerAPO용 txt 저장' → EqualizerAPO 설치 폴더 안의 config 폴더에 넣고 "
          "Configuration Editor 에서 Include 하세요. "
          "Peace 는 'Load', Wavelet 등은 GraphicEQ txt 를 쓰세요."),
+        (union(*[R(c) for c in ex.rate_chks.values()], R(ex.btn_conv)), "컨볼루션 WAV",
+         "PEQ 를 못 읽는 재생기(foobar2000 Convolver, Roon, HQPlayer, JamesDSP 등)용. txt 와 같은 소리이고 "
+         "좌우 밸런스·프리앰프까지 들어가요. 재생 샘플레이트와 같은 파일을 쓰세요 (잘 모르겠으면 48k)."),
     ])
+
+
+def fake_capture_image() -> Path:
+    """가이드용 가상 FR 그래프 캡처 (어두운 squig 풍, 실제 사이트 화면 아님)."""
+    from PySide6.QtGui import QFont as _F
+    from app.core.fr import GRID
+    from app.core.digitize import GRID_FREQS
+    W, H = 1100, 520
+    img = QImage(W, H, QImage.Format.Format_RGB32)
+    img.fill(QColor(24, 26, 27))
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    L, R_, T, B = 60, W - 20, 30, H - 50
+    lx = lambda f: L + (np.log10(f) - np.log10(20)) / 3 * (R_ - L)
+    ly = lambda d: B - (d - 40) / 50 * (B - T)
+    for f in GRID_FREQS:
+        if 30 <= f <= 15000 and f in (30, 40, 50, 60, 80, 100, 150, 200, 300, 400, 500, 600, 800, 1000, 1500, 2000,
+                                     3000, 4000, 5000, 6000, 8000, 10000, 15000):
+            p.setPen(QPen(QColor(55, 55, 55), 1))
+            p.drawLine(QPointF(lx(f), T), QPointF(lx(f), B))
+    for d in range(40, 91, 5):
+        p.setPen(QPen(QColor(48, 48, 48) if d % 10 else QColor(60, 60, 60), 1))
+        p.drawLine(QPointF(L, ly(d)), QPointF(R_, ly(d)))
+    p.setPen(QColor(150, 150, 150))
+    p.setFont(_F("Segoe UI", 9))
+    for f, t in ((20, "20Hz"), (100, "100"), (1000, "1k"), (10000, "10k"), (20000, "20kHz")):
+        p.drawText(QPointF(lx(f) - 12, B + 18), t)
+    for d in range(40, 91, 10):
+        p.drawText(QPointF(L - 30, ly(d) + 4), str(d))
+    y = fake_measurement(load_df()) + 55
+    pts = [QPointF(lx(f), ly(v)) for f, v in zip(GRID, y) if f <= 20000]
+    p.setPen(QPen(QColor(120, 172, 228), 3))
+    for a, b in zip(pts, pts[1:]):
+        p.drawLine(a, b)
+    p.end()
+    out = _TMP / "예시 그래프 캡처.png"
+    img.save(str(out))
+    return out
+
+
+def load_df():
+    from app.core.fr import load_on_grid
+    return load_on_grid(ROOT / "assets" / "targets" / "5128" / "IEM" / "5128 DF Target.txt")
+
+
+def page_capture(app, w):
+    from app.ui.capture_dialog import CaptureDialog
+    dlg = CaptureDialog(w, str(fake_capture_image()), "meas")
+    dlg.resize(1000, 760)
+    dlg.show()
+    pump(app)
+    R = lambda x: widget_rect(x, dlg)
+    img = annotate(grab(dlg), "그래프 캡처를 측정치로 (선택)", "측정 파일이 없을 때 FR 그래프 스크린샷(png/jpg)을 읽어 측정치로 바꿔요", [
+        (R(dlg.view), "자동으로 읽기",
+         "격자선으로 주파수·dB 축을 찾고 선을 따라가요. 원본 위에 점선으로 읽어 낸 선을 겹쳐 보여 주니 "
+         "원래 선과 겹치는지 확인하세요. 밝은 배경·어두운 배경 그래프 모두 돼요."),
+        (union(*[R(c) for c in dlg.cand_chks]), "선 고르기",
+         "그래프에 선이 여러 개면 읽을 선 하나를 고르세요. 좌우(L/R)는 한 채널만 또는 평균만 보이게 캡처하는 게 좋아요."),
+        (R(dlg.step_cb), "가로 격자 한 칸",
+         "그래프 왼쪽 dB 숫자를 보고 격자선 한 칸이 몇 dB 인지 확인하세요. 숫자가 두 칸마다 붙은 그래프도 있어요."),
+        (R(dlg.btn_manual), "축 직접 맞추기",
+         "주파수 축을 잘못 읽었으면 세로 격자선 두 개를 클릭하고 주파수를 고르세요. 가까운 격자선에 붙어서 조금 빗나가도 괜찮아요."),
+        (R(dlg.btn_ok), "불러오기",
+         "읽어 낸 측정치로 AutoEQ 를 해요. 선이 그래프 밖으로 나가 잘린 구간이 있으면 주황색으로 알려 줘요."),
+    ])
+    dlg.close()
+    return img
 
 
 # ---------------------------------------------------------------- 메인
@@ -439,7 +514,7 @@ def main():
     w = build_window(app)
     pages = [("01_화면구성", page_overview), ("02_기기보정", page_device), ("03_Squiglink검색", page_squig),
              ("04_타겟다듬기", page_points), ("05_개인화", page_calibration), ("06_취향", page_preference),
-             ("07_내보내기", page_export)]
+             ("07_내보내기", page_export), ("08_그래프캡처", page_capture)]
     for name, fn in pages:
         img = fn(app, w)
         path = out / f"{name}.png"

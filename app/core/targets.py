@@ -29,8 +29,9 @@ KIND_LABELS = {"IEM": "이어폰", "HP": "헤드폰"}
 BASS_FC, BASS_Q = 164.0, 0.4
 TREBLE_FC, TREBLE_Q = 4304.0, 0.41
 MID_FC, MID_Q = 3000.0, 2.0
-# 고음 HSC 4304 는 20kHz 까지 같이 올리고 내림 → 12kHz 에 반대 방향 셸프를 붙여 초고역은 원래대로 (A안)
-# 개인화 '초고역' 단계도 같은 필터(HSC 12kHz)를 쓰고, 내보낼 때 하나로 합침 (초고역 0 = 원래대로)
+# 고음 HSC 4304 는 논문 그대로 20kHz 까지 같이 올리고 내림 (공개된 Harman 2025 MoA 파일과 18kHz 까지 0.2dB 안으로 같음).
+# v1.0.0 은 12kHz 에 반대 방향 셸프를 붙여 초고역을 되돌렸는데, 그러면 12~18kHz 가 원본보다 최대 1.7dB(C4 는 4dB 이상) 밝아져서 뺌.
+# 개인화 '초고역' 단계 필터 (HSC 12kHz)
 AIR_FC, AIR_Q = 12000.0, 0.71
 # 취향 탭의 '저음↔고음 기울기' 도구: 두 셸프 중심(약 840Hz)에서 각 셸프까지 약 2.36 옥타브
 TILT_SPAN_OCT = float(np.log2(TREBLE_FC / BASS_FC) / 2)
@@ -100,7 +101,6 @@ class Pref:
             Biquad("LSC", BASS_FC, round(self.bass, 2), BASS_Q, "취향·저음"),
             Biquad("HSC", TREBLE_FC, round(self.treble, 2), TREBLE_Q, "취향·고음"),
             Biquad("PK", MID_FC, round(self.mid, 2), MID_Q, "취향·중음(3k)"),
-            Biquad("HSC", AIR_FC, round(-self.treble, 2), AIR_Q, "취향·고음 초고역 되돌림"),
         ]
 
     def to_dict(self) -> dict:
@@ -300,3 +300,11 @@ def level_at(levels: list[float], idx: float) -> float:
     hi = min(lo + 1, len(levels) - 1)
     t = idx - lo
     return levels[lo] * (1 - t) + levels[hi] * t
+
+
+def measurement_target_text(curves: list, source: str = "") -> str:
+    """다른 기기의 측정(L/R)을 타겟 txt 로: 채널 평균, 1kHz = 0dB. 첫 줄은 출처 주석."""
+    from .fr import average_channels, normalize_at
+    y = normalize_at(average_channels([np.asarray(c, float) for c in curves]))
+    head = "* DDALKKAK EQ target from measurement" + (f": {source}" if source else "")
+    return head + "\n" + "\n".join(f"{f:.4f}\t{v:.3f}" for f, v in zip(GRID, y)) + "\n"

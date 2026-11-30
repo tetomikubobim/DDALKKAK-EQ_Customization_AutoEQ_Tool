@@ -7,12 +7,16 @@ from PySide6.QtCore import Qt, QPointF
 from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import QLabel, QFrame, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView
 
+import weakref
+
+from ..core import ui_prefs
 from ..core.fr import GRID
 from . import theme
 
 pg.setConfigOptions(antialias=True, background="w", foreground=theme.TEXT2)
 
-FREQ_TICKS = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000]
+FREQ_TICKS = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 15000, 20000]
+X_PAD_DEC = 0.005             # 20Hz·20kHz 눈금선이 그래프 테두리에 묻히지 않게 아주 조금 넓힘
 
 
 def _tick_label(f: int) -> str:
@@ -82,19 +86,59 @@ class PointEditViewBox(pg.ViewBox):
             self.unsetCursor()
 
 
-class FRPlot(pg.PlotWidget):
-    """로그 주파수 축 그래프."""
+# 그래프 세로 범위 (dB 폭). 넓을수록 squig 처럼 덜 과장돼 보이고, 좁을수록 작은 굴곡이 잘 보임
+Y_SPANS = (40, 50, 60)          # 예전 설정(35·70)이 남아 있으면 기본값으로
+Y_SPAN_DEFAULT = 50
+Y_CENTER = 3.0                 # 측정·타겟이 주로 -10 ~ +16 dB 에 있어서 가운데를 살짝 위로
 
-    def __init__(self, parent=None, y_range=(-15, 20), y_label="dB"):
-        super().__init__(parent, viewBox=PointEditViewBox())
+
+def y_span() -> int:
+    v = ui_prefs.get("graph_y_span", Y_SPAN_DEFAULT)
+    return v if v in Y_SPANS else Y_SPAN_DEFAULT
+
+
+def span_range(span: float) -> tuple[float, float]:
+    return Y_CENTER - span / 2, Y_CENTER + span / 2
+
+
+class _FreqAxis(pg.AxisItem):
+    """
+    가로(주파수)축. pyqtgraph 는 격자를 켜면 축 영역 밖으로 반 글자라도 나가는 눈금 글자를 버려서
+    양 끝의 20 · 20k 가 안 보임 → 글자 판정 영역만 좌우로 넓힘 (그래프 쪽은 왼쪽 dB 축·오른쪽 여백이 받아 줌).
+    """
+    LABEL_OVERFLOW_PX = 16
+
+    def boundingRect(self):
+        r = super().boundingRect()
+        return r.adjusted(-self.LABEL_OVERFLOW_PX, 0, self.LABEL_OVERFLOW_PX, 0)
+
+
+class FRPlot(pg.PlotWidget):
+    """로그 주파수 축 그래프. y_range 를 안 주면 앱 전체 '세로 범위' 설정을 따름 (바꾸면 같이 바뀜)."""
+
+    _followers: "weakref.WeakSet[FRPlot]" = weakref.WeakSet()
+
+    @classmethod
+    def set_y_span(cls, span: int, save: bool = True):
+        if save:
+            ui_prefs.put("graph_y_span", int(span))
+        for p in list(cls._followers):
+            p.setYRange(*span_range(span), padding=0)
+
+    def __init__(self, parent=None, y_range=None, y_label="dB"):
+        super().__init__(parent, viewBox=PointEditViewBox(), axisItems={"bottom": _FreqAxis("bottom")})
         self.setLogMode(x=True, y=False)
         self.showGrid(x=True, y=True, alpha=0.3)
         for ax in ("left", "bottom"):
             self.getAxis(ax).setPen(pg.mkPen("#B4B4BC"))   # 격자도 이 색을 씀
             self.getAxis(ax).setTextPen(pg.mkPen(theme.TEXT2))
-        self.setXRange(np.log10(20), np.log10(20000), padding=0)
+        self.setXRange(np.log10(20) - X_PAD_DEC, np.log10(20000) + X_PAD_DEC, padding=0)
+        if y_range is None:
+            y_range = span_range(y_span())
+            FRPlot._followers.add(self)
         self.setYRange(*y_range, padding=0)
         self.getAxis("bottom").setTicks([[(np.log10(f), _tick_label(f)) for f in FREQ_TICKS]])
+        self.plotItem.layout.setContentsMargins(0, 0, 14, 0)     # 오른쪽 끝 '20k' 글자 자리
         self.setLabel("left", y_label)
         self.setMouseEnabled(x=False, y=True)
         self.setMinimumHeight(260)
