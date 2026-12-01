@@ -1,6 +1,6 @@
 # DDALKKAK EQ - 딸깍EQ
 
-[한국어](#한국어) · [English](#english) · [Releases](https://github.com/tetomikubobim/DDALKKAK-EQ_Customization_AutoEQ_Tool/releases)
+[한국어](#한국어) · [English](#english) · [Releases](https://github.com/tetomikubobim/DDALKKAK-EQ_Customization_AutoEQ_Tool/releases) · [안드로이드 앱 (연관 프로젝트)](https://github.com/tetomikubobim/DDALKKAK-EQ-Mobile)
 
 ## 한국어
 
@@ -230,9 +230,11 @@ Special thanks to Dr. Sean Olive and Squiglink
      - 대역을 4k~13k 로 둔 이유: 옮길 단계가 이 안에 있고(10k 단계는 12~13k 공진까지 따라감), 2~4k 는 기준 오차가 커서 거짓 표시가 늘어남. 그 위 초고역은 셸프로 러프하게
    - **2바퀴**: 한 바퀴 돈 뒤 다시 착용(팁 재삽입 / 헤드폰 다시 쓰기)하고 한 번 더, 두 번째는 시작 위치 무작위(±2~3dB) — 시작 위치에서 첫 답이 '비슷해요'면 반대쪽(+2 → -2)에서 한 번 더 묻고, 거기서도 '비슷해요'면 가운데(0) (예전엔 무작위 시작값이 그대로 결과가 돼서 '비슷해요'만 눌러도 ±1dB, 초고역은 셸프라 ±2dB 가 들어갔음). 결과 = 평균, 2dB 넘게 다르면 **불확실**(목록에 ?) — 방향이 다르면 0(건드리지 않음), 같은 방향이면 둘 중 작은 쪽. '1바퀴로 끝내기' 가능
    - **좌우 밸런스**: 모노 노이즈가 가운데서 들리게 **한 대역씩** 슬라이더(±4dB, 0.5 단위) → '다음'
-     - 자세히 = 1k(채널 전체) · 2k · 4k · 6k · 8k / 빠르게 = 1k · 4k · 8k. 좌우 차이는 보통 중고역부터라 그 위주
+     - 자세히 = 1k(채널 전체) · 2k · 3k · 4k · 6k · 8k / 자세히 + 10k / 빠르게 = 1k · 4k · 8k. 좌우 차이는 보통 중고역부터라 그 위주
+     - 3k: 외이도 공진 구간(2.5~4k)이라 좌우 삽입 깊이·귀 모양 차이가 가장 크게 드러남 → 2k~4k 한 옥타브를 직선으로 잇지 않고 직접 맞춤
+     - 10k(선택): IEM 8~12k 좌우 차이용. 다시 낄 때마다 흔들림이 큰 구간이라 기본에선 뺌. 방식을 바꾸면 그 방식에서 안 쓰는 대역 값은 지워짐(이웃 값 사이로 이어짐)
      - 안 맞춘 대역은 이웃 값 사이로 이어짐. 1k 아래는 1k 값 그대로(저역 차이는 씰 확인으로), 10k 위는 서서히 1k 값으로
-     - 맞춘 점을 이은 좌우 차이 곡선 → 채널마다 프리앰프 + 피크(1.5k~14k, Q1.4) 최소제곱 피팅 (오차 약 0.2~0.6dB)
+     - 맞춘 점을 이은 좌우 차이 곡선 → 채널마다 프리앰프 + 피크(1.5k·2k·3k·4k·6k·8k·10k·13k, Q1.4) 최소제곱 피팅 (오차 약 0.2~0.6dB)
      - 큰 쪽을 깎기만 해서 클리핑 없음 (피팅 오버슈트는 양쪽을 같이 낮춰 없앰). 3dB 넘으면 청력 확인 안내
    - **이어 게인 3.5kHz**(PK Q1.4 ≈ 2.5~5kHz, 기준 1kHz): -6 ~ +3 (고정 범위) — 외이도·귓바퀴 공진 대역. 온이어처럼 측정 골을 과보정한 경우를 귀로 되돌리는 게 주 용도라 깎는 쪽을 넓게. 스윕 이동 없음(가장 예민한 대역이라 거짓 표시가 늘어남). 기기 보정 탭의 '이어 게인'(취향, PK 3k Q2)과는 따로 저장 — 타겟을 바꿔도 유지. 둘이 반대 방향이면 기기 보정 탭에 안내
    - **고역 피크 6kHz · 8kHz**(Q2.5) · **10kHz**(Q2): -4 ~ +3 (크기 비교 기준 오차 ±2dB 를 감안해 좁게, 스윕으로 위치 이동 가능)
@@ -267,6 +269,12 @@ Special thanks to Dr. Sean Olive and Squiglink
    - 프로필은 상단 바에서도: 불러오기 · 저장(덮어쓰기) · 다른 이름으로 · 삭제 · 새 프로필. 저장 안 한 변경이 있으면 창 제목에 `*`, 새 프로필/불러오기/종료 전에 확인
    - 그래프: 측정치(검은 선) · 타겟 · 보정 결과 · EQ 곡선(옅은 회색 점선) · 취향 범위 띠
    - **EQ 미리 듣기**: 음원 라이브러리(취향 탭과 같은 곡) · 재생 · EQ 끄기 · 듣기 레이어(기기 보정 / 취향 / 개인화). EqualizerAPO 로 들을 때와 같게 자동 프리앰프만
+   - **📱 폰으로 보내기**: 같은 와이파이의 폰 앱([DDALKKAK-EQ-Mobile](https://github.com/tetomikubobim/DDALKKAK-EQ-Mobile), 안드로이드, 개발 중)으로 지금 보정값을 보냄 — PEQ·프리앰프·좌우 밸런스·그래프 곡선·컨볼루션 IR(44.1k·48k)
+     - 처음 한 번 QR 로 페어링 → 다음부터는 이 창을 열어 두고 폰에서 '다시 받기' (UDP 로 PC 를 찾아서 IP 가 바뀌어도 됨)
+     - 창이 열려 있을 때만 서버가 켜짐 (토큰 필요). 처음엔 Windows 방화벽 허용 창이 뜸. '페어링 초기화'로 새 QR
+     - **폰에서 받은 프리셋**: 폰 앱 프로필 화면 → 'PC로'로 폰에서 고친·만든 프리셋을 받음 → `%APPDATA%\DDALKKAK_EQ\phone_presets` 에 EqualizerAPO txt(+JSON)로 저장 ('받은 프리셋 폴더 열기'). 같은 이름이면 폰에서 덮어쓰기 / 새 이름을 고름. PC 프로필(측정·보정 단계)은 건드리지 않음
+     - **폰 권한 설정 (USB)**: 폰 앱이 유튜브처럼 재생을 알려 주지 않는 앱까지 찾게 DUMP 권한을 줌 (한 번이면 앱을 지우기 전까지 유지). 폰 개발자 옵션 → USB 디버깅 켜고 연결 → 버튼. adb 가 없으면 Google 공식 platform-tools 를 `%APPDATA%\DDALKKAK_EQ\platform-tools` 에 받음 (물어보고)
+     - 형식·계산 약속: `docs\mobile\protocol.md` · 폰 앱 단위 테스트용 기준값: `docs\mobile\golden.json` (재생성: `python tools\make_mobile_golden.py`)
 
 ## 보정 구조
 
@@ -345,6 +353,7 @@ Special thanks to Dr. Sean Olive and Squiglink
 - 음원 라이브러리: `%APPDATA%\DDALKKAK_EQ\music_library.json` (한 번 불러온 곡 경로 최대 50개 + 마지막 곡. 파일 자체는 복사 안 함 — 옮기면 목록에서 빼라고 물어봄)
 - 사용자 타겟: `%APPDATA%\DDALKKAK_EQ\targets\<장비>\<IEM|HP>\*.txt` (앱의 '타겟 폴더 열기')
   - 파일 이름에 DF 가 들어가면 DF 타겟(기본 틸트 -1), 이름이 'WARM' 이 들어간 파일은 무시 (틸트로 대체)
+- 앱 아이콘: 원본 `icon.png`(정사각·투명 배경) → `python tools\make_icons.py --android <안드로이드 저장소>` 로 `assets\ui\icon.png`·`icon.ico`(exe)와 안드로이드 적응형 아이콘(배경 짙은 파란색)을 같이 만듦
 - 배포용 가이드 이미지: `docs\guide\01~07_*.png` (재생성: `python tools\make_guide.py` — 실제 화면을 화면 밖에서 띄워 캡처하고 번호·설명을 그림. 예시 측정치는 가상 데이터, 소리·네트워크 없음. 화면이 바뀌면 다시 돌리면 됨)
 - 내장 신호: `assets\signals\mix.wav` 하나 (취향 탭 비교용 합성 믹스, 재생성: `python tools\generate_signals.py --only cal_mix assets\signals`). 개인화·씰 확인·스윕은 파일 없이 노이즈·사인파를 즉석에서 만듦 (예전 A/B 용 chime·drum·hihat_open·rumble·sparkle 은 안 써서 지움)
 - 재생 음원 음량: 내장 믹스·업로드 곡 모두 불러올 때 **-14 LUFS**(스포티파이 기본 정규화와 같음, BS.1770 게이트 적용)로 맞춤. 피크가 -1dBFS 를 넘으면 거기까지만 올림(조용한 곡). EQ 부스트는 재생할 때 자동 프리앰프가 따로 낮춤 → 볼륨 기본값 0dB
@@ -356,6 +365,7 @@ python tests\test_core.py      # 파싱·타겟 재현·피팅·계단법·내�
 python tests\test_audio.py     # 크로스페이드 끊김·음량 맞춤·신호 로딩
 python tests\test_state.py     # 전체 상태 흐름
 python tests\test_ui_flow.py   # 가짜 Qt로 화면 흐름 (PySide6 없이)
+python tests\test_mobile.py    # 폰으로 보내기: 묶음 형식·서버 토큰·UDP 찾기 (로컬 루프백만)
 python tests\test_update.py    # 업데이트: 버전 비교·릴리스 고르기·zip 검사·폴더 교체/되돌리기 (네트워크 없이)
 ```
 

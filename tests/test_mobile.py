@@ -1,0 +1,159 @@
+"""폰으로 보내기: 묶음 형식 · 서버(토큰·경로) · UDP 찾기. 실행: python tests/test_mobile.py"""
+import json
+import os
+import socket
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+TMP = Path(tempfile.mkdtemp())
+os.environ["APPDATA"] = str(TMP / "cfg")           # 페어링 값이 실제 앱 설정에 안 들어가게
+os.environ["XDG_CONFIG_HOME"] = str(TMP / "cfg")
+
+from app.core.balance import balance_channels  # noqa: E402
+from app.core.export import equalizer_apo_text  # noqa: E402
+from app.core.filters import Biquad  # noqa: E402
+from app.core.fr import GRID  # noqa: E402
+from app.core.mobile import FORMAT, GRAPH_N, build_bundle, loudness_offset_db  # noqa: E402
+from app.core import phone_link as pl  # noqa: E402
+
+FLT = [Biquad("LSC", 105, 4, 0.7), Biquad("PK", 3000, -3, 1.4), Biquad("PK", 8000, 2.5, 2.5),
+       Biquad("PK", 5000, 0.0, 1.0)]
+
+
+def _bundle(bal=None):
+    ch = balance_channels(bal) if bal else None
+    return build_bundle("IE200 + 폼팁", "IEM", "Harman", FLT, ch, bal, np.zeros(len(GRID)), np.ones(len(GRID)), None,
+                        rates=(48000,))
+
+
+def test_bundle():
+    b, wavs = _bundle({"1k": 1.0, "3k": -1.0})
+    assert b["format"] == FORMAT and b["version"] == 1
+    # PEQ 는 EqualizerAPO txt 와 같은 값 (0dB 필터는 빠짐)
+    apo = equalizer_apo_text(FLT, "x")
+    assert f"Preamp: {b['peq']['preamp']:.1f} dB" in apo
+    assert len(b["peq"]["filters"]) == 3
+    assert b["balance"]["bands"] == {"1k": 1.0, "3k": -1.0} and b["balance"]["L"]["preamp"] < -0.9 and b["balance"]["R"]["preamp"] <= 0
+    g = b["graph"]
+    assert len(g["freq"]) == GRAPH_N and g["result"] is None and abs(g["target"][100] - 1.0) < 1e-9
+    assert set(wavs) == {48000} and wavs[48000][:4] == b"RIFF" and b["convolution"][0]["path"] == "/v1/ir/48000.wav"
+    assert b["bypass_match_db"] < 0, "프리앰프만큼 작아짐"
+    b2, _ = _bundle(None)
+    assert b2["balance"] is None
+    json.dumps(b)
+
+
+def test_loudness_offset():
+    assert abs(loudness_offset_db([], 0.0)) < 1e-9
+    assert abs(loudness_offset_db([], -6.0) + 6.0) < 1e-9
+    # 넓게 +6 올리고 -6 프리앰프 → 거의 원래 음량
+    assert abs(loudness_offset_db([Biquad("PK", 1000, 6, 0.1)], -6.0)) < 1.5
+    # 2~5k 가 고역보다 더 크게 반영 (K-가중)
+    lo = loudness_offset_db([Biquad("PK", 60, 6, 1.0)], 0.0)
+    mid = loudness_offset_db([Biquad("PK", 3000, 6, 1.0)], 0.0)
+    assert mid > lo > 0
+
+
+def _get(port, path, token):
+    r = urllib.request.Request(f"http://127.0.0.1:{port}{path}",
+                               headers={"Authorization": f"Bearer {token}"} if token else {})
+    try:
+        with urllib.request.urlopen(r, timeout=5) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def test_server():
+    b, w = _bundle({"1k": 1.0})
+    link = pl.PhoneLink(lambda: (b, w), pc_name="PC")
+    link.start(host="127.0.0.1", port=0)
+    try:
+        assert _get(link.port, "/v1/info", None)[0] == 401
+        assert _get(link.port, "/v1/info", "wrong")[0] == 401
+        code, body = _get(link.port, "/v1/info", link.token)
+        assert code == 200 and json.loads(body)["pc_id"] == link.pc_id
+        code, body = _get(link.port, f"/v1/bundle?t={link.token}", None)
+        assert code == 200 and json.loads(body)["peq"] == b["peq"]
+        code, body = _get(link.port, "/v1/ir/48000.wav", link.token)
+        assert code == 200 and body == w[48000]
+        assert _get(link.port, "/v1/ir/96000.wav", link.token)[0] == 404
+        assert _get(link.port, "/v1/nothing", link.token)[0] == 404
+        assert [e[2] for e in link.events] == ["bundle", "ir48000"]
+        uri = link.uri()
+        assert uri.startswith("ddeq://pair?v=1&") and f"id={link.pc_id}" in uri and f"p={link.port}" in uri
+        if link.discovery_ok:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(3)
+            s.sendto(b"DDEQ_DISCOVER otherpc", ("127.0.0.1", pl.PORT_DISCOVERY))
+            s.sendto(f"DDEQ_DISCOVER {link.pc_id}".encode(), ("127.0.0.1", pl.PORT_DISCOVERY))
+            data, _ = s.recvfrom(100)
+            assert data.decode() == f"DDEQ_HERE {link.pc_id} {link.port}", "다른 PC id 엔 답하지 않음"
+            s.close()
+    finally:
+        link.stop()
+    assert not link.running
+
+
+def _post(port, path, token, obj):
+    data = json.dumps(obj).encode("utf-8")
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method="POST",
+                                 headers={"Content-Type": "application/json", **({"Authorization": f"Bearer {token}"} if token else {})})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
+
+
+def test_upload_phone_preset():
+    b, w = _bundle()
+    link = pl.PhoneLink(lambda: (b, w), pc_name="PC")
+    link.start(host="127.0.0.1", port=0, discovery=False)
+    preset = {"format": pl.UPLOAD_FORMAT, "version": 1, "name": "IE200 (폰 수정)", "preamp": -3.0,
+              "filters": [{"type": "PK", "fc": 3000, "gain": -3, "q": 1.4}, {"type": "XX", "fc": 1, "gain": 1, "q": 1}],
+              "channels": {"L": {"preamp": -1.0, "filters": []}, "R": {"preamp": 0.0, "filters": []}}}
+    try:
+        assert _post(link.port, "/v1/upload", None, preset)[0] == 401
+        assert _post(link.port, "/v1/upload", link.token, {"format": "x"})[0] == 400
+        code, body = _post(link.port, "/v1/upload", link.token, preset)
+        assert code == 200 and body["name"] == "IE200 (폰 수정)" and not body["overwritten"]
+        assert _post(link.port, "/v1/upload", link.token, preset)[0] == 409, "같은 이름은 물어봄"
+        code, body = _post(link.port, "/v1/upload?overwrite=1", link.token, preset)
+        assert code == 200 and body["overwritten"]
+        txt = (pl.phone_presets_dir() / "IE200 (폰 수정) ParametricEQ.txt").read_text(encoding="utf-8")
+        assert "Filter 1: ON PK Fc 3000 Hz Gain -3" in txt and "Channel: L" in txt
+        assert "XX" not in txt
+        assert link.events[-1][2] == "upload:IE200 (폰 수정)"
+    finally:
+        link.stop()
+
+
+def test_pairing_persist_and_reset():
+    a = pl.pairing()
+    assert pl.pairing() == a, "저장된 값을 그대로"
+    c = pl.pairing(reset=True)
+    assert c["id"] != a["id"] and c["token"] != a["token"]
+
+
+if __name__ == "__main__":
+    fails = 0
+    for name, fn in list(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            try:
+                fn()
+                print(f"OK   {name}")
+            except Exception as e:  # noqa: BLE001
+                fails += 1
+                import traceback
+                traceback.print_exc()
+                print(f"FAIL {name}: {e}")
+    print("모두 통과" if not fails else f"{fails}개 실패")
+    sys.exit(1 if fails else 0)

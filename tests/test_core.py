@@ -587,9 +587,10 @@ def test_balance_and_export():
     # 안 맞춘 대역은 이웃 사이로 이어짐, 10k 위는 1k 값으로 돌아감
     assert abs(band_value({"1k": 1.0, "4k": 3.0}, "2k") - 2.0) < 1e-9
     assert abs(diff_curve({"1k": 0.0, "8k": 2.0}, [16000])[0]) < 1e-9
-    f = np.geomspace(800, 9000, 80)
+    f = np.geomspace(800, 12000, 80)
     for bal in ({"1k": 0, "4k": 2}, {"1k": 1, "4k": -1.5, "8k": 2},
-                {"1k": 0.5, "2k": 1, "4k": -2, "6k": 3, "8k": -1}, {"1k": -4, "6k": 4}):
+                {"1k": 0.5, "2k": 1, "4k": -2, "6k": 3, "8k": -1}, {"1k": -4, "6k": 4},
+                {"1k": 0.5, "2k": 1, "3k": -2, "4k": 2, "6k": -1, "8k": 1}, {"1k": 1, "3k": -3, "8k": 1, "10k": -2}):
         L, R = balance_channels(bal)
         err = (R.response_db(f) - L.response_db(f)) - diff_curve(bal, f)
         assert np.max(np.abs(err)) < 0.7, (bal, np.max(np.abs(err)))

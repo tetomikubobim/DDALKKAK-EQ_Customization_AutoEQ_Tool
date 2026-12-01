@@ -42,9 +42,19 @@ def main():
     except Exception:  # noqa: BLE001
         pass
 
+    if sys.platform == "win32":
+        # 파이썬으로 실행해도 작업 표시줄에 python 아이콘 대신 앱 아이콘이 뜨게
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("DDALKKAK.EQ")
+        except Exception:  # noqa: BLE001
+            pass
+
     app = QApplication(sys.argv)
-    from app.core.paths import APP_NAME
+    from app.core.paths import APP_NAME, assets_dir
     app.setApplicationName(APP_NAME)
+    from PySide6.QtGui import QIcon
+    app.setWindowIcon(QIcon(str(assets_dir() / "ui" / "icon.png")))
     from app.ui import theme
     theme.apply(app)
     from app.ui.main_window import MainWindow

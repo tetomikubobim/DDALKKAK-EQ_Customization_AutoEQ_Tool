@@ -8,7 +8,7 @@
 - 이어 게인 3.5k · 6k·8k·10k 피크 · 초고역(러프): 대역 노이즈 크기 비교 (bandmatch.py) — 타겟대로 내 귀에 들리게 맞춤
   · 2바퀴: 한 바퀴 돈 뒤 다시 착용하고 한 번 더, 두 번째는 시작 위치 무작위. 결과 = 평균,
     2dB 넘게 다르면 '불확실': 방향이 다르면 0, 같은 방향이면 작은 쪽. 초고역은 러프하게(2dB 간격, 1dB 단위) 2바퀴
-- 좌우 밸런스 (core/balance.py): 모노 노이즈가 가운데서 들리게, 한 대역씩 (자세히 1k·2k·4k·6k·8k / 빠르게 1k·4k·8k)
+- 좌우 밸런스 (core/balance.py): 모노 노이즈가 가운데서 들리게, 한 대역씩 (자세히 1k·2k·3k·4k·6k·8k / 자세히 + 10k / 빠르게 1k·4k·8k)
 개인화 단계 범위는 고정. 이웃 단계 차이 6dB 제한.
 """
 from __future__ import annotations
@@ -133,8 +133,9 @@ class CalibrationTab(QWidget):
         mr = QHBoxLayout()
         mr.addWidget(QLabel("방식"))
         self.bal_mode_cb = QComboBox()
-        self.bal_mode_cb.addItem("자세히 — 1k·2k·4k·6k·8k", "detail")
+        self.bal_mode_cb.addItem("자세히 — 1k·2k·3k·4k·6k·8k", "detail")
         self.bal_mode_cb.addItem("빠르게 — 1k·4k·8k", "fast")
+        self.bal_mode_cb.addItem("자세히 + 10k — 착용마다 흔들리는 대역이라 선택", "detail10")
         mr.addWidget(self.bal_mode_cb, 1)
         bl.addLayout(mr)
         br = QHBoxLayout()
@@ -1088,11 +1089,15 @@ class CalibrationTab(QWidget):
         return BAL_MODES[self.bal_mode_cb.currentData() or "detail"]
 
     def _sync_balance(self):
-        """프로필이 바뀌면: 2k·6k 값이 있으면 '자세히', 처음 대역부터."""
-        detail = any(k in self.state.balance for k in BAL_MODES["detail"] if k not in BAL_MODES["fast"])
+        """프로필이 바뀌면: 10k 값이 있으면 '자세히 + 10k', 2k·3k·6k 값이 있으면 '자세히', 처음 대역부터."""
+        mode = None
+        if "10k" in self.state.balance:
+            mode = "detail10"
+        elif any(k in self.state.balance for k in BAL_MODES["detail"] if k not in BAL_MODES["fast"]):
+            mode = "detail"
         self.bal_mode_cb.blockSignals(True)
-        if detail:
-            self.bal_mode_cb.setCurrentIndex(0)
+        if mode is not None:
+            self.bal_mode_cb.setCurrentIndex(self.bal_mode_cb.findData(mode))
         self.bal_mode_cb.blockSignals(False)
         self.bal_idx = 0
         self._bal_show()
@@ -1172,11 +1177,12 @@ class CalibrationTab(QWidget):
             self._bal_play()
 
     def _bal_mode_changed(self, _i=None):
-        if self.bal_mode_cb.currentData() == "fast":
-            # 빠르게: 2k·6k 는 안 씀 (1k·4k·8k 사이로 이어짐)
-            for k in BAL_MODES["detail"]:
-                if k not in BAL_MODES["fast"]:
-                    self.state.balance.pop(k, None)
+        # 이 방식에서 안 쓰는 대역 값은 지움 (빠르게: 2k·3k·6k·10k, 자세히: 10k) → 이웃 값 사이로 이어짐
+        keys = self._bal_keys()
+        drop = [k for k in self.state.balance if k not in keys]
+        for k in drop:
+            self.state.balance.pop(k)
+        if drop:
             self.state.notify("balance")
         self.bal_idx = 0
         self._bal_show()

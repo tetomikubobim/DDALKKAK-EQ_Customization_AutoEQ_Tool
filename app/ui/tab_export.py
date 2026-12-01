@@ -95,7 +95,9 @@ class ExportTab(QWidget):
         self.btn_apo = QPushButton("EqualizerAPO용 txt 저장…")
         self.btn_geq = QPushButton("GraphicEQ txt 저장…")
         self.btn_copy = QPushButton("클립보드에 복사")
-        for b in (self.btn_apo, self.btn_geq, self.btn_copy):
+        self.btn_phone = QPushButton("📱 폰으로 보내기…")
+        self.btn_phone.setToolTip("같은 와이파이의 폰 앱으로 지금 보정값(PEQ·좌우 밸런스·그래프·컨볼루션 IR)을 보내요. QR 로 처음 한 번 페어링.")
+        for b in (self.btn_apo, self.btn_geq, self.btn_copy, self.btn_phone):
             bh.addWidget(b)
         bh.addStretch(1)
         bl.addLayout(bh)
@@ -125,6 +127,7 @@ class ExportTab(QWidget):
         self.btn_apo.clicked.connect(self._save_apo)
         self.btn_geq.clicked.connect(self._save_geq)
         self.btn_conv.clicked.connect(self._save_conv)
+        self.btn_phone.clicked.connect(self._send_phone)
         self.btn_copy.clicked.connect(lambda: QGuiApplication.clipboard().setText(self._apo_text()))
         if music is None:
             self.btn_music.clicked.connect(self._open_music)
@@ -265,6 +268,14 @@ class ExportTab(QWidget):
         if has_bal:
             QMessageBox.information(self, "GraphicEQ", "GraphicEQ 형식은 좌우를 따로 못 담아서 좌우 밸런스는 빠졌어요. "
                                                        "좌우까지 쓰려면 EqualizerAPO용 txt 를 쓰세요.")
+
+    def _send_phone(self):
+        if not self.state.all_filters() and not self.state.balance:
+            QMessageBox.information(self, "폰으로 보내기", "보낼 보정값이 없어요. 기기 보정 탭에서 먼저 AutoEQ 를 해 주세요.")
+            return
+        from .phone_dialog import PhoneDialog
+        dlg = PhoneDialog(self, self.state)
+        dlg.exec()
 
     def selected_rates(self) -> list[int]:
         return [fs for fs, c in self.rate_chks.items() if c.isChecked()]

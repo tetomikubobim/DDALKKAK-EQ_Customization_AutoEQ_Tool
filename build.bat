@@ -13,8 +13,9 @@ python tests\test_audio.py || goto :err
 python tests\test_state.py || goto :err
 python tests\test_ui_flow.py || goto :err
 python tests\test_update.py || goto :err
+python tests\test_mobile.py || goto :err
 echo [2/3] 빌드
-python -m PyInstaller --noconfirm --clean --windowed --name DDALKKAK_EQ ^
+python -m PyInstaller --noconfirm --clean --windowed --name DDALKKAK_EQ --icon assets\ui\icon.ico ^
   --add-data "assets;assets" ^
   --exclude-module matplotlib --exclude-module tkinter ^
   main.py || goto :err

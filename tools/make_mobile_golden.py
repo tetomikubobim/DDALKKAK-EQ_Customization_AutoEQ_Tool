@@ -1,0 +1,83 @@
+"""
+폰 앱이 PC 와 같은 계산을 하는지 확인할 기준값 → docs/mobile/golden.json
+(필터 응답 · 프리앰프 · 꺼짐 비교 음량 · 좌우 밸런스 차이 곡선·피팅). 실행: python tools/make_mobile_golden.py
+폰 앱 단위 테스트가 이 파일을 읽어 같은 입력으로 계산하고 허용 오차 안인지 봄.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from app.core.balance import _F, balance_channels, diff_curve  # noqa: E402
+from app.core.filters import Biquad, PREAMP_GRID, chain_response_db, preamp_for  # noqa: E402
+from app.core.mobile import _LM_F, _k_weight_db, _music_db, loudness_offset_db  # noqa: E402
+
+FREQS = [20, 31.5, 50, 100, 200, 500, 1000, 2000, 3000, 5000, 8000, 10000, 12500, 16000, 20000]
+
+CHAINS = [
+    [Biquad("PK", 1000, 6, 1.0)],
+    [Biquad("LSC", 105, 4.5, 0.7)],
+    [Biquad("HSC", 10000, -3, 0.7)],
+    [Biquad("LSC", 105, 4, 0.7), Biquad("PK", 3000, -3, 1.4), Biquad("PK", 8000, 2.5, 2.5), Biquad("HSC", 12000, 2, 0.7)],
+    [Biquad("PK", 22000, 3, 1.0)],                    # 나이퀴스트 근처: fc 는 fs*0.49 로 눌림
+]
+
+BALANCES = [
+    {"1k": 1.0},
+    {"1k": 0.5, "2k": 1, "3k": -2, "4k": 2, "6k": -1, "8k": 1},
+    {"1k": 1, "3k": -3, "8k": 1, "10k": -2},
+]
+
+
+def flt(f: Biquad) -> dict:
+    return {"type": f.kind, "fc": f.fc, "gain": f.gain, "q": f.q}
+
+
+def main():
+    f = np.array(FREQS, float)
+    chains = []
+    for c in CHAINS:
+        pre = preamp_for(c)
+        chains.append({
+            "filters": [flt(x) for x in c],
+            "fs": 48000,
+            "response_db": [round(float(v), 4) for v in chain_response_db(c, f)],
+            "preamp": pre,
+            "bypass_match_db": round(loudness_offset_db(c, pre), 4),
+        })
+    bals = []
+    for b in BALANCES:
+        L, R = balance_channels(b)
+        bals.append({
+            "bands": b,
+            "diff_db": [round(float(v), 4) for v in diff_curve(b, f)],
+            "L": {"preamp": L.preamp, "filters": [flt(x) for x in L.filters]},
+            "R": {"preamp": R.preamp, "filters": [flt(x) for x in R.filters]},
+            "fit_error_max_db": round(float(np.max(np.abs((R.response_db(_F) - L.response_db(_F)) - diff_curve(b, _F))[
+                (_F >= 700) & (_F <= 14000)])), 3),
+        })
+    out = {
+        "note": "DDALKKAK EQ 기준값. 응답은 48kHz RBJ 바이쿼드, 허용 오차: 응답 0.01dB, 프리앰프 정확히 같음, "
+                "음량 0.05dB, 밸런스 피팅은 같은 값이 아니어도 fit_error 가 0.7dB 안이면 통과",
+        "freqs": FREQS,
+        "preamp_grid": {"start": float(PREAMP_GRID[0]), "per_octave": 48, "n": len(PREAMP_GRID)},
+        "loudness_grid": {"start": float(_LM_F[0]), "stop": float(_LM_F[-1]), "n": len(_LM_F)},
+        "loudness_weight_db_samples": {str(int(x)): round(float(k + m), 4) for x, k, m in
+                                       zip(_LM_F[::60], _k_weight_db(_LM_F[::60]), _music_db(_LM_F[::60]))},
+        "chains": chains,
+        "balances": bals,
+    }
+    p = ROOT / "docs" / "mobile" / "golden.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(p)
+
+
+if __name__ == "__main__":
+    main()

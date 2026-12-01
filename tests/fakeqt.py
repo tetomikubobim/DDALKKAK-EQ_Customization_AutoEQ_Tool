@@ -194,6 +194,7 @@ class QComboBox(QWidget):
     def count(self): return len(self._items)
     def itemText(self, i): return self._items[i]
     def itemData(self, i): return self._data[i]
+    def findData(self, d): return self._data.index(d) if d in self._data else -1
     def currentIndex(self): return self._i
     def currentText(self): return self._items[self._i] if 0 <= self._i < len(self._items) else ""
     def currentData(self): return self._data[self._i] if 0 <= self._i < len(self._items) else None
