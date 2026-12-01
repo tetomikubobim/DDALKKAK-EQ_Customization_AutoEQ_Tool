@@ -63,7 +63,7 @@ PC 프로필(측정·AutoEQ·개인화 단계)은 건드리지 않음 — 폰 �
 
 ```jsonc
 {
-  "format": "ddalkkak-mobile", "version": 1, "app_version": "1.1.2",
+  "format": "ddalkkak-mobile", "version": 1, "app_version": "1.2.0",
   "created": "2026-11-30T14:47:18+00:00",
   "profile": {"name": "IE200 + 폼팁", "kind": "IEM", "target": "Harman 2025 MoA Average"},
   "peq": {"preamp": -4.0, "filters": [{"type": "PK", "fc": 3000.0, "gain": -3.0, "q": 1.4}, ...]},
