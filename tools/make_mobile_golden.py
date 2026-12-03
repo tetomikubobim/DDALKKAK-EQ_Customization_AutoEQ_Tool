@@ -59,7 +59,8 @@ def reverb_golden() -> dict:
     """리버브 양 조절: 100% 방 IR(golden_room_*.wav)로 폰이 계산한 4경로 FIR 이 PC reverb_paths(양 30%)와 같은지.
     wav 는 [시간, 출력 L/R] 스테레오, 입력(스피커) L/R 마다 한 파일."""
     import soundfile as sf
-    from app.core.spatial import ROOM_DRR_DB, ROOM_DRR_SPAN_DB, default_model, reverb_paths, room_ir
+    from app.core.spatial import (ROOM_AMOUNT_DEFAULT, ROOM_DRR_DB, ROOM_DRR_SPAN_DB, default_model, headroom_db,
+                                  reverb_paths, room_ir)
     m = default_model()
     room = room_ir(48000, 7, ROOM_DRR_DB)
     rv = reverb_paths(m, 48000, REVERB_AMOUNT)
@@ -67,6 +68,13 @@ def reverb_golden() -> dict:
     for s, side in ((0, "L"), (1, "R")):
         sf.write(d / f"golden_room_{side}.wav", room[:, s, :].astype(np.float32), 48000, subtype="FLOAT")
         sf.write(d / f"golden_reverb{REVERB_AMOUNT}_{side}.wav", rv[:, s, :].astype(np.float32), 48000, subtype="FLOAT")
+    # 폰 앱 내장용 (크로스피드·리버브는 측정과 무관한 고정 필터 → 프로필이 아니라 앱 설정. app/src/main/assets/spatial/ 로 복사)
+    builtin = {"note": "DDALKKAK EQ 크로스피드·리버브 내장 모델 (tools/make_mobile_golden.py 가 만듦). 방 IR = golden_room_L/R.wav",
+               "model": m.to_dict(),
+               "reverb": {"rate": 48000, "taps": int(room.shape[0]), "drr_db": ROOM_DRR_DB, "drr_span_db": ROOM_DRR_SPAN_DB,
+                          "amount": ROOM_AMOUNT_DEFAULT,
+                          "headroom_table": [[a, round(headroom_db(m, a if a else False), 2)] for a in range(0, 101, 10)]}}
+    (d / "spatial_builtin.json").write_text(json.dumps(builtin, ensure_ascii=False, indent=1), encoding="utf-8")
     return {"amount": REVERB_AMOUNT, "drr_db": ROOM_DRR_DB, "drr_span_db": ROOM_DRR_SPAN_DB, "taps": int(rv.shape[0]),
             "room": ["golden_room_L.wav", "golden_room_R.wav"],
             "result": [f"golden_reverb{REVERB_AMOUNT}_L.wav", f"golden_reverb{REVERB_AMOUNT}_R.wav"],

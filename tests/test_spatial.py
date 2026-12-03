@@ -189,18 +189,10 @@ def test_bundle_spatial():
     for side in "LR":
         d2, fs2 = sf.read(io.BytesIO(w[f"reverb/48000_{side}"]))
         assert fs2 == 48000 and d2.shape == (rv["taps"], 2)
-    # 폰 양 조절용: 100% 방 IR + 양별 headroom 표
-    rm = rv["room"]
-    assert rv["amount"] == 50 and rm["from_L"] == "/v1/ir/room/48000_L.wav" and rm["drr_db"] == 9.0
-    for side in "LR":
-        d3, fs3 = sf.read(io.BytesIO(w[f"room/48000_{side}"]))
-        assert fs3 == 48000 and d3.shape == (rm["taps"], 2)
-    tab = rv["headroom_table"]
-    assert [a for a, _ in tab] == list(range(0, 101, 10)) and all(h >= 0 for _, h in tab)
 
 
 def test_room_ir_scales_with_amount():
-    """폰은 100% 방 IR 에 배율만 곱함 → room_ir(drr) 이 정확히 10^(-(drr-9)/20) 배여야 함 (초기 반사·꼬리 같이)."""
+    """폰은 내장한 100% 방 IR 에 배율만 곱함 → room_ir(drr) 이 정확히 10^(-(drr-9)/20) 배여야 함 (초기 반사·꼬리 같이)."""
     from app.core.spatial import ROOM_DRR_DB, room_drr_db
     r100 = room_ir(48000, 7, ROOM_DRR_DB)
     for a in (0, 30, 75):

@@ -106,16 +106,10 @@ PC 프로필(측정·AutoEQ·개인화 단계)은 건드리지 않음 — 폰 �
   - 4채널 IR: `출력L = LL*입력L + RL*입력R`, `출력R = LR*입력L + RR*입력R`. 크로스피드·리버브(켰으면)·PEQ·좌우·프리앰프 다 포함
   - 리버브 (폰에서 켜고 끔): `from_L` = 입력 L 이 출력 L·R 로 가는 FIR(스테레오 WAV), `from_R` 도 같음. 원래 입력에 컨볼루션해서
     크로스피드 IIR 출력에 **더함** (= 음색 맞춤 × (크로스피드 + 방 울림)). 그다음 PEQ(`reverb.preamp`) → 좌우
-  - 리버브 양 조절 (`reverb.room` 이 있을 때, PC v1.3.1+): 폰이 `from_L/R` 대신 직접 계산. PC `reverb_paths` 와 같은 식
-    1. `room.from_L/R` = 양 100% 방 IR `R100[s][e]` (스피커 s → 귀 e, 직접음 제외, 스테레오 WAV = 귀 L/R)
-    2. 양 a% → `drr = drr_db + drr_span_db·(1 − a/100)`, `R = 10^(−(drr − drr_db)/20) · R100` (a = 0 이면 리버브 끔)
-    3. `D[s][e]` = 크로스피드 IIR 의 임펄스 응답 (길이 = taps)
-    4. 음색 맞춤: `nfft = 2^ceil(log2(2·taps))`, `P(f) = mean_e(|FFT R[L][e]|² + |FFT R[R][e]|²)`,
-       GRID(20Hz·2^(k/48), k = 1…479) 마다 `[f·2^(−1/6), f·2^(1/6))` 칸 평균 `p_g` → `fix_db = −10·log10(1 + p_g)`
-    5. `fix` = `fix_db`(로그 주파수 보간)의 최소 위상 FIR: nfft 16384 켑스트럼, 1024 탭, 끝 128 탭 반 Hann
-    6. `out[s][e] = (fix * (D + R))[:taps] − D`, 끝 taps/16 반 Hann → 이게 `from_L/R` 자리 (크로스피드 출력에 더함)
-    - 프리앰프: `headroom_table` 을 양으로 보간 (사이 값은 두 점 중 큰 값)
-    - 기준값: `golden.json` 의 `reverb` + `golden_room_*.wav` → `golden_reverb30_*.wav` (양 30%)
+  - **폰 앱은 이 `spatial` 을 쓰지 않음**: 크로스피드·리버브는 측정과 무관한 고정 필터라 폰은 같은 모델을 앱에 내장하고
+    (`docs/mobile/spatial_builtin.json` + `golden_room_L/R.wav` → 앱 `assets/spatial/`), 프로필과 따로 켜고 리버브 양을 조절함.
+    폰의 리버브 계산 = PC `reverb_paths` 와 같은 식 (100% 방 IR × 10^(−(drr−9)/20), 1/3 옥타브 파워로 음색 맞춤 최소 위상 FIR,
+    `fix*(D+R) − D`). 기준값: `golden.json` 의 `reverb` (양 30%) → `golden_reverb30_*.wav`
   - 이 키가 없으면 예전처럼 (PEQ 또는 2채널 IR)
 
 ## 4. 계산 (PC 와 같게)
