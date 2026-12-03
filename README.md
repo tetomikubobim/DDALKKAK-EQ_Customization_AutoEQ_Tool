@@ -287,7 +287,7 @@ Special thanks to Dr. Sean Olive and Squiglink
      - 경로 4개 = 같은 쪽 귀(바이쿼드 8개) · 반대쪽 귀(지연 296μs + 바이쿼드 7개) · 두 채널에 먼저 거는 가운데 보정(바이쿼드 6개). HRTF 는 '최소위상 + 지연'으로 바꿔도 구분이 안 된다는 연구가 있어서 크기만 맞춤 (오차 0.3dB)
      - 측정 HRIR 의 전 방향 평균(확산음장)으로 나눔 → 헤드폰 EQ 타겟(DF 기준)과 귀 응답이 두 번 겹치지 않고 방향에 따른 차이만 남음. 1/3 옥타브로 부드럽게(남의 귓바퀴 노치는 앞뒤 혼동만 늘림), 200Hz 아래는 크기 차이 없이 시간차만
      - 가운데 소리(L=R)는 켜기 전과 같은 음색·크기 (±1dB, 1kHz 위는 두 귀 파워 합 기준 — 콤필터 골까지 메우면 한쪽 소리가 거칠어짐)
-     - 처리 순서: 크로스피드 → 헤드폰 EQ → 좌우 밸런스. 더해질 수 있는 만큼(+3.4dB, 리버브까지 +3.8dB) 프리앰프를 더 내림 (txt·WAV·폰·미리 듣기·화면 표시 모두)
+     - 처리 순서: 크로스피드 → 헤드폰 EQ → 좌우 밸런스. 더해질 수 있는 만큼(+3.4dB, 리버브까지 +3.8dB) 프리앰프를 더 내림 (txt·WAV·미리 듣기·화면 표시 모두)
      - EqualizerAPO txt: `Copy`(가상 채널 XL·XR) + `Delay` + 채널별 필터로 그대로 들어감 (EqualizerAPO 1.2 이상). GraphicEQ 엔 안 들어감
      - 컨볼루션 WAV: EqualizerAPO 의 `Convolution` 은 IR 채널을 출력에 하나씩만 걸어서(1번 → L, 2번 → R) 4채널 true stereo 를 그대로 못 씀 (L 에 같은 쪽 경로, R 에 반대쪽 경로가 걸려 임밸) → 레이트마다 입력 L 용 · R 용 스테레오 WAV(`이름_fromL.wav` · `_fromR.wav`) + 가상 채널로 둘을 걸고 더하는 `이름 EqualizerAPO.txt` 를 같이 저장 (txt 를 Include, WAV 는 같은 폴더)
      - WAV 저장: 크로스피드를 끄면 저장 창에서 파일 이름을 정함(레이트가 여러 개면 이름_레이트), 켜면 파일이 3개씩이라 폴더만 고름 (이름 = 프로필 이름의 영문·숫자 — EqualizerAPO 가 txt 안 한글 파일 이름을 깨뜨릴 수 있어서). 레이트는 44.1k · 48k · 96k
@@ -298,7 +298,7 @@ Special thanks to Dr. Sean Olive and Squiglink
    - **📱 폰으로 보내기**: 같은 와이파이의 폰 앱([DDALKKAK-EQ-Mobile](https://github.com/tetomikubobim/DDALKKAK-EQ-Mobile), 안드로이드, 개발 중)으로 지금 보정값을 보냄 — PEQ·프리앰프·좌우 밸런스·그래프 곡선·컨볼루션 IR(44.1k·48k)
      - 처음 한 번 QR 로 페어링 → 다음부터는 이 창을 열어 두고 폰에서 '다시 받기' (UDP 로 PC 를 찾아서 IP 가 바뀌어도 됨)
      - 창이 열려 있을 때만 서버가 켜짐 (토큰 필요). 처음엔 Windows 방화벽 허용 창이 뜸. '페어링 초기화'로 새 QR
-     - HRTF 크로스피드를 켜 두면 IIR 모델 + 리버브 FIR(48k) + 4채널 IR 도 같이 보냄 (폰 앱이 컨볼루션 모드에서 좌우를 섞어 처리, 크로스피드·리버브는 폰에서 따로 켜고 끔). 예전 폰 앱은 모르는 항목이라 무시
+     - 크로스피드·리버브는 보내지 않음: 측정과 무관한 고정 필터라 폰 앱에 같은 모델이 들어 있고, 폰에서 프로필과 따로 켜고 리버브 양을 조절 (컨볼루션 모드)
      - **폰에서 받은 프리셋**: 폰 앱 프로필 화면 → 'PC로'로 폰에서 고친·만든 프리셋을 받음 → `%APPDATA%\DDALKKAK_EQ\phone_presets` 에 EqualizerAPO txt(+JSON)로 저장 ('받은 프리셋 폴더 열기'). 같은 이름이면 폰에서 덮어쓰기 / 새 이름을 고름. PC 프로필(측정·보정 단계)은 건드리지 않음
      - **폰 권한 설정 (USB)**: 폰 앱이 유튜브처럼 재생을 알려 주지 않는 앱까지 찾게 DUMP 권한을 줌 (한 번이면 앱을 지우기 전까지 유지). 폰 개발자 옵션 → USB 디버깅 켜고 연결 → 버튼. adb 가 없으면 Google 공식 platform-tools 를 `%APPDATA%\DDALKKAK_EQ\platform-tools` 에 받음 (물어보고)
      - 형식·계산 약속: `docs\mobile\protocol.md` · 폰 앱 단위 테스트용 기준값: `docs\mobile\golden.json` (재생성: `python tools\make_mobile_golden.py`)
@@ -394,7 +394,7 @@ python tests\test_core.py      # 파싱·타겟 재현·피팅·계단법·내�
 python tests\test_audio.py     # 크로스페이드 끊김·음량 맞춤·신호 로딩
 python tests\test_state.py     # 전체 상태 흐름
 python tests\test_ui_flow.py   # 가짜 Qt로 화면 흐름 (PySide6 없이)
-python tests\test_spatial.py   # HRTF 크로스피드: 대칭·지연·가운데 소리·리버브·txt/WAV/폰 묶음
+python tests\test_spatial.py   # HRTF 크로스피드: 대칭·지연·가운데 소리·리버브·txt/WAV (폰 묶음엔 없음)
 python tests\test_mobile.py    # 폰으로 보내기: 묶음 형식·서버 토큰·UDP 찾기 (로컬 루프백만)
 python tests\test_update.py    # 업데이트: 버전 비교·릴리스 고르기·zip 검사·폴더 교체/되돌리기 (네트워크 없이)
 ```

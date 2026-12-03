@@ -170,26 +170,11 @@ def test_wav_for_equalizer_apo(tmp=None):
     assert [p.name for p in write_convolution_wavs(d, "x", EQ, [44100, 48000], stem="n")] == ["n_44100.wav", "n_48000.wav"]
 
 
-def test_bundle_spatial():
-    import soundfile as sf
+def test_bundle_has_no_spatial():
+    """폰으로 보내기: 크로스피드·리버브는 측정과 무관한 고정 필터라 폰 앱에 내장 → 묶음엔 넣지 않음."""
     from app.core.mobile import build_bundle
     b, w = build_bundle("x", "IEM", "t", EQ, rates=(48000,))
-    assert "spatial" not in b and set(w) == {48000}, "끄면 예전 묶음 그대로"
-    b, w = build_bundle("x", "IEM", "t", EQ, rates=(48000,), spatial=M, room=True)
-    sp = b["spatial"]
-    json.dumps(b)
-    from app.core.spatial import eq_preamp_db
-    assert sp["room"] and sp["preamp"] == eq_preamp_db(EQ, M, rates=(48000,)) and len(sp["ipsi"]["filters"]) == len(M.ipsi.filters)
-    c = sp["convolution"][0]
-    assert c["channels"] == 4 and c["path"] == "/v1/ir/spatial/48000.wav" and "spatial/48000" in w
-    data, fs = sf.read(io.BytesIO(w["spatial/48000"]))
-    assert fs == 48000 and data.shape[1] == 4
-    rv = sp["reverb"]
-    assert rv["preamp"] <= sp["preamp"] + 0.5 and rv["from_L"] == "/v1/ir/reverb/48000_L.wav"
-    for side in "LR":
-        d2, fs2 = sf.read(io.BytesIO(w[f"reverb/48000_{side}"]))
-        assert fs2 == 48000 and d2.shape == (rv["taps"], 2)
-
+    assert "spatial" not in b and set(w) == {48000}
 
 def test_room_ir_scales_with_amount():
     """폰은 내장한 100% 방 IR 에 배율만 곱함 → room_ir(drr) 이 정확히 10^(-(drr-9)/20) 배여야 함 (초기 반사·꼬리 같이)."""
