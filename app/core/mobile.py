@@ -79,8 +79,9 @@ def loudness_offset_db(filters: list[Biquad], preamp: float, channels=None) -> f
 # ---------- 묶음 ----------
 def build_bundle(name: str, kind: str, target_label: str, filters: list[Biquad], channels=None,
                  balance: dict | None = None, measurement=None, target=None, result=None,
-                 rates=IR_RATES) -> tuple[dict, dict]:
-    """(묶음 JSON, {레이트: IR WAV 바이트}). 크로스피드·리버브는 안 넣음 (폰 앱에 내장, 앱에서 따로 켬)."""
+                 rates=IR_RATES, recipe: dict | None = None) -> tuple[dict, dict]:
+    """(묶음 JSON, {레이트: IR WAV 바이트}). 크로스피드·리버브는 안 넣음 (폰 앱에 내장, 앱에서 따로 켬).
+    recipe: 만드는 법 (recipe_from_state) — 있으면 폰에서 개인화·취향·AutoEQ 를 다시 할 수 있음 (v1.3.1+, 가산적)."""
     import soundfile as sf
     active = [f for f in filters if f.enabled and abs(f.gain) >= 0.05]
     written = _written(active)
@@ -115,7 +116,54 @@ def build_bundle(name: str, kind: str, target_label: str, filters: list[Biquad],
         "bypass_match_db": round(loudness_offset_db(written, pre, ch), 2),
         "convolution": conv,
     }
+    if recipe is not None:
+        bundle["recipe"] = recipe
     return bundle, wavs
+
+
+def _r5(y) -> list:
+    return [round(float(v), 5) for v in np.asarray(y, float)]
+
+
+def _flt_full(f: Biquad) -> dict:
+    d = {"type": f.kind, "fc": float(f.fc), "gain": float(f.gain), "q": float(f.q)}
+    if not f.enabled:
+        d["enabled"] = False
+    return d
+
+
+def recipe_from_state(st) -> dict | None:
+    """
+    만드는 법 (docs/mobile/protocol.md §3.1): 측정(GRID, 채널별) · 타겟(곡선 포함) · 틸트 · 점 편집 · AutoEQ 설정 ·
+    기기 보정 필터 · 취향 · 개인화(값·옮긴 위치·기록) · DF. 폰은 state.py 와 같은 식으로 최종 필터를 다시 계산함.
+    측정이나 타겟이 없으면 None (필터만 보냄).
+    """
+    if st.target is None or st.base_curve is None:
+        return None
+    chans = list(st.measurement_channels) or ([st.measurement] if st.measurement is not None else [])
+    if not chans:
+        return None
+    t = st.target
+    has_fit = st.fit is not None or bool(st.device_fit)
+    return {
+        "version": 1,
+        "target": {"rig": st.rig, "kind": st.kind, "name": t.name, "is_df": bool(t.is_df), "is_moa": bool(t.is_moa),
+                   "preset": {"bass": t.preset[0], "treble": t.preset[1], "mid": t.preset[2]}, "curve": _r5(st.base_curve)},
+        "measurement": {"channels": [_r5(c) for c in chans], "pick": int(st.meas_pick if st.measurement_channels else -1),
+                        "source": st.measurement_source or ""},
+        "tilt": float(st.tilt),
+        "points": [[float(f), float(g)] for f, g in st.applied_points],
+        "autoeq": st.autoeq.to_dict(),
+        "device_fit": [_flt_full(f) for f in st.device_fit] if has_fit else None,
+        "fit_pref_bass": float(getattr(st, "fit_pref_bass", 0.0)),
+        "pref": st.pref.to_dict(),
+        "group_result": st.group_result,
+        "ear": {"gains": {k: float(v) for k, v in st.ear.gains.items()},
+                "fc": {k: float(v) for k, v in st.ear.fc.items()},
+                "uncertain": sorted(st.ear_uncertain), "notches": [float(x) for x in st.ear_notches],
+                "log": st.ear_log or None, "off": bool(st.ear_off)},
+        "df": _r5(st.df_curve) if st.df_curve is not None else None,
+    }
 
 
 def bundle_from_state(st) -> tuple[dict, dict]:
@@ -127,4 +175,4 @@ def bundle_from_state(st) -> tuple[dict, dict]:
         if m is not None and tgt is not None:
             m = align_to(m, tgt)
     return build_bundle(st.profile_name, st.kind, st.target_label(), st.all_filters(), st.channel_eq(),
-                        st.balance, m, st.personal_target_curve(), st.corrected_curve())
+                        st.balance, m, st.personal_target_curve(), st.corrected_curve(), recipe=recipe_from_state(st))

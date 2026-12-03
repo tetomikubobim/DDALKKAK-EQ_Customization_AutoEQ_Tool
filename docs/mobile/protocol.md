@@ -92,6 +92,33 @@ PC 프로필(측정·AutoEQ·개인화 단계)은 건드리지 않음 — 폰 �
     `fix*(D+R) − D` 를 크로스피드 출력에 더함. 기준값: `golden.json` 의 `reverb` (양 30%) → `golden_reverb30_*.wav`
   - v1.3.0 PC 는 크로스피드를 켜면 `spatial` 키를 보냈음 — 폰 앱은 무시
 
+### 3.1 `recipe` — 만드는 법 (PC v1.3.1+, 가산적. 없으면 예전처럼 필터만)
+
+폰이 PC 프로필을 받은 뒤 **폰에서 개인화·취향·AutoEQ 를 다시** 할 수 있게, 최종 필터를 만든 재료를 같이 보냄.
+폰은 `app/state.py` 와 같은 식으로 최종 필터를 다시 계산함 (기준값: `golden_phone.json`, `tools/make_phone_golden.py`).
+
+```jsonc
+"recipe": {
+  "version": 1,
+  "target": {"rig": "5128", "kind": "IEM", "name": "Harman 2025 MoA Average", "is_df": true, "is_moa": true,
+             "preset": {"bass": 5.6, "treble": -1.8, "mid": 0.0}, "curve": [GRID 480점, 높이 맞춘 기준 곡선]},
+  "measurement": {"channels": [[GRID 480점], ...], "pick": -1, "source": "Squiglink · ..."},   // pick -1 = 평균
+  "tilt": 0.0, "points": [[Hz, dB], ...],                   // 적용된 점 편집
+  "autoeq": {"f_lo": 20, "f_hi": 8000, "g_lo": -12, "g_hi": 12, "q_lo": 0.5, "q_hi": 3.0, "n_filters": 10},
+  "device_fit": [{"type": "LSC", "fc": 105.3, "gain": 4.1, "q": 0.7}, ...] | null,   // 반올림 안 한 기기 보정 (끈 필터는 "enabled": false)
+  "fit_pref_bass": 0.0,                                     // 기기 보정을 맞출 때의 취향 저음 차이
+  "pref": {"bass": 5.6, "treble": -1.8, "mid": 0.0},        // DF 대비 (선보정 = MoA 계열이면 MoA 평균)
+  "group_result": "..." | null,
+  "ear": {"gains": {"3.5k": -1.5, "6k": 2.0}, "fc": {"8k": 7500}, "uncertain": [...], "notches": [...],
+          "log": {...} | null, "off": false},               // off = 다른 기기 측정 타겟이라 개인화 빼기
+  "df": [GRID 480점] | null                                  // 이 장비·종류의 DF (개인화 크기 예측용)
+}
+```
+- GRID = 20Hz·2^(k/48), k = 0…479 (`app/core/fr.py`)
+- 최종 필터 = 기기 보정(`device_fit`) → 취향 차이(`pref` − 선보정 셸프, 저음 LSC 164/0.4 · 고음 HSC 4304/0.41 · 3k PK Q2)
+  → 개인화(`ear`, 고역 합계 제한) — 취향·개인화 중 같은 필터는 합침 (`export.final_filters`)
+- 기기 보정 타겟 = `curve` + 틸트 + 선보정 셸프 + 점 편집. 폰에서 AutoEQ 를 다시 하면 최적화 방식만 다르고(범위 안 LM) 같은 규칙
+
 ## 4. 계산 (PC 와 같게)
 
 기준값: `docs/mobile/golden.json` (`python tools/make_mobile_golden.py` 로 다시 만듦). 앱 단위 테스트가 이 파일로 비교.

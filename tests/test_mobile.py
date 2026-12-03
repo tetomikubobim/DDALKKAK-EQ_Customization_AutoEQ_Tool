@@ -50,6 +50,41 @@ def test_bundle():
     json.dumps(b)
 
 
+def test_recipe_from_state():
+    """묶음의 recipe 로 PC 와 같은 최종 필터를 다시 만들 수 있는지 (폰이 쓰는 식 그대로 파이썬으로)."""
+    import json
+    from app.state import AppState
+    from app.core.mobile import bundle_from_state, recipe_from_state
+    from app.core.export import final_filters
+    from app.core.targets import Pref, MOA_AVG
+    from app.core.calibration import EarOffsets
+    from tests.test_core import _fake_iem
+    st = AppState()
+    st.select_rig("5128", "IEM")
+    st.profile_name = "레시피"
+    assert recipe_from_state(st) is None                   # 측정이 없으면 필터만
+    m = _fake_iem(st.df_curve)
+    st.measurement_channels = [m + 0.2, m - 0.2]
+    st.measurement = np.mean(np.vstack(st.measurement_channels), axis=0)
+    st.run_fit()
+    st.pref = Pref(st.pref.bass + 1.5, st.pref.treble, 0.0)
+    st.ear.gains.update({"3.5k": -1.0, "8k": 2.0, "air": 1.0})
+    b, _ = bundle_from_state(st)
+    r = json.loads(json.dumps(b["recipe"], ensure_ascii=False))      # JSON 왕복
+    assert r["version"] == 1 and len(r["measurement"]["channels"]) == 2 and len(r["target"]["curve"]) == len(GRID)
+    dev = [Biquad(f["type"], f["fc"], f["gain"], f["q"], enabled=f.get("enabled", True)) for f in r["device_fit"]]
+    baked = Pref(*MOA_AVG) if r["target"]["is_moa"] else Pref()
+    p = Pref.from_dict(r["pref"])
+    delta = Pref(round(p.bass - baked.bass, 2), round(p.treble - baked.treble, 2), round(p.mid - baked.mid, 2))
+    ear = EarOffsets.from_dict(r["ear"]["gains"], r["ear"]["fc"])
+    tr = p.treble - Pref.from_dict(r["target"]["preset"]).treble
+    got = final_filters(dev, delta.filters(), ear.filters(treble_rel=tr))
+    want = st.all_filters()
+    assert [(f.kind, f.fc, f.gain, f.q) for f in got] == [(f.kind, f.fc, f.gain, f.q) for f in want]
+    assert np.allclose(r["target"]["curve"], st.base_curve, atol=1e-4)
+    assert r["df"] is not None and r["ear"]["off"] is False
+
+
 def test_loudness_offset():
     assert abs(loudness_offset_db([], 0.0)) < 1e-9
     assert abs(loudness_offset_db([], -6.0) + 6.0) < 1e-9
