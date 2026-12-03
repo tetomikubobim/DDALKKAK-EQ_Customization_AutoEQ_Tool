@@ -52,6 +52,27 @@ def spatial_golden() -> dict:
             "out_L": [round(float(v), 7) for v in y[:, 0]], "out_R": [round(float(v), 7) for v in y[:, 1]]}
 
 
+REVERB_AMOUNT = 30
+
+
+def reverb_golden() -> dict:
+    """리버브 양 조절: 100% 방 IR(golden_room_*.wav)로 폰이 계산한 4경로 FIR 이 PC reverb_paths(양 30%)와 같은지.
+    wav 는 [시간, 출력 L/R] 스테레오, 입력(스피커) L/R 마다 한 파일."""
+    import soundfile as sf
+    from app.core.spatial import ROOM_DRR_DB, ROOM_DRR_SPAN_DB, default_model, reverb_paths, room_ir
+    m = default_model()
+    room = room_ir(48000, 7, ROOM_DRR_DB)
+    rv = reverb_paths(m, 48000, REVERB_AMOUNT)
+    d = ROOT / "docs" / "mobile"
+    for s, side in ((0, "L"), (1, "R")):
+        sf.write(d / f"golden_room_{side}.wav", room[:, s, :].astype(np.float32), 48000, subtype="FLOAT")
+        sf.write(d / f"golden_reverb{REVERB_AMOUNT}_{side}.wav", rv[:, s, :].astype(np.float32), 48000, subtype="FLOAT")
+    return {"amount": REVERB_AMOUNT, "drr_db": ROOM_DRR_DB, "drr_span_db": ROOM_DRR_SPAN_DB, "taps": int(rv.shape[0]),
+            "room": ["golden_room_L.wav", "golden_room_R.wav"],
+            "result": [f"golden_reverb{REVERB_AMOUNT}_L.wav", f"golden_reverb{REVERB_AMOUNT}_R.wav"],
+            "peak": round(float(np.max(np.abs(rv))), 7)}
+
+
 def main():
     f = np.array(FREQS, float)
     chains = []
@@ -86,6 +107,7 @@ def main():
         "chains": chains,
         "balances": bals,
         "spatial": spatial_golden(),
+        "reverb": reverb_golden(),
     }
     p = ROOT / "docs" / "mobile" / "golden.json"
     p.parent.mkdir(parents=True, exist_ok=True)

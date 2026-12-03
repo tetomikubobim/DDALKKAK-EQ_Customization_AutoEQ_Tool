@@ -85,7 +85,11 @@ PC 프로필(측정·AutoEQ·개인화 단계)은 건드리지 않음 — 폰 �
     "preamp": -8.4,                                  // 크로스피드 IIR 을 쓸 때 peq.preamp 대신 쓰는 값
     "room": false,                                   // PC 에서 리버브를 켰는지 (아래 4채널 IR 에 들어 있음)
     "reverb": {"rate": 48000, "taps": 19200, "headroom_db": 3.8, "preamp": -8.8,   // 리버브 켤 때 쓰는 프리앰프
-               "from_L": "/v1/ir/reverb/48000_L.wav", "from_R": "/v1/ir/reverb/48000_R.wav"},
+               "from_L": "/v1/ir/reverb/48000_L.wav", "from_R": "/v1/ir/reverb/48000_R.wav",
+               "amount": 50,                                // PC 에서 정한 양 % (from_L/R 은 이 양으로 구운 것)
+               "room": {"rate": 48000, "taps": 19200, "drr_db": 9.0, "drr_span_db": 12.0,   // 양 100% 방 IR (폰이 양 조절)
+                        "from_L": "/v1/ir/room/48000_L.wav", "from_R": "/v1/ir/room/48000_R.wav"},
+               "headroom_table": [[0, 3.53], [10, 3.53], ..., [100, 3.53]]},   // 양 % → headroom_db
     "convolution": [{"rate": 48000, "path": "/v1/ir/spatial/48000.wav", "preamp": -6.0, "taps": 16384,
                      "channels": 4, "order": ["LL", "LR", "RL", "RR"]}, ...]
   }
@@ -102,6 +106,16 @@ PC 프로필(측정·AutoEQ·개인화 단계)은 건드리지 않음 — 폰 �
   - 4채널 IR: `출력L = LL*입력L + RL*입력R`, `출력R = LR*입력L + RR*입력R`. 크로스피드·리버브(켰으면)·PEQ·좌우·프리앰프 다 포함
   - 리버브 (폰에서 켜고 끔): `from_L` = 입력 L 이 출력 L·R 로 가는 FIR(스테레오 WAV), `from_R` 도 같음. 원래 입력에 컨볼루션해서
     크로스피드 IIR 출력에 **더함** (= 음색 맞춤 × (크로스피드 + 방 울림)). 그다음 PEQ(`reverb.preamp`) → 좌우
+  - 리버브 양 조절 (`reverb.room` 이 있을 때, PC v1.3.1+): 폰이 `from_L/R` 대신 직접 계산. PC `reverb_paths` 와 같은 식
+    1. `room.from_L/R` = 양 100% 방 IR `R100[s][e]` (스피커 s → 귀 e, 직접음 제외, 스테레오 WAV = 귀 L/R)
+    2. 양 a% → `drr = drr_db + drr_span_db·(1 − a/100)`, `R = 10^(−(drr − drr_db)/20) · R100` (a = 0 이면 리버브 끔)
+    3. `D[s][e]` = 크로스피드 IIR 의 임펄스 응답 (길이 = taps)
+    4. 음색 맞춤: `nfft = 2^ceil(log2(2·taps))`, `P(f) = mean_e(|FFT R[L][e]|² + |FFT R[R][e]|²)`,
+       GRID(20Hz·2^(k/48), k = 1…479) 마다 `[f·2^(−1/6), f·2^(1/6))` 칸 평균 `p_g` → `fix_db = −10·log10(1 + p_g)`
+    5. `fix` = `fix_db`(로그 주파수 보간)의 최소 위상 FIR: nfft 16384 켑스트럼, 1024 탭, 끝 128 탭 반 Hann
+    6. `out[s][e] = (fix * (D + R))[:taps] − D`, 끝 taps/16 반 Hann → 이게 `from_L/R` 자리 (크로스피드 출력에 더함)
+    - 프리앰프: `headroom_table` 을 양으로 보간 (사이 값은 두 점 중 큰 값)
+    - 기준값: `golden.json` 의 `reverb` + `golden_room_*.wav` → `golden_reverb30_*.wav` (양 30%)
   - 이 키가 없으면 예전처럼 (PEQ 또는 2채널 IR)
 
 ## 4. 계산 (PC 와 같게)

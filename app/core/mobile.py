@@ -127,7 +127,8 @@ def build_bundle(name: str, kind: str, target_label: str, filters: list[Biquad],
             wavs[f"spatial/{int(fs)}"] = buf.getvalue()
             sp_conv.append({"rate": int(fs), "path": f"/v1/ir/spatial/{int(fs)}.wav", "preamp": round(ir_pre, 2),
                             "taps": int(ir.shape[0]), "channels": 4, "order": ["LL", "LR", "RL", "RR"]})
-        from .spatial import eq_preamp_db, headroom_db, reverb_paths
+        from .spatial import (ROOM_DRR_DB, ROOM_DRR_SPAN_DB, eq_preamp_db, headroom_db, reverb_paths, room_ir,
+                              room_amount as room_amount_of)
         d = spatial.to_dict()
         # 폰 IIR 경로: 크로스피드 → PEQ → 좌우. 크로스피드가 더할 수 있는 만큼 PEQ 프리앰프를 더 내림
         d["preamp"] = float(fmt_num(eq_preamp_db(written, spatial, rates=(48000,))))
@@ -140,9 +141,21 @@ def build_bundle(name: str, kind: str, target_label: str, filters: list[Biquad],
             sf.write(buf, rv[:, s, :], 48000, subtype="FLOAT", format="WAV")
             wavs[f"reverb/48000_{side}"] = buf.getvalue()
         hr = headroom_db(spatial, amount)
+        # 폰에서 양 조절: 100% 방 IR(직접음 제외, [시간, 스피커, 귀])만 보내고 폰이 양·음색 맞춤을 계산 (reverb_paths 와 같은 식)
+        rir = room_ir(48000, 7, ROOM_DRR_DB).astype(np.float32)
+        for s, side in ((0, "L"), (1, "R")):
+            buf = io.BytesIO()
+            sf.write(buf, rir[:, s, :], 48000, subtype="FLOAT", format="WAV")
+            wavs[f"room/48000_{side}"] = buf.getvalue()
         d["reverb"] = {"rate": 48000, "taps": int(rv.shape[0]), "headroom_db": round(hr, 2),
                        "preamp": float(fmt_num(eq_preamp_db(written, spatial, room=amount, rates=(48000,)))),
-                       "from_L": "/v1/ir/reverb/48000_L.wav", "from_R": "/v1/ir/reverb/48000_R.wav"}
+                       "from_L": "/v1/ir/reverb/48000_L.wav", "from_R": "/v1/ir/reverb/48000_R.wav",
+                       "amount": room_amount_of(amount),
+                       "room": {"rate": 48000, "taps": int(rir.shape[0]), "drr_db": ROOM_DRR_DB,
+                                "drr_span_db": ROOM_DRR_SPAN_DB,
+                                "from_L": "/v1/ir/room/48000_L.wav", "from_R": "/v1/ir/room/48000_R.wav"},
+                       "headroom_table": [[a, round(headroom_db(spatial, a if a else False), 2)]
+                                          for a in range(0, 101, 10)]}
         bundle["spatial"] = d
     return bundle, wavs
 

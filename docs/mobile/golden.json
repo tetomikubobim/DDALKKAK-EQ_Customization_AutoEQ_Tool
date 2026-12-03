@@ -694,7 +694,7 @@
      }
     ]
    },
-   "headroom_db": 3.79
+   "headroom_db": 3.53
   },
   "fs": 48000,
   "delay_samples": 14,
@@ -845,5 +845,20 @@
    -0.0021049,
    0.0007556
   ]
+ },
+ "reverb": {
+  "amount": 30,
+  "drr_db": 9.0,
+  "drr_span_db": 12.0,
+  "taps": 19200,
+  "room": [
+   "golden_room_L.wav",
+   "golden_room_R.wav"
+  ],
+  "result": [
+   "golden_reverb30_L.wav",
+   "golden_reverb30_R.wav"
+  ],
+  "peak": 0.0413716
  }
 }
