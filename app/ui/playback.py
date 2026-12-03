@@ -34,14 +34,16 @@ class Playback:
                                 f"오디오 장치를 열 수 없어요.\n{e}\n\n출력 장치를 바꿔 보세요.")
             return False
 
-    def set_source(self, key: str, x: np.ndarray, restart: bool = False):
+    def set_source(self, key: str, x: np.ndarray, restart: bool = False, lead_s: float = 0.0):
+        """lead_s: 반복 소리 끝의 쉼 안에서 이만큼 앞부터 재생 → 이전 소리를 줄이고 잠깐 쉰 뒤 처음부터."""
+        start = max(0, len(x) - int(self.engine.sr * lead_s)) if lead_s > 0 else 0
         if key != self._src_id:
             self._src_id = key
             self._src_ref = excerpt(x, 10.0)
             self._src_full = x
-            self.engine.set_source(x, restart=True)
+            self.engine.set_source(x, restart=True, start=start)
         elif restart:
-            self.engine.rewind()
+            self.engine.rewind(start)
 
     def _gains(self, sos_list, match=True) -> list[float]:
         """
@@ -64,9 +66,14 @@ class Playback:
             return self.channel_provider() if self.channel_provider else None
         return ch or None
 
-    def play_chain(self, owner, sos: np.ndarray, match: bool = True, ch="auto") -> bool:
+    def play_chain(self, owner, sos: np.ndarray, match: bool = True, ch="auto", gain_db: float | None = None) -> bool:
+        """gain_db: 게인을 직접 정함 (내보내기 미리 듣기: 크로스피드 여유·EQ 끄기 음량 맞춤)."""
         self._claim(owner)
-        (g,) = self._gains([sos], match)
+        if gain_db is not None:
+            g = 10 ** (gain_db / 20)
+            self.applied_db = float(gain_db)
+        else:
+            (g,) = self._gains([sos], match)
         self.engine.set_chain(sos, g, self._ch(ch))
         return self._ensure()
 
@@ -76,6 +83,28 @@ class Playback:
         ga, gb = self._gains([sos_a, sos_b], match)
         slots = self.engine.set_ab(sos_a, ga, sos_b, gb, start, self._ch(ch))
         return slots if self._ensure() else None
+
+    def prepare_multi(self, owner, sos_list: list, match="equal", ch="auto"):
+        """여러 후보를 오가며 듣기: 체인들과 (함께 맞춘) 음량 게인을 기억. 소리는 play_multi 로."""
+        self._claim(owner)
+        self._multi = (list(sos_list), self._gains(list(sos_list), match), self._ch(ch))
+
+    def play_multi(self, owner, i: int) -> bool:
+        """prepare_multi 로 넣은 i 번째 후보로 크로스페이드 (곡 위치는 그대로)."""
+        multi = getattr(self, "_multi", None)
+        if multi is None or not 0 <= i < len(multi[0]):
+            return False
+        self._claim(owner)
+        sos, g, ch = multi
+        self.engine.set_chain(sos[i], g[i], ch)
+        return self._ensure()
+
+    @property
+    def source_key(self):
+        return self._src_id
+
+    def seek(self, sec: float):
+        self.engine.seek(sec)
 
     def select(self, slot: int):
         self.engine.select(slot)

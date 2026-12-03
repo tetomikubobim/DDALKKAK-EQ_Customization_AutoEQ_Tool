@@ -9,7 +9,7 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QEvent
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QComboBox, QPushButton, QLabel,
                                QFileDialog, QSpinBox, QDoubleSpinBox, QMessageBox, QApplication, QCheckBox,
@@ -22,7 +22,7 @@ from ..core.fr import GRID, align_to, load_on_grid, read_fr_file
 from ..core.profile import safe_filename
 from ..core.targets import RIGS, KINDS, KIND_LABELS, TILT_RANGE, measurement_target_text, is_measurement_target
 from ..core.fitting import AUTOEQ_SAFE_HI
-from .common import FRPlot, Y_SPANS, heading, hint, y_span
+from .common import FRPlot, Y_SPANS, heading, hint, y_span, Card, button_row, muted_label, hline, status_label
 from . import theme
 from .theme import role
 
@@ -127,6 +127,9 @@ FILTER_TYPES = ("PK", "LSC", "HSC")
 NO_MEAS_TEXT = "측정치 없음 · Squiglink txt (L/R 같이 선택하면 평균)"
 
 
+SPIN_MIN_W = 72          # '20000' + 화살표가 들어가는 최소 폭
+
+
 def _dspin(lo, hi, step, dec, value=0.0, width=None) -> QDoubleSpinBox:
     sb = QDoubleSpinBox()
     sb.setRange(lo, hi)
@@ -136,18 +139,24 @@ def _dspin(lo, hi, step, dec, value=0.0, width=None) -> QDoubleSpinBox:
     sb.setKeyboardTracking(False)     # 입력 중이 아니라 Enter/포커스 이동 때 반영
     if width:
         sb.setFixedWidth(width)
+    else:
+        # 기본 최소 폭(범위 글자 + 화살표 + 테마 여백 ≈ 115px)이 커서 왼쪽 칸이 좁으면 옆이 잘렸음 → 줄어들 수 있게
+        sb.setMinimumWidth(SPIN_MIN_W)
     return sb
 
 
 class PeqRow(QWidget):
-    """파라메트릭 EQ 한 줄: [사용] [타입] [주파수] [게인] [Q]"""
+    """파라메트릭 EQ 한 줄: [사용] [타입] [주파수] [게인] [Q]. 줄을 누르면(어느 칸이든) 선택 → '− 빼기'가 그 줄을 뺌."""
 
-    def __init__(self, index: int, on_change, parent=None):
+    def __init__(self, index: int, on_change, on_select=None, parent=None):
         super().__init__(parent)
         self.index = index
         self.on_change = on_change
+        self.on_select = on_select
+        self.setObjectName("peqRow")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setContentsMargins(4, 2, 4, 2)
         self.chk = QCheckBox()
         self.chk.setChecked(True)
         self.type_cb = QComboBox()
@@ -158,11 +167,40 @@ class PeqRow(QWidget):
         self.q = _dspin(0.1, 20, 0.05, 2, 1.0)
         for w in (self.chk, self.type_cb, self.fc, self.gain, self.q):
             lay.addWidget(w)
+            w.installEventFilter(self)
+        for sb in (self.fc, self.gain, self.q):
+            try:
+                sb.lineEdit().installEventFilter(self)      # 숫자 칸 안쪽(글자 부분)을 눌러도 선택
+            except Exception:  # noqa: BLE001 — 테스트용 가짜 Qt
+                pass
         self.chk.toggled.connect(lambda b: self.on_change(self.index, enabled=b))
         self.type_cb.currentTextChanged.connect(lambda t: self.on_change(self.index, kind=t))
         self.fc.valueChanged.connect(lambda v: self.on_change(self.index, fc=v))
         self.gain.valueChanged.connect(lambda v: self.on_change(self.index, gain=v))
         self.q.valueChanged.connect(lambda v: self.on_change(self.index, q=v))
+
+    def eventFilter(self, obj, ev):
+        if ev.type() in (QEvent.Type.FocusIn, QEvent.Type.MouseButtonPress):
+            self.select()
+        return False
+
+    def mousePressEvent(self, ev):
+        self.select()
+        super().mousePressEvent(ev)
+
+    def select(self):
+        if self.on_select:
+            self.on_select(self.index)
+
+    def set_selected(self, on: bool):
+        if self.property("selected") == on:
+            return
+        self.setProperty("selected", on)
+        try:
+            self.style().unpolish(self)
+            self.style().polish(self)
+        except Exception:  # noqa: BLE001
+            pass
 
     def set_filter(self, f):
         for w in (self.chk, self.type_cb, self.fc, self.gain, self.q):
@@ -227,75 +265,58 @@ class DeviceTab(QWidget):
         self.open_squig = pick_squig_measurement        # 테스트에서 바꿔 끼울 수 있게
 
         root = QHBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
 
-        # ================= 왼쪽 =================
+        # ================= 왼쪽: 측정치 · AutoEQ · 파라메트릭 EQ 카드 =================
         left = QWidget()
         ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, theme.SP2, 0)
+        ll.setSpacing(theme.SP3)
 
+        # ---- 카드: 측정치 ----
+        c_meas = Card("측정치", help_text="Squiglink 에서 기기를 검색해 측정(L/R)을 바로 불러오거나, PC 의 측정 파일(txt/csv)·"
+                                       "그래프 캡처(png/jpg)를 넣어요. 타겟 파일도 여기서 올려요.")
         dev = QGridLayout()
-        dev.addWidget(QLabel("기기 종류"), 0, 0)
+        dev.setHorizontalSpacing(theme.SP2)
+        dev.addWidget(muted_label("기기 종류"), 0, 0)
         self.kind_cb = QComboBox()
         for k in KINDS:
             self.kind_cb.addItem(KIND_LABELS[k], k)
         dev.addWidget(self.kind_cb, 0, 1)
-        dev.addWidget(QLabel("측정 장비"), 0, 2)
+        dev.addWidget(muted_label("측정 장비"), 0, 2)
         self.rig_cb = QComboBox()
         self.rig_cb.addItems(RIGS)
         dev.addWidget(self.rig_cb, 0, 3)
-        ll.addLayout(dev)
-
-        ll.addWidget(heading("업로드"))
-        up = QHBoxLayout()
+        dev.setColumnStretch(1, 1)
+        dev.setColumnStretch(3, 1)
+        c_meas.body.addLayout(dev)
         self.btn_fr = QPushButton("FR 업로드")
+        role(self.btn_fr, "primary")
         self.btn_fr.setToolTip("Squiglink 사이트에서 기기를 검색해 측정(L/R)을 바로 불러오거나, PC 의 측정 파일(txt/csv)이나 "
                                "그래프 캡처(png/jpg)를 골라요. "
                                "지금 장비·종류와 같은 측정인지는 직접 확인해 주세요 (다르면 주황색).")
         self.btn_target_up = QPushButton("타겟 업로드")
         self.btn_target_up.setToolTip("PC 의 타겟 txt 를 넣거나, Squiglink 에서 다른 기기의 측정을 찾아 타겟으로 삼아요.")
-        for b in (self.btn_fr, self.btn_target_up):
-            up.addWidget(b)
-        ll.addLayout(up)
+        c_meas.body.addLayout(button_row(self.btn_fr, self.btn_target_up))
         self.files_lb = hint(NO_MEAS_TEXT)
-        ll.addWidget(self.files_lb)
+        c_meas.body.addWidget(self.files_lb)
         mp = QHBoxLayout()
-        mp.addWidget(QLabel("보정에 쓸 측정"))
+        mp.addWidget(muted_label("보정에 쓸 측정"))
         self.meas_cb = QComboBox()
         self.meas_cb.setToolTip("좌우 측정이 크게 틀어졌으면 믿을 만한(보다 매끄러운) 쪽 하나만 쓰세요. 좌우 차이는 개인화 탭의 '좌우 밸런스'로 맞춰요.")
         mp.addWidget(self.meas_cb, 1)
-        ll.addLayout(mp)
-        self.meas_lb = hint("")
-        ll.addWidget(self.meas_lb)
+        c_meas.body.addLayout(mp)
+        self.meas_lb = hint("", autohide=True)
+        c_meas.body.addWidget(self.meas_lb)
+        ll.addWidget(c_meas)
 
-        ll.addWidget(heading("파라메트릭 EQ"))
-        self.preamp_lb = QLabel("Pre-amp: 0.0 dB")
-        self.preamp_lb.setStyleSheet("font-weight: 600;")
-        ll.addWidget(self.preamp_lb)
-        self.total_warn_lb = QLabel("")            # 합계 부스트가 게인 상한을 넘었을 때
-        self.total_warn_lb.setWordWrap(True)
-        self.total_warn_lb.setStyleSheet(f"color: {theme.ORANGE}; font-weight: 600;")
-        ll.addWidget(self.total_warn_lb)
-        hdr = QHBoxLayout()
-        for t, wdt in (("사용", 30), ("타입", 84), ("주파수", 0), ("게인", 0), ("Q", 0)):
-            lb = QLabel(t)
-            if wdt:
-                lb.setFixedWidth(wdt)
-            hdr.addWidget(lb, 0 if wdt else 1)
-        ll.addLayout(hdr)
-        self.rows_box = QVBoxLayout()
-        self.rows_box.setSpacing(2)
-        ll.addLayout(self.rows_box)
-        eqb = QHBoxLayout()
-        self.btn_add = QPushButton("+")
-        self.btn_remove = QPushButton("−")
-        self.btn_sort = QPushButton("정렬")
-        self.btn_toggle = QPushButton("비활성화")
-        self.btn_save_eq = QPushButton("EQ 저장")
-        for b in (self.btn_add, self.btn_remove, self.btn_sort, self.btn_toggle, self.btn_save_eq):
-            eqb.addWidget(b)
-        ll.addLayout(eqb)
-
-        ll.addWidget(heading("AutoEQ"))
+        # ---- 카드: AutoEQ ----
+        c_fit = Card("AutoEQ", help_text="Q가 너무 크면 필터가 좁고 날카로워져서 귀에서는 오히려 이상하게 들리기 쉬워요. "
+                                        "Q 범위 상한은 5kHz 아래에 적용되고, 5~8kHz는 점점 줄어서 8kHz 위는 2 이하, "
+                                        "셸프는 1 이하로 잡아요.")
         ag = QGridLayout()
+        ag.setHorizontalSpacing(theme.SP2)
+        ag.setVerticalSpacing(theme.SP2)
         s = state.autoeq
         self.f_lo = _dspin(20, 19000, 10, 0, s.f_lo)
         self.f_hi = _dspin(100, 20000, 100, 0, s.f_hi)
@@ -304,12 +325,13 @@ class DeviceTab(QWidget):
         self.q_lo = _dspin(0.1, 10, 0.1, 2, s.q_lo)
         self.q_hi = _dspin(0.2, 20, 0.1, 2, s.q_hi)
         self.n_sb = QSpinBox()
+        self.n_sb.setMinimumWidth(SPIN_MIN_W)
         self.n_sb.setRange(3, 30)
         self.n_sb.setValue(s.n_filters)
         for r, (name, a, b) in enumerate((("주파수 범위 (Hz)", self.f_lo, self.f_hi),
                                           ("게인 범위 (dB)", self.g_lo, self.g_hi),
                                           ("Q 범위", self.q_lo, self.q_hi))):
-            lb = QLabel(name)
+            lb = muted_label(name)
             if r == 1:
                 tip = ("기기 보정 + 취향 + 개인화를 '합친' EQ 가 이 범위를 넘지 않게 기기 보정 몫을 줄여요. "
                        "40Hz 아래(극저역)는 따로 +6dB 까지만 올려요 — 작은 드라이버·오픈형은 그 대역을 물리적으로 못 내서 "
@@ -319,92 +341,139 @@ class DeviceTab(QWidget):
             ag.addWidget(lb, r, 0)
             ag.addWidget(a, r, 1)
             ag.addWidget(b, r, 2)
-        ag.addWidget(QLabel("필터 수"), 3, 0)
+        ag.addWidget(muted_label("필터 수"), 3, 0)
         ag.addWidget(self.n_sb, 3, 1)
-        ll.addLayout(ag)
-        ab = QHBoxLayout()
-        self.btn_fit = QPushButton("AutoEQ")
+        ag.setColumnStretch(1, 1)
+        ag.setColumnStretch(2, 1)
+        c_fit.body.addLayout(ag)
+        self.btn_fit = QPushButton("AutoEQ 실행")
         role(self.btn_fit, "primary")
         self.btn_defaults = QPushButton("기본값")
-        ab.addWidget(self.btn_fit, 2)
-        ab.addWidget(self.btn_defaults, 1)
-        ll.addLayout(ab)
-        self.fit_lb = hint("")
-        ll.addWidget(self.fit_lb)
-        self.range_warn_lb = QLabel("")            # AutoEQ 범위가 8kHz 위로 → 개인화 고역과 겹침
-        self.range_warn_lb.setWordWrap(True)
-        self.range_warn_lb.setStyleSheet(f"color: {theme.ORANGE}; font-weight: 600;")
-        ll.addWidget(self.range_warn_lb)
-        self.points_dirty_lb = QLabel("")          # 점 편집이 아직 AutoEQ 에 반영 안 됐을 때
-        self.points_dirty_lb.setWordWrap(True)
-        self.points_dirty_lb.setStyleSheet(f"color: {theme.RED}; font-weight: 600;")
-        ll.addWidget(self.points_dirty_lb)
-        ll.addWidget(hint("Q가 너무 크면 필터가 좁고 날카로워져서 귀에서는 오히려 이상하게 들리기 쉬워요. "
-                          "Q 범위 상한은 5kHz 아래에 적용되고, 5~8kHz는 점점 줄어서 8kHz 위는 2 이하, 셸프는 1 이하로 잡아요."))
+        role(self.btn_defaults, "ghost")
+        c_fit.body.addLayout(button_row(self.btn_fit, self.btn_defaults))
+        self.fit_lb = hint("", autohide=True)
+        c_fit.body.addWidget(self.fit_lb)
+        self.range_warn_lb = status_label(theme.ORANGE)     # AutoEQ 범위가 8kHz 위로 → 개인화 고역과 겹침
+        c_fit.body.addWidget(self.range_warn_lb)
+        self.points_dirty_lb = status_label(theme.RED)      # 점 편집이 아직 AutoEQ 에 반영 안 됐을 때
+        c_fit.body.addWidget(self.points_dirty_lb)
+        ll.addWidget(c_fit)
 
+        # ---- 카드: 파라메트릭 EQ ----
+        c_peq = Card("파라메트릭 EQ", help_text="AutoEQ 가 만든 기기 보정 필터예요. 값을 직접 고칠 수 있고, "
+                                              "'EQ 저장'은 기기 보정만 EqualizerAPO txt 로 저장해요 (전체는 내보내기 탭).")
+        self.preamp_lb = QLabel("Pre-amp: 0.0 dB")
+        self.preamp_lb.setStyleSheet(f"font-weight: 600; color: {theme.TEXT2};")
+        c_peq.add_header_widget(self.preamp_lb)
+        self.total_warn_lb = status_label(theme.ORANGE)     # 합계 부스트가 게인 상한을 넘었을 때
+        c_peq.body.addWidget(self.total_warn_lb)
+        hdr = QHBoxLayout()
+        for t, wdt in (("사용", 30), ("타입", 84), ("주파수", 0), ("게인", 0), ("Q", 0)):
+            lb = muted_label(t)
+            if wdt:
+                lb.setFixedWidth(wdt)
+            hdr.addWidget(lb, 0 if wdt else 1)
+        c_peq.body.addLayout(hdr)
+        self.rows_box = QVBoxLayout()
+        self.rows_box.setSpacing(4)
+        c_peq.body.addLayout(self.rows_box)
+        self.btn_add = QPushButton("+ 추가")
+        self.btn_remove = QPushButton("− 빼기")
+        self.btn_remove.setToolTip("고른 필터를 빼요. 필터 줄(어느 칸이든)을 눌러 먼저 고르세요.")
+        self._sel: int | None = None             # 고른 필터 줄 (없으면 '빼기' 꺼짐)
+        self.btn_sort = QPushButton("정렬")
+        self.btn_toggle = QPushButton("비활성화")
+        self.btn_save_eq = QPushButton("EQ 저장")
+        for b in (self.btn_add, self.btn_remove, self.btn_sort, self.btn_toggle):
+            role(b, "ghost")
+        c_peq.body.addLayout(button_row(self.btn_add, self.btn_remove, self.btn_sort, self.btn_toggle, None,
+                                        self.btn_save_eq, spacing=theme.SP1))
+        ll.addWidget(c_peq)
         ll.addStretch(1)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(left)
-        scroll.setMinimumWidth(340)
+        # 가로로는 스크롤 대신 칸이 내용보다 좁아지지 않게 (예전: 옆이 잘린 채로 보였음)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._left, self._scroll = left, scroll
+        self._fit_left_width()
         split = QSplitter(Qt.Orientation.Horizontal)
         split.setObjectName("deviceSplit")      # theme.py 에서 잡기 쉬운 손잡이 스타일
         split.setChildrenCollapsible(False)
-        split.setHandleWidth(6)
+        split.setHandleWidth(10)
         split.addWidget(scroll)
         root.addWidget(split)
 
-        # ================= 오른쪽 =================
+        # ================= 오른쪽: 그래프 카드 · 타겟 카드 =================
         right_w = QWidget()
         right = QVBoxLayout(right_w)
-        right.setContentsMargins(0, 0, 0, 0)
+        right.setContentsMargins(theme.SP1, 0, 0, 0)
+        right.setSpacing(theme.SP3)
+        c_plot = Card(margins=(theme.SP2, theme.SP2, theme.SP3, theme.SP2))
         self.plot = FRPlot()
-        self.plot.set_watermark(paths.assets_dir() / "ui" / "watermark.png", opacity=0.5, scale=0.35)   # 배경이 투명한 흑백 초상
+        # 시작 화면과 같은 그림을 흑백 원형으로 (배경 투명). 선이 많은 그림이라 연하게
+        self.plot.set_watermark(paths.assets_dir() / "ui" / "watermark.png", opacity=0.5, scale=0.3)
         self.plot.set_point_editor(self)
-        right.addWidget(self.plot, 1)
+        c_plot.body.addWidget(self.plot, 1)
         prow = QHBoxLayout()
+        prow.setContentsMargins(theme.SP2, 0, 0, 0)
         self.points_lb = hint("")
         prow.addWidget(self.points_lb, 1)
         self.btn_reset_points = QPushButton("점 편집 리셋")
+        role(self.btn_reset_points, "ghost")
         self.btn_reset_points.setToolTip("그래프에 찍은 점을 모두 지워요. 이미 AutoEQ 에 적용했던 점이면 AutoEQ 를 다시 눌러야 원래 타겟으로 돌아가요.")
         prow.addWidget(self.btn_reset_points)
-        prow.addSpacing(12)
-        prow.addWidget(QLabel("세로 범위"))
+        self.chk_range = QCheckBox("취향 범위")
+        self.chk_range.setChecked(True)
+        self.chk_range.setToolTip("Harman 2025 연구(이어폰, 36명)에서 청취자들이 고른 범위: 5128 DF 대비 저음 +2~+9 / "
+                                  "고음 -5~+2 dB 를 회색 띠로 그려요. 내 타겟이 연구 범위 어디쯤인지 보는 참고용이고, "
+                                  "막거나 판정하지는 않아요. 헤드폰은 연구 근거가 없어 참고만 하세요.")
+        self.chk_range.toggled.connect(lambda _on: self.refresh("range"))
+        prow.addWidget(self.chk_range)
+        prow.addSpacing(theme.SP2)
         self.span_cb = QComboBox()
         for sp, note in zip(Y_SPANS, ("자세히", "기본값", "넓게")):
-            self.span_cb.addItem(f"{sp} dB ({note})", sp)
+            self.span_cb.addItem(f"세로 {sp} dB ({note})", sp)
         self.span_cb.setCurrentIndex(Y_SPANS.index(y_span()))
         self.span_cb.setToolTip("모든 그래프의 세로(dB) 범위. 넓을수록 Squiglink 처럼 덜 과장돼 보이고, "
                                 "좁을수록 작은 굴곡이 잘 보여요. 마우스 휠로 잠깐 확대할 수도 있어요.")
         prow.addWidget(self.span_cb)
-        right.addLayout(prow)
+        c_plot.body.addLayout(prow)
+        right.addWidget(c_plot, 1)
 
+        # ---- 카드: 타겟 (뉴트럴 · 선호도 · 내 타겟 · 선호도 조정) ----
+        c_tgt = Card("타겟", help_text="뉴트럴 = 5128 DF(평균 귀 기준). 선호도 = Harman 2025 연구의 평균(MoA)과 "
+                                     "청취자 그룹 C1~C4. 내 타겟 = '타겟 업로드'로 넣은 것.")
+        self.mode_lb = c_tgt.subtitle_lb                 # 지금 타겟 한 줄 요약 (제목 아래)
         # 타겟 버튼: 뉴트럴 한 줄 + 선호도는 3칸씩 여러 줄 (한 줄에 다 넣으면 창이 화면보다 넓어짐)
         # 업로드한 타겟은 '내 타겟' 드롭다운 하나에 (몇 개든 한 줄)
         tg = QGridLayout()
-        tg.setHorizontalSpacing(6)
-        tg.setVerticalSpacing(6)
-        tg.addWidget(QLabel("뉴트럴 타겟"), 0, 0)
+        tg.setHorizontalSpacing(theme.SP3)
+        tg.setVerticalSpacing(theme.SP2)
+        tg.addWidget(muted_label("뉴트럴"), 0, 0)
         nrow = QHBoxLayout()
         self.neutral_box = QHBoxLayout()
+        self.neutral_box.setSpacing(6)
         nrow.addLayout(self.neutral_box)
         nrow.addStretch(1)
         tg.addLayout(nrow, 0, 1)
-        tg.addWidget(QLabel("선호도 타겟"), 1, 0, Qt.AlignmentFlag.AlignTop)
+        tg.addWidget(muted_label("선호도"), 1, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self.pref_box = QGridLayout()
         self.pref_box.setHorizontalSpacing(6)
         self.pref_box.setVerticalSpacing(6)
         tg.addLayout(self.pref_box, 1, 1)
-        tg.addWidget(QLabel("내 타겟"), 2, 0)
+        tg.addWidget(muted_label("내 타겟"), 2, 0)
         mrow = QHBoxLayout()
         self.user_cb = QComboBox()
         self.user_cb.setToolTip("'타겟 업로드'로 넣은 타겟 (지금 장비·종류용). 고르면 그 타겟으로 바뀌어요.")
         mrow.addWidget(self.user_cb, 1)
         self.btn_user_del = QPushButton("삭제")
+        role(self.btn_user_del, "danger")
         self.btn_user_del.setToolTip("고른 내 타겟 파일을 지워요.")
         mrow.addWidget(self.btn_user_del)
-        self.btn_target_folder = QPushButton("타겟 폴더")
+        self.btn_target_folder = QPushButton("폴더 열기")
+        self.btn_target_folder.setToolTip("내 타겟 파일이 있는 폴더를 열어요.")
         mrow.addWidget(self.btn_target_folder)
         tg.addLayout(mrow, 2, 1)
         # 내 타겟일 때만: 다른 기기를 따라 하는 타겟이면 개인화를 뺌 (고를 때 물어본 결과, 여기서 바꿀 수 있음)
@@ -413,16 +482,18 @@ class DeviceTab(QWidget):
                                     "타겟으로 쓸 때는 빼는 게 맞아요. 좌우 밸런스는 그대로 들어가요.")
         tg.addWidget(self.chk_ear_off, 3, 1)
         tg.setColumnStretch(1, 1)
-        right.addLayout(tg)
+        c_tgt.body.addLayout(tg)
         self.target_group = QButtonGroup(self)
         self.target_group.setExclusive(True)
         self.target_btns: list[QPushButton] = []
         self._btn_specs: list = []                       # target_btns 와 같은 순서의 타겟
         self._user_specs: list = []                      # user_cb 항목 (0번 '고르기…' 제외)
 
+        c_tgt.body.addWidget(hline())
         adj = QGridLayout()
-        adj.setHorizontalSpacing(14)
-        adj.addWidget(QLabel("선호도 조정"), 0, 0)
+        adj.setHorizontalSpacing(theme.SP4)
+        adj.setVerticalSpacing(theme.SP2)
+        adj.addWidget(muted_label("조정"), 0, 0)
         self.adj_tilt = AdjustBox("틸트 (dB/Oct)", *TILT_RANGE, 0.1, 1, self._on_tilt)
         self.adj_bass = AdjustBox("저음 (dB)", -10, 10, 0.5, 1, lambda v: self._on_pref(bass=v))
         self.adj_treble = AdjustBox("고음 (dB)", -10, 10, 0.5, 1, lambda v: self._on_pref(treble=v))
@@ -430,25 +501,16 @@ class DeviceTab(QWidget):
         for k, w in enumerate((self.adj_tilt, self.adj_bass, self.adj_treble, self.adj_ear)):
             adj.addWidget(w, k // 2, 1 + k % 2)
         self.btn_reset_adj = QPushButton("조정값 제거")
+        role(self.btn_reset_adj, "ghost")
         adj.addWidget(self.btn_reset_adj, 1, 3)
         adj.setColumnStretch(4, 1)
-        right.addLayout(adj)
-        info = QHBoxLayout()
-        self.mode_lb = hint("")
-        info.addWidget(self.mode_lb, 1)
-        self.chk_range = QCheckBox("취향 범위 표시")
-        self.chk_range.setChecked(True)
-        self.chk_range.setToolTip("Harman 2025 연구(이어폰, 36명)에서 청취자들이 고른 범위: 5128 DF 대비 저음 +2~+9 / "
-                                  "고음 -5~+2 dB 를 회색 띠로 그려요. 내 타겟이 연구 범위 어디쯤인지 보는 참고용이고, "
-                                  "막거나 판정하지는 않아요. 헤드폰은 연구 근거가 없어 참고만 하세요.")
-        self.chk_range.toggled.connect(lambda _on: self.refresh("range"))
-        info.addWidget(self.chk_range)
-        right.addLayout(info)
-        right_w.setMinimumWidth(400)
+        c_tgt.body.addLayout(adj)
+        right.addWidget(c_tgt)
+        right_w.setMinimumWidth(420)
         split.addWidget(right_w)
         split.setStretchFactor(0, 0)            # 창을 늘리면 그래프 쪽이 커지게
         split.setStretchFactor(1, 1)
-        split.setSizes([470, 1000])             # 처음엔 예전처럼 왼쪽 470px
+        split.setSizes([440, 1000])
 
         # ---------- 연결 ----------
         self.kind_cb.currentIndexChanged.connect(self._on_kind)
@@ -457,7 +519,7 @@ class DeviceTab(QWidget):
         self.meas_cb.currentIndexChanged.connect(self._on_meas_pick)
         self.btn_target_up.clicked.connect(self._upload_target)
         self.btn_add.clicked.connect(lambda: self.state.add_device_filter())
-        self.btn_remove.clicked.connect(lambda: self.state.remove_device_filter())
+        self.btn_remove.clicked.connect(self._remove_selected)
         self.btn_sort.clicked.connect(self.state.sort_device_filters)
         self.btn_toggle.clicked.connect(self.state.toggle_device_filters)
         self.btn_save_eq.clicked.connect(self._save_eq)
@@ -482,6 +544,15 @@ class DeviceTab(QWidget):
         self.refresh("all")
 
     # ================= 기기 / 타겟 =================
+
+    def _fit_left_width(self):
+        """왼쪽(측정치·AutoEQ·PEQ) 칸 최소 폭 = 내용 최소 폭 + 세로 스크롤바 → 스플리터로 좁혀도 안 잘림."""
+        try:
+            sb = int(self._scroll.verticalScrollBar().sizeHint().width())
+            need = int(self._left.minimumSizeHint().width())
+        except (TypeError, ValueError):          # 테스트용 가짜 Qt
+            return
+        self._scroll.setMinimumWidth(max(340, need + sb + 2))
     def _ok_to_drop_points(self) -> bool:
         """타겟이 바뀌면 점 편집이 지워짐 → 점이 있으면 한 번 물어봄."""
         st = self.state
@@ -679,7 +750,7 @@ class DeviceTab(QWidget):
         if pts:
             self.points_lb.setText(f"점 {len(pts)}개 편집 중 · 점을 끌어서 조정, 우클릭으로 삭제")
         else:
-            self.points_lb.setText("그래프를 더블클릭하거나 우클릭 → '여기에 점 추가'로 타겟 위에 점을 찍고, 끌어서 타겟을 바꿔요.")
+            self.points_lb.setText("더블클릭으로 점을 찍고 끌어서 타겟을 바꿔요 (우클릭 = 메뉴)")
         self.points_dirty_lb.setText("⚠ 타겟을 점으로 바꿨어요 — AutoEQ 를 눌러야 EQ 에 적용돼요" if st.points_dirty else "")
         self.btn_reset_points.setEnabled(bool(pts))
 
@@ -713,6 +784,7 @@ class DeviceTab(QWidget):
                 self.pref_box.addWidget(b, n_moa // self.PREF_COLS, n_moa % self.PREF_COLS)
                 n_moa += 1
             else:
+                b.setMinimumWidth(150)
                 self.neutral_box.addWidget(b)
             self.target_btns.append(b)
         self._target_names = [s.name for s in self.state.target_list]
@@ -930,18 +1002,37 @@ class DeviceTab(QWidget):
             return
         self.state.edit_device_filter(index, **kw)
 
+    def _select_peq(self, i: int | None):
+        self._sel = i
+        self._show_peq_sel()
+
+    def _show_peq_sel(self):
+        for r in self.rows:
+            r.set_selected(r.index == self._sel)
+        self.btn_remove.setEnabled(self._sel is not None)
+
+    def _remove_selected(self):
+        if self._sel is None:
+            return
+        i, self._sel = self._sel, None           # 뺀 뒤엔 선택 없음 (연달아 눌러 엉뚱한 줄이 빠지지 않게)
+        self.state.remove_device_filter(i)
+
     def _sync_rows(self):
         flt = self.state.device_fit
         while len(self.rows) < len(flt):
-            r = PeqRow(len(self.rows), self._on_row_change)
+            r = PeqRow(len(self.rows), self._on_row_change, self._select_peq)
             self.rows_box.addWidget(r)
             self.rows.append(r)
+            self._fit_left_width()
         while len(self.rows) > len(flt):
             r = self.rows.pop()
             r.setParent(None)
             r.deleteLater()
         for r, f in zip(self.rows, flt):
             r.set_filter(f)
+        if self._sel is not None and self._sel >= len(flt):
+            self._sel = None
+        self._show_peq_sel()
         self.btn_toggle.setText("활성화" if flt and not any(f.enabled for f in flt) else "비활성화")
 
     def _save_eq(self):
@@ -950,7 +1041,8 @@ class DeviceTab(QWidget):
         if not path:
             return
         try:
-            Path(path).write_text(equalizer_apo_text(self.state.all_filters(), self.state.profile_name),
+            Path(path).write_text(equalizer_apo_text(self.state.all_filters(), self.state.profile_name,
+                                                     note=self.state.ear_note()),
                                   encoding="utf-8")
         except Exception as e:  # noqa: BLE001
             QMessageBox.warning(self, "저장 실패", str(e))
@@ -978,6 +1070,8 @@ class DeviceTab(QWidget):
         st = self.state
         if what == "tilt":
             self._refit_timer.start()            # 틸트가 바뀌면 기기 보정 다시
+        elif what in ("pref_live", "target", "all") and st.fit_needs_pref_refit():
+            self._refit_timer.start()            # 취향 저음이 바뀌면 극저역 한도가 바뀌어서 다시
         self._updating = True
         try:
             ki = KINDS.index(st.kind)

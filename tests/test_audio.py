@@ -53,6 +53,23 @@ def test_crossfade_no_click():
     assert jump < base
 
 
+def test_source_switch_fade_and_lead():
+    """소리를 바꾸면 이전 소리는 줄이며 끝나고(뚝 끊김 없음), lead 로 쉼 뒤 처음부터."""
+    sr = 48000
+    t = np.arange(sr) / sr
+    a = (0.3 * np.sin(2 * np.pi * 500 * t)).astype(np.float32)[:, None].repeat(2, 1)
+    b = np.zeros((sr, 2), np.float32); b[: sr // 2] = 0.3            # 앞 절반 소리, 뒤 절반 쉼
+    eng = AudioEngine(); eng.set_master_db(0); eng.playing = True
+    eng.set_source(a); eng.set_ab(np.zeros((0, 6)), 1.0, np.zeros((0, 6)), 1.0)
+    pre = eng.process(4800)[:, 0]
+    eng.set_source(b, start=sr - 4800)                             # 0.1초 쉼 뒤 처음부터
+    y = eng.process(9600)[:, 0]
+    assert abs(y[0] - pre[-1]) < 0.02, "바꾸는 순간 뚝 끊기지 않음"
+    assert np.abs(y[eng.switch_fade + 10:4800]).max() < 1e-6, "이전 소리는 금방 끝나고 쉼"
+    assert abs(y[4800 + 10] - 0.3) < 1e-6, "쉼 뒤 새 소리 처음부터"
+    eng.playing = False
+
+
 def test_chain_update_no_click():
     sr = 48000
     rng = np.random.default_rng(0)

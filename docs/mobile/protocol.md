@@ -76,7 +76,19 @@ PC 프로필(측정·AutoEQ·개인화 단계)은 건드리지 않음 — 폰 �
   },
   "graph": {"freq": [241개, 20Hz~20kHz 로그], "measurement": [...]|null, "target": [...]|null, "result": [...]|null},
   "bypass_match_db": -4.18,
-  "convolution": [{"rate": 44100, "path": "/v1/ir/44100.wav", "preamp": -4.0, "taps": 8192, "channels": 2}, ...]
+  "convolution": [{"rate": 44100, "path": "/v1/ir/44100.wav", "preamp": -4.0, "taps": 8192, "channels": 2}, ...],
+  "spatial": null | {                                // HRTF 크로스피드를 켰을 때만 (없으면 키 자체가 없음)
+    "angle": 30.0, "delay_us": 295.6, "headroom_db": 3.4,
+    "center": {"gain_db": -6.1, "filters": [{"type": "HSC", "fc": 7359.0, "gain": 10.2, "q": 1.19}, ...]},
+    "ipsi":   {"gain_db": 0.0,  "filters": [...]},
+    "contra": {"gain_db": -0.1, "filters": [...]},
+    "preamp": -8.4,                                  // 크로스피드 IIR 을 쓸 때 peq.preamp 대신 쓰는 값
+    "room": false,                                   // PC 에서 리버브를 켰는지 (아래 4채널 IR 에 들어 있음)
+    "reverb": {"rate": 48000, "taps": 19200, "headroom_db": 3.8, "preamp": -8.8,   // 리버브 켤 때 쓰는 프리앰프
+               "from_L": "/v1/ir/reverb/48000_L.wav", "from_R": "/v1/ir/reverb/48000_R.wav"},
+    "convolution": [{"rate": 48000, "path": "/v1/ir/spatial/48000.wav", "preamp": -6.0, "taps": 16384,
+                     "channels": 4, "order": ["LL", "LR", "RL", "RR"]}, ...]
+  }
 }
 ```
 - `type`: `PK` · `LSC` · `HSC` (EqualizerAPO 와 같은 RBJ 정의, §4.1). 값은 EqualizerAPO txt 에 적히는 반올림 값과 같음
@@ -84,6 +96,13 @@ PC 프로필(측정·AutoEQ·개인화 단계)은 건드리지 않음 — 폰 �
 - 최종 소리 = `peq.preamp` + `peq.filters` + (채널별) `balance.L/R`
 - `graph.result` 는 PC 계산값. 폰에서 필터를 고치면 `measurement + 응답(새 필터)` 로 다시 그림
 - IR 에는 PEQ·좌우·프리앰프가 다 들어 있음 → 컨볼루션 모드에선 PEQ 를 따로 걸지 않음
+- `spatial` (HRTF 크로스피드, 좌우를 섞어서 DynamicsProcessing 으로는 못 함 → 재생 캡처 경로에서 처리):
+  - IIR: 채널마다 `c = center(x)` (게인 + 바이쿼드), `왼쪽 = ipsi(c_L) + contra(c_R 를 round(delay_us·fs/1e6) 샘플 지연)`,
+    오른쪽은 거꾸로. 그다음 PEQ(`spatial.preamp` 사용) → 좌우 밸런스. 바이쿼드는 §4.1 과 같은 정의
+  - 4채널 IR: `출력L = LL*입력L + RL*입력R`, `출력R = LR*입력L + RR*입력R`. 크로스피드·리버브(켰으면)·PEQ·좌우·프리앰프 다 포함
+  - 리버브 (폰에서 켜고 끔): `from_L` = 입력 L 이 출력 L·R 로 가는 FIR(스테레오 WAV), `from_R` 도 같음. 원래 입력에 컨볼루션해서
+    크로스피드 IIR 출력에 **더함** (= 음색 맞춤 × (크로스피드 + 방 울림)). 그다음 PEQ(`reverb.preamp`) → 좌우
+  - 이 키가 없으면 예전처럼 (PEQ 또는 2채널 IR)
 
 ## 4. 계산 (PC 와 같게)
 

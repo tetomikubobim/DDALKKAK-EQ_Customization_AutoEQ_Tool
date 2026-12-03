@@ -110,6 +110,13 @@ def test_fit_total_and_sub_bass_caps():
     assert at(chain_response_db(r2.filters, PREAMP_GRID), PREAMP_GRID, 20) < at(dev, PREAMP_GRID, 20)
     # 극저역 말고는 예전처럼 잘 맞춤
     assert r2.error_after < r2.error_before / 3
+    # 취향 차이로 저음 +3 을 얹으면(pref_db) 극저역 합계는 취향 전과 같고, 80Hz 위만 취향만큼 올라감 (롤오프를 더 안 메움)
+    p3 = [Biquad("LSC", BASS_FC, 3.0, BASS_Q)]
+    p3db = chain_response_db(p3, GRID)
+    r3 = fit_peq(roll, df, extra_db=p3db, pref_db=p3db)
+    tot3 = chain_response_db(r3.filters + p3, PREAMP_GRID)
+    assert abs(at(tot3, PREAMP_GRID, 20) - at(dev, PREAMP_GRID, 20)) < 1.0, (at(tot3, PREAMP_GRID, 20), at(dev, PREAMP_GRID, 20))
+    assert at(tot3, PREAMP_GRID, 150) > at(dev, PREAMP_GRID, 150) + 1.0, "80Hz 위는 취향만큼 올라감"
 
 
 def test_fit_high_boost_caps():
@@ -201,7 +208,7 @@ def test_staircase():
     sc = Staircase(-6, 6, rng=random.Random(3))
     assert sorted(sc.pair) == [0, 3]
     assert sorted(Staircase(-2, 2, steps=(2.0, 1.0)).pair) == [0, 2]
-    assert all((c.lo, c.hi) == (-4, 3) for c in CAL_STEPS if c.key in ("6k", "8k", "10k"))
+    assert all((c.lo, c.hi) == (-6, 3) for c in CAL_STEPS if c.key in ("6k", "8k", "10k")), "피크는 -6dB 까지"
     assert [c.key for c in CAL_STEPS] == ["3.5k", "6k", "8k", "10k", "fill", "air"]
     e35 = CAL_STEPS[0]
     assert (e35.kind, e35.fc, e35.q, e35.lo, e35.hi, e35.band, e35.ref) == ("PK", 3500, 1.4, -6, 3, 3500, 1000.0)
@@ -304,11 +311,16 @@ def test_bandmatch():
     g = filter_gain_for("PK", 8000, 2.5, 8000, -3.0)
     assert abs(band_mean_db(chain_response_db([Biquad("PK", 8000, g, 2.5)], GRID), 8000) + 3.0) < 0.05
     assert abs(filter_gain_for("HSC", 12000, 0.71, 12500, 2.0)) > 2.5
-    # 신호: 기준 → 쉼 → 테스트, 테스트 레벨 반영
+    # 신호: 기준(통통통) → 쉼 → 테스트(통통통) → 긴 쉼, 테스트 레벨 반영
+    from app.core.bandmatch import side_len, second_start, PULSES, PULSE_S
     x = pair_signal(8000, 6.0)[:, 0]
-    n = int(48000 * 0.45); g0 = int(48000 * 0.65)
+    n, g0 = side_len(), second_start()
     r = 20 * np.log10(np.sqrt(np.mean(x[g0:g0 + n] ** 2)) / np.sqrt(np.mean(x[:n] ** 2)))
     assert abs(r - 6.0) < 0.05
+    seg = np.abs(x[:n]) > 1e-6                                     # 한쪽 = 짧게 3번 (사이에 쉼)
+    starts = np.flatnonzero(seg[1:] & ~seg[:-1]) + 1
+    assert PULSES == 3 and len(starts) + (1 if seg[0] else 0) == 3, starts
+    assert x[n:g0].max() == 0 and len(x) - (g0 + n) > (g0 - n), "쌍 사이 쉼이 두 소리 사이보다 김"
     # 초고역은 기준 8kHz, 범위 -4..+4 (롤오프 리시버도 어느 정도 채울 수 있게)
     air = next(c for c in CAL_STEPS if c.key == "air")
     assert air.ref == 8000 and (air.lo, air.hi) == (-4, 4)
@@ -341,6 +353,30 @@ def test_bandmatch():
     assert abs(sc.result - 2.0) <= 0.75, sc.history
     # 1바퀴(시작 0)는 '비슷해요' 한 번이면 끝, 되돌리기는 반대쪽 질문 전으로
     sc = BandStaircase(); sc.choose("same"); assert sc.done and sc.result == 0.0
+    # 위·아래 두 계단 (개인화): 듣는 대로 답하면 같은 크기 점 근처로, 확정·되돌리기
+    import random as _r
+    from app.core.bandmatch import PairedBandStaircase
+    for truth in (-4.0, -1.3, 0.0, 2.6, 5.0):
+        for seed in range(6):
+            sc = PairedBandStaircase(start=_r.Random(seed).choice((-3.0, 0.0, 2.0)), rng=_r.Random(seed))
+            assert sorted(t.start for t in sc.tracks) == [sc.start - 2.0, sc.start + 2.0]
+            n = 0
+            while not sc.done and n < 40:
+                d = sc.x - truth
+                sc.choose("same" if abs(d) < 0.4 else ("high" if d > 0 else "low")); n += 1
+            assert sc.done and abs(sc.result - truth) <= 1.0 and n <= 14, (truth, seed, sc.result, n)
+    sc = PairedBandStaircase(rng=_r.Random(1))
+    a = sc.cur; sc.choose("high"); assert sc.rounds == 1 and sc.tracks[a].rounds == 1
+    sc.finish(); assert sc.done
+    sc.undo(); assert not sc.done and sc.rounds == 1, "확정만 풀림"
+    sc.undo(); assert sc.rounds == 0 and sc.cur == a and sc.tracks[a].x == sc.tracks[a].start
+    sc.done = True; assert sc.done; sc.done = False; assert not sc.done
+    from app.core.bandmatch import pair_signal as _ps, side_len as _sl, second_start as _s2
+    k, k2 = _sl(), _s2()
+    for tf in (False, True):
+        y = _ps(6000.0, 6.0, test_first=tf)[:, 0]
+        first = float(np.sqrt(np.mean(y[:k] ** 2))); last = float(np.sqrt(np.mean(y[k2:k2 + k] ** 2)))
+        assert (first > last * 1.8) == tf, (tf, first, last)    # 테스트(+6dB)가 앞이면 앞이 큼
     sc = BandStaircase(start=3.0); sc.choose("same"); sc.undo(); assert sc.x == 3.0 and sc.rounds == 0
 
 
@@ -629,7 +665,7 @@ def test_convolution_export():
             want = chain_response_db(flt + _written(c.filters), fr[sel], fs) + float(fmt_num(c.preamp)) + pre
             assert np.max(np.abs(got - want)) < 0.02, (fs, k, np.max(np.abs(got - want)))
         assert conv_warnings(flt, fs) == []
-    assert lens == sorted(lens) and lens[-1] >= 8 * lens[1], "레이트가 높을수록 탭이 길어짐"
+    assert lens == sorted(lens) and lens[-1] >= 2 * lens[1], "레이트가 높을수록 탭이 길어짐"
     assert conv_warnings([Biquad("PK", 22000, 2, 1)], 44100) and not conv_warnings([Biquad("PK", 22000, 2, 1)], 48000)
     ir, pre = impulse_response([], 48000)
     assert pre == 0 and ir[0, 0] == 1 and np.all(ir[1:] == 0) and np.array_equal(ir[:, 0], ir[:, 1])

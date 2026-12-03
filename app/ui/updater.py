@@ -85,7 +85,9 @@ class UpdateController:
         else:
             self.btn.setText(IDLE_TEXT)
         hot = self.ready_root is not None or (self.release is not None and self.release.newer)
-        self.btn.setStyleSheet(f"color: {theme.ORANGE}; font-weight: 700;" if hot else "")
+        # 새 버전이 있으면 옅은 로즈 바탕으로 눈에 띄게 (사이드바 아래 버튼)
+        self.btn.setStyleSheet(f"background: {theme.ACCENT_SOFT}; color: {theme.ACCENT_PRESS}; font-weight: 700; "
+                               f"border: 1px solid {theme.ACCENT_SOFT2};" if hot else "")
 
     # ---------- 확인 ----------
     def auto_check_later(self):

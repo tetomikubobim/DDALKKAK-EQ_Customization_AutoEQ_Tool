@@ -51,15 +51,39 @@ def main():
             pass
 
     app = QApplication(sys.argv)
-    from app.core.paths import APP_NAME, assets_dir
+    from app.core.paths import APP_NAME, APP_NAME_KO, APP_VERSION, assets_dir
     app.setApplicationName(APP_NAME)
     from PySide6.QtGui import QIcon
     app.setWindowIcon(QIcon(str(assets_dir() / "ui" / "icon.png")))
     from app.ui import theme
     theme.apply(app)
+    from app.ui import quiet_dialogs
+    quiet_dialogs.install()               # 알림창이 시스템 소리를 안 내게 (볼륨을 크게 올려 둔 상태에서 귀 아픔)
+
+    # 시작 화면: 무거운 모듈(numpy·scipy·화면)을 불러오기 전에 띄움
+    splash = None
+    try:
+        from app.ui.splash import Splash
+        splash = Splash(str(assets_dir() / "ui" / "splash.png"), APP_NAME_KO, f"{APP_NAME} · v{APP_VERSION}")
+        splash.show()
+        splash.step(0.12, "소리 엔진 깨우는 중…")
+    except Exception:  # noqa: BLE001 - 시작 화면이 안 떠도 프로그램은 켜져야 함
+        splash = None
+
+    def step(progress, message):
+        if splash is not None:
+            splash.step(progress, message)
+
+    import numpy  # noqa: F401
+    import scipy.signal  # noqa: F401
+    step(0.45, "화면 준비하는 중…")
     from app.ui.main_window import MainWindow
+    step(0.75, "타겟·프로필 불러오는 중…")
     w = MainWindow()
+    step(1.0, "준비 완료!")
     w.show()
+    if splash is not None:
+        splash.finish(w)
     sys.exit(app.exec())
 
 
