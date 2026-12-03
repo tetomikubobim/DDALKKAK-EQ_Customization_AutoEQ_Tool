@@ -36,8 +36,11 @@ class Profile:
     balance: dict = field(default_factory=dict)
     ear_uncertain: list[str] = field(default_factory=list)
     ear_notches: list[float] = field(default_factory=list)
+    # 개인화 기록 (결과 비교표용): {"passes": n, "trials": {키: {바퀴: x}}, "review": {키: keep/drop/redo}, "before": {키: dB}}
+    ear_log: dict = field(default_factory=dict)
     target_points: list[tuple[float, float]] = field(default_factory=list)          # 적용된 점 편집 (Hz, dB)
     target_points_pending: list[tuple[float, float]] = field(default_factory=list)  # 편집 중 (AutoEQ 전)
+    spatial: dict = field(default_factory=dict)            # HRTF 크로스피드 {"on": bool, "room": bool, "amount": 리버브 양 %}
     version: int = PROFILE_VERSION          # 읽어 온 파일의 형식 버전 (예전 프로필 호환 처리에 씀)
 
     def to_dict(self) -> dict:
@@ -60,11 +63,13 @@ class Profile:
             "ear_fc": dict(self.ear.fc),
             "ear_uncertain": list(self.ear_uncertain),
             "ear_notches": [round(f) for f in self.ear_notches],
+            "ear_log": self.ear_log,
             "measurement_channels_db": [[round(v, 3) for v in c] for c in self.measurement_channels_db],
             "meas_pick": self.meas_pick,
             "balance": dict(self.balance),
             "moa_trials": self.moa_trials,
             "group_result": self.group_result,
+            "spatial": dict(self.spatial),
         }
 
     @staticmethod
@@ -84,6 +89,7 @@ class Profile:
             ear=EarOffsets.from_dict(d.get("ear", {}), d.get("ear_fc", {})),
             ear_uncertain=[str(k) for k in d.get("ear_uncertain", [])],
             ear_notches=[float(f) for f in d.get("ear_notches", [])],
+            ear_log=dict(d.get("ear_log") or {}),
             measurement_channels_db=[[float(v) for v in c] for c in d.get("measurement_channels_db", [])],
             meas_pick=int(d.get("meas_pick", -1)),
             balance={k: float(v) for k, v in d.get("balance", {}).items()},
@@ -93,6 +99,9 @@ class Profile:
             target_points=_points(d.get("target_points", [])),
             # 예전(v3) 프로필엔 없음. 편집 중 값이 없으면 적용된 값과 같게
             target_points_pending=_points(d.get("target_points_pending", d.get("target_points", []))),
+            spatial={"on": bool((d.get("spatial") or {}).get("on", False)),
+                     "room": bool((d.get("spatial") or {}).get("room", False)),
+                     "amount": int(min(100, max(0, float((d.get("spatial") or {}).get("amount", 50)))))},
         )
 
 

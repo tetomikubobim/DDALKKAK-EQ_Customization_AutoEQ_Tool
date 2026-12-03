@@ -127,6 +127,7 @@ class QSlider(QWidget):
         self.setValue(self._v)
 
     def value(self): return self._v
+    def isSliderDown(self): return False
 
     def setValue(self, v):
         v = max(self._lo, min(self._hi, int(v)))
@@ -168,6 +169,8 @@ class QTableWidgetItem:
     def column(self): return self._col
     def flags(self): return self._flags
     def setFlags(self, f): self._flags = f
+    def setToolTip(self, t): self._tip = t
+    def toolTip(self): return getattr(self, "_tip", "")
     def setTextAlignment(self, *a): pass
     def setForeground(self, *a): pass
 
@@ -339,6 +342,7 @@ def install():
     qtw = types.ModuleType("PySide6.QtWidgets")
     qtcore.Qt = _Any()
     qtcore.QTimer = QTimer
+    qtcore.QEvent = _Any()
     qtcore.QUrl = _Any()
     qtcore.QObject = QObject
     qtcore.QPointF = _Any
@@ -355,7 +359,8 @@ def install():
     qtw.QTableWidgetItem = QTableWidgetItem
     qtw.QListWidgetItem = type("QListWidgetItem", (QWidget,), {
         "__init__": lambda s, text="", *a: (QWidget.__init__(s), setattr(s, "_text", text))[0],
-        "text": lambda s: s._text, "setForeground": lambda s, *a: None})
+        "text": lambda s: s._text, "setText": lambda s, t: setattr(s, "_text", t),
+        "setForeground": lambda s, *a: None})
     for cls in (QWidget, QLabel, QPushButton, QCheckBox, QSlider, QSpinBox, QComboBox, QLineEdit, QListWidget,
                 QTableWidget, QPlainTextEdit, QMessageBox, QFileDialog, QApplication, QInputDialog):
         setattr(qtw, cls.__name__, cls)

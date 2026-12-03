@@ -177,8 +177,39 @@ def test_defaults_and_points():
     assert st.move_target_point(i, 1000.0, 10.0) is False and st.target_points[i][1] == 10.0
 
 
+
+def test_pref_bass_does_not_fill_rolloff():
+    """취향에서 저음을 올려도 롤오프(극저역)를 더 메우지 않음 — 저음이 바뀌면 AutoEQ 를 다시 해야 한다고 알림."""
+    from app.core.filters import chain_response_db
+    st = AppState()
+    st.select_rig("5128", "HP")
+    roll = st.device_target() - np.where(GRID < 60, 12 * np.log2(60 / GRID), 0)
+    st.measurement = roll
+    at = lambda hz: float(np.interp(np.log10(hz), np.log10(GRID), chain_response_db(st.all_filters(), GRID)))
+    st.run_fit()
+    assert not st.fit_needs_pref_refit()
+    sub0, mid0 = at(20), at(150)
+    st.set_pref_rel(bass=st.pref_rel().bass + 3)
+    assert st.fit_needs_pref_refit(), "저음이 바뀌면 다시 맞춰야 함"
+    assert at(20) > sub0 + 2, "다시 맞추기 전엔 (예전처럼) 롤오프까지 올라감"
+    st.run_fit()
+    assert not st.fit_needs_pref_refit()
+    assert abs(at(20) - sub0) < 1.0 and at(150) > mid0 + 1.0, (sub0, at(20), mid0, at(150))
+    # MoA 계열 타겟(저음 셸프 +5.6 을 미리 넣음)이어도 극저역 부스트는 +6 안 (예전: KSC75 20Hz +11)
+    st2 = AppState()
+    st2.select_rig("5128", "HP")
+    moa = next(s_ for s_ in st2.target_list if s_.is_moa)
+    st2.select_target(moa)
+    assert st2.baked_pref.bass > 3
+    st2.measurement = st2.device_target() - np.where(GRID < 80, 15 * np.log2(80 / GRID), 0)
+    st2.run_fit()
+    dev = chain_response_db(st2.device_fit, GRID)
+    assert dev[GRID < 40].max() <= 6.5, dev[GRID < 40].max()
+
+
 if __name__ == "__main__":
     test_full_flow(); print("OK test_full_flow")
     test_personalization_not_limited_by_bounds(); print("OK test_personalization_not_limited_by_bounds")
     test_fill_after_sweep(); print("OK test_fill_after_sweep")
     test_defaults_and_points(); print("OK test_defaults_and_points")
+    test_pref_bass_does_not_fill_rolloff(); print("OK test_pref_bass_does_not_fill_rolloff")

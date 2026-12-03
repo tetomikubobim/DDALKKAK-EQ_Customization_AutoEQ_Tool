@@ -4,6 +4,7 @@
 - 슬롯 3개: 각 슬롯이 필터 체인(sos) + 게인을 가지고 항상 같은 입력을 처리한다.
 - 들리는 슬롯을 바꿀 때 30ms 크로스페이드 → A/B 전환·노브 변경 시 '틱' 소리 없음.
 - 새 체인을 넣을 땐 직전 입력 블록으로 필터 상태를 예열해서 과도음을 줄인다.
+- 가상 음장(가상 스피커·방 울림)은 슬롯 앞에서 좌우를 섞는 단계 (켜고 끌 때 짧게 크로스페이드).
 - process() 는 sounddevice 없이도 호출 가능 (테스트용).
 """
 from __future__ import annotations
@@ -34,6 +35,12 @@ class AudioEngine:
         self._lock = threading.Lock()
         self._src: np.ndarray | None = None
         self._pos = 0
+        self._loop: tuple[int, int] | None = None   # 구간 반복 (시작, 끝) 샘플
+        # 소리를 바꿀 때 이전 소리는 짧게 줄이며 끝냄 (중간에 뚝 끊겨 새 소리와 붙어 들리지 않게)
+        self._old: np.ndarray | None = None
+        self._old_pos = 0
+        self._old_left = 0
+        self.switch_fade = max(1, int(sr * 0.025))
         self._slots = [_Slot() for _ in range(N_SLOTS)]
         self._cur = np.zeros(N_SLOTS)      # 현재 믹스 게인
         self._tgt = np.zeros(N_SLOTS)      # 목표 믹스 게인
@@ -48,21 +55,80 @@ class AudioEngine:
         self._stream = None
         self.device = None
         self.on_error = None
+        self._spatial = None          # 처리기 (process((F,2)) → (F,2)) 또는 None
+        self._sp_cur = 0.0            # 젖은 소리 비율 (0 = 끔)
+        self._sp_tgt = 0.0
+
+    def set_spatial(self, proc, on: bool = True):
+        """가상 음장 처리기 교체·켜기/끄기. proc 이 None 이면 끔."""
+        with self._lock:
+            if proc is not None and proc is not self._spatial:
+                self._spatial = proc
+            self._sp_tgt = 1.0 if (on and self._spatial is not None) else 0.0
+
+    @property
+    def spatial_on(self) -> bool:
+        return self._sp_tgt > 0
 
     # ---------- 소스 ----------
-    def set_source(self, x: np.ndarray | None, restart: bool = True):
+    def set_source(self, x: np.ndarray | None, restart: bool = True, start: int = 0):
+        """start: 처음 재생 위치 (샘플). 반복 재생 소리의 끝쪽 쉼에서 시작하면 '잠깐 쉬고 처음부터'."""
         with self._lock:
+            self._begin_switch_fade()
             self._src = x
+            self._loop = None                           # 다른 소리면 구간 반복은 풀림
             if restart or x is None or self._pos >= len(x):
-                self._pos = 0
+                self._pos = min(max(int(start), 0), len(x) - 1) if x is not None and len(x) else 0
 
-    def rewind(self):
+    def rewind(self, start: int = 0):
         with self._lock:
-            self._pos = 0
+            self._begin_switch_fade()
+            src = self._src
+            self._pos = min(max(int(start), 0), len(src) - 1) if src is not None and len(src) else 0
+
+    def _begin_switch_fade(self):
+        """(잠금 안에서) 지금 소리를 이어서 switch_fade 동안 줄이며 섞음."""
+        src = self._src
+        if self.playing and src is not None and len(src):
+            self._old, self._old_pos, self._old_left = src, self._pos, self.switch_fade
+        else:
+            self._old, self._old_left = None, 0
 
     @property
     def position_sec(self) -> float:
         return self._pos / self.sr
+
+    @property
+    def duration_sec(self) -> float:
+        src = self._src
+        return 0.0 if src is None else len(src) / self.sr
+
+    def seek(self, sec: float):
+        """재생 위치 옮기기 (A/B 슬롯은 같은 입력을 보므로 둘 다 같이 옮겨짐)."""
+        with self._lock:
+            if self._src is None or len(self._src) == 0:
+                return
+            self._pos = int(min(max(sec, 0.0) * self.sr, len(self._src) - 1))
+
+    @property
+    def loop_sec(self) -> tuple[float, float] | None:
+        lp = self._loop
+        return None if lp is None else (lp[0] / self.sr, lp[1] / self.sr)
+
+    def set_loop(self, a_sec: float | None, b_sec: float | None = None):
+        """구간 반복 [a, b) — None 이면 해제. 너무 짧으면(0.5초 미만) 해제."""
+        with self._lock:
+            if a_sec is None or b_sec is None or self._src is None:
+                self._loop = None
+                return
+            a, b = sorted((int(max(a_sec, 0) * self.sr), int(max(b_sec, 0) * self.sr)))
+            b = min(b, len(self._src))
+            if b - a < self.sr // 2:
+                self._loop = None
+                return
+            self._loop = (a, b)
+            if not a <= self._pos < b:
+                self._pos = a
 
     # ---------- 슬롯 ----------
     @property
@@ -131,10 +197,32 @@ class AudioEngine:
             src = self._src
             if src is None or len(src) == 0:
                 return out
-            # 소스에서 frames 만큼 (반복 재생)
-            idx = (self._pos + np.arange(frames)) % len(src)
+            # 소스에서 frames 만큼 (반복 재생 · 구간 반복이면 그 구간만)
+            if self._loop is not None:
+                a, b = self._loop
+                if not a <= self._pos < b:
+                    self._pos = a
+                idx = a + (self._pos - a + np.arange(frames)) % (b - a)
+                self._pos = int(a + (self._pos - a + frames) % (b - a))
+            else:
+                idx = (self._pos + np.arange(frames)) % len(src)
+                self._pos = int((self._pos + frames) % len(src))
             x = src[idx].astype(np.float64)
-            self._pos = int((self._pos + frames) % len(src))
+            if self._old is not None and self._old_left > 0:
+                old, k = self._old, min(frames, self._old_left)
+                oi = (self._old_pos + np.arange(k)) % len(old)
+                ramp = (self._old_left - np.arange(k)) / self.switch_fade
+                x[:k] += old[oi].astype(np.float64) * ramp[:, None]
+                self._old_pos = int((self._old_pos + k) % len(old))
+                self._old_left -= k
+                if self._old_left <= 0:
+                    self._old = None
+            if self._spatial is not None and (self._sp_cur > 0 or self._sp_tgt > 0):
+                wet = self._spatial.process(x)
+                d = self._sp_tgt - self._sp_cur
+                m = self._sp_cur + np.sign(d) * np.minimum(np.arange(1, frames + 1) / self.fade_len, abs(d))
+                self._sp_cur = float(m[-1])
+                x = x * (1 - m[:, None]) + wet * m[:, None]
             self._last_in = x[-self.block:].astype(np.float32) if frames >= self.block else x.astype(np.float32)
 
             t = np.arange(1, frames + 1)

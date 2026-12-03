@@ -43,11 +43,13 @@ class AppState:
         self.measurement_channels: list[np.ndarray] = []   # 파일별 (L/R) 곡선
         self.meas_pick: int = -1                           # -1 = 평균, 0.. = 그 파일만
         self.fit: FitResult | None = None
+        self.fit_pref_bass = 0.0                 # 기기 보정을 맞출 때의 취향 저음 차이 (바뀌면 극저역 한도가 달라져 다시 맞춤)
         self.device_fit: list[Biquad] = []
         self.pref = Pref()
         self.ear = EarOffsets()
         self.ear_uncertain: set[str] = set()     # 두 번 결과가 2dB 넘게 달랐던 개인화 단계
         self.ear_notches: list[float] = []       # 스윕에서 표시한 골 (보정 안 함, 참고용)
+        self.ear_log: dict = {}                  # 개인화 기록: 바퀴별 결과·검수·이전 값 (결과 비교표, 프로필에 저장)
         self.balance: dict[str, float] = {}      # 좌우 밸런스 (core/balance.py)
         self.moa_trials: list[dict] = []
         self.group_result: str | None = None
@@ -56,6 +58,11 @@ class AppState:
         self.autoeq = AutoEQSettings()
         # 미리 듣기 전용 레이어 스위치 (내보내기에는 영향 없음)
         self.listen_layers = {"device": True, "pref": True, "ear": True, "balance": True}
+        # 가상 음장 (가상 스피커 ±30° IIR, 방 울림은 컨볼루션 WAV·미리 듣기만) — 켜면 txt·WAV·폰 내보내기에 들어감
+        self.spatial_on = False
+        self.spatial_room = False
+        from .core.spatial import ROOM_AMOUNT_DEFAULT
+        self.spatial_room_amount = ROOM_AMOUNT_DEFAULT        # 리버브 양 % (0~100)
         self.fill_version = 0                    # 'AutoEQ 컷 되돌리기' 후보가 바뀔 때마다 +1 (화면이 진행 중이던 비교를 버림)
         self._listeners = []
         self.select_rig(self.rig, self.kind)
@@ -404,6 +411,12 @@ class AppState:
         d = np.asarray(ch[0])[m] - np.asarray(ch[1])[m]
         return float(np.sqrt(np.mean((d - d.mean()) ** 2)))
 
+    def fit_needs_pref_refit(self) -> bool:
+        """취향 저음이 기기 보정을 맞출 때와 달라졌는지 (극저역 채우기 한도가 바뀜 → AutoEQ 다시)."""
+        if self.fit is None or self.measurement is None or self.base_curve is None:
+            return False
+        return abs(self.pref_delta().bass - getattr(self, "fit_pref_bass", 0.0)) >= 0.05
+
     def run_fit(self) -> FitResult:
         if self.measurement is None or self.base_curve is None:
             raise RuntimeError("측정치와 타겟이 먼저 필요해요")
@@ -413,7 +426,12 @@ class AppState:
         # 타겟에 미리 넣은 MoA 셸프만큼은 극저역·중고역 '채우기 한도'를 더 허용 (롤오프 채우기 제한과 별개)
         baked = self.baked_pref.filters()
         base = chain_response_db(baked, GRID) if any(abs(f.gain) >= 0.05 for f in baked) else None
-        self.fit = fit_peq(self.measurement, self.device_target(), self.autoeq, extra_db=extra, base_db=base)
+        # 취향 차이(저음 셸프)는 극저역 채우기 한도에서 뺌 → 취향에서 저음을 올려도 롤오프를 더 메우지 않음
+        pf = self.pref_delta().filters()
+        pref = chain_response_db(pf, GRID) if any(abs(f.gain) >= 0.05 for f in pf) else None
+        self.fit = fit_peq(self.measurement, self.device_target(), self.autoeq, extra_db=extra, base_db=base,
+                           pref_db=pref)
+        self.fit_pref_bass = self.pref_delta().bass
         self.device_fit = self.fit.filters
         self.notify("fit")
         return self.fit
@@ -440,8 +458,12 @@ class AppState:
             f.enabled = bool(enabled)
         self._after_edit()
 
-    def add_device_filter(self, fc: float = 1000, gain: float = 0.0, q: float = 1.0, kind: str = "PK"):
-        self.device_fit.append(Biquad(kind, fc, gain, q, "수동"))
+    def add_device_filter(self, fc: float = 1000, gain: float = 0.0, q: float = 1.0, kind: str = "PK",
+                          enabled: bool = False):
+        """손으로 추가하는 필터는 기본 꺼짐 — 값을 맞춘 뒤 '사용'을 체크해서 켬."""
+        f = Biquad(kind, fc, gain, q, "수동")
+        f.enabled = enabled
+        self.device_fit.append(f)
         self._after_edit()
 
     def remove_device_filter(self, index: int | None = None):
@@ -775,6 +797,29 @@ class AppState:
         return self.fit.measurement_aligned + chain_response_db(self.all_filters(), GRID)
 
     # ---------- 프로필 ----------
+    def ear_note(self) -> str:
+        """내보내기 주석 한 줄 (ASCII): 개인화 값 · 바퀴 수 · 폐기한 단계."""
+        from .core.calibration import CAL_STEPS
+        tr = self.treble_rel()
+        vals = []
+        for st in CAL_STEPS:
+            if st.dest == "ear" and abs(self.ear.gains.get(st.key, 0.0)) >= 0.05 and self.ear.active(st):
+                v = self.ear.applied(st.key, tr)
+                name = f"fill {self.ear.fill[0] / 1000:.1f}k" if st.optional and self.ear.fill else st.key
+                vals.append(f"{name} {v:+.1f}")
+        if not vals:
+            return ""
+        txt = "Personalization: " + ", ".join(vals) + " dB"
+        n = int(self.ear_log.get("passes", 0) or 0)
+        if n:
+            txt += f" | {n} pass" + ("es" if n > 1 else "")
+        dropped = [k for k, v in (self.ear_log.get("review") or {}).items() if v == "drop"]
+        if dropped:
+            txt += " | dropped: " + ", ".join(dropped)
+        if self.ear_off:
+            txt += " | NOT applied (target excludes personalization)"
+        return txt
+
     def to_profile(self) -> Profile:
         return Profile(
             name=self.profile_name, rig=self.rig, kind=self.kind, tilt=self.tilt, autoeq=self.autoeq.to_dict(),
@@ -785,12 +830,28 @@ class AppState:
             moa_trials=list(self.moa_trials), group_result=self.group_result,
             measurement_channels_db=[[float(v) for v in c] for c in self.measurement_channels],
             meas_pick=self.meas_pick, balance=dict(self.balance),
-            ear_uncertain=sorted(self.ear_uncertain), ear_notches=list(self.ear_notches),
+            ear_uncertain=sorted(self.ear_uncertain), ear_notches=list(self.ear_notches), ear_log=dict(self.ear_log),
             target_points=list(self.applied_points), target_points_pending=list(self.target_points),
+            spatial={"on": self.spatial_on, "room": self.spatial_room, "amount": self.spatial_room_amount},
         )
+
+    def spatial_room_arg(self):
+        """리버브 인자: 끄면 False, 켜면 양 %."""
+        return self.spatial_room_amount if self.spatial_room else False
+
+    def spatial_model(self):
+        """켜져 있으면 가상 스피커 모델, 아니면 None."""
+        if not self.spatial_on:
+            return None
+        from .core.spatial import default_model
+        return default_model()
 
     def apply_profile(self, p: Profile):
         self.profile_name = p.name
+        self.spatial_on = bool(p.spatial.get("on", False))
+        self.spatial_room = bool(p.spatial.get("room", False))
+        from .core.spatial import ROOM_AMOUNT_DEFAULT
+        self.spatial_room_amount = int(p.spatial.get("amount", ROOM_AMOUNT_DEFAULT))
         self.autoeq = AutoEQSettings.from_dict(p.autoeq)
         from .core.targets import OLD_TARGET_NAMES
         p.target_name = OLD_TARGET_NAMES.get(p.target_name, p.target_name)     # C1~C4 예전 이름
@@ -829,9 +890,12 @@ class AppState:
                                  weighted_rms(e - chain_response_db(self.device_fit, GRID), w), m, tgt,
                                  self.autoeq)
         self.pref = p.pref
+        # 저장된 기기 보정은 저장할 때의 취향으로 맞춘 것 → 불러오자마자 다시 맞추지 않음 (필터 재계산하면 새 한도로)
+        self.fit_pref_bass = self.pref_delta().bass
         self.ear = p.ear
         self.ear_uncertain = set(p.ear_uncertain)
         self.ear_notches = list(p.ear_notches)
+        self.ear_log = dict(p.ear_log)
         self.balance = dict(p.balance)
         self.moa_trials = list(p.moa_trials)
         self.group_result = OLD_TARGET_NAMES.get(p.group_result, p.group_result)

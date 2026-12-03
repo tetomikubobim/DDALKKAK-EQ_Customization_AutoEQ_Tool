@@ -5,7 +5,8 @@ import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, QPointF
 from PySide6.QtGui import QPainter, QPixmap
-from PySide6.QtWidgets import QLabel, QFrame, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView
+from PySide6.QtWidgets import (QLabel, QFrame, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
+                               QVBoxLayout, QHBoxLayout, QWidget)
 
 import weakref
 
@@ -277,15 +278,167 @@ class FRPlot(pg.PlotWidget):
         self.legend.clear()
 
 
+last_toast = ""
+
+
+def toast(widget, text: str, ms: int = 2200):
+    """창 위쪽 가운데에 작게 잠깐 뜨는 알림 (예: '저장했어요'). 확인 버튼 없이 저절로 사라짐."""
+    from PySide6.QtCore import QTimer
+    win = widget.window() if hasattr(widget, "window") else widget
+    lb = getattr(win, "_toast_lb", None)
+    if lb is None:
+        lb = QLabel(win)
+        lb.setObjectName("toast")
+        lb.setStyleSheet("QLabel#toast { background: rgba(28, 28, 30, 225); color: white; border-radius: 9px; "
+                         "padding: 6px 14px; font-size: 12px; }")
+        lb.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        t = QTimer(lb)
+        t.setSingleShot(True)
+        t.timeout.connect(lb.hide)
+        lb._timer = t
+        win._toast_lb = lb
+    global last_toast
+    last_toast = text                        # 테스트용
+    lb.setText(text)
+    try:
+        lb.adjustSize()
+        lb.move(max(0, (win.width() - lb.width()) // 2), 14)
+    except (TypeError, ValueError):
+        pass
+    lb.raise_()
+    lb.show()
+    lb._timer.start(ms)
+
+
 def heading(text: str) -> QLabel:
     lb = QLabel(text)
     return theme.role(lb, "heading")
 
 
-def hint(text: str) -> QLabel:
-    lb = QLabel(text)
+class AutoHideLabel(QLabel):
+    """글자가 없으면 숨는 줄 (빈 안내 줄이 카드 안에 빈칸을 만들지 않게)."""
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(text, parent)
+        self.setVisible(bool(text))
+
+    def setText(self, text):
+        super().setText(text)
+        self.setVisible(bool(text))
+
+
+def hint(text: str, autohide: bool = False) -> QLabel:
+    lb = AutoHideLabel(text) if autohide else QLabel(text)
     lb.setWordWrap(True)
     return theme.role(lb, "hint")
+
+
+def status_label(color: str, bold: bool = True) -> QLabel:
+    """경고·상태 한 줄 (비면 숨음)."""
+    lb = AutoHideLabel("")
+    lb.setWordWrap(True)
+    lb.setStyleSheet(f"color: {color};" + (" font-weight: 600;" if bold else ""))
+    return lb
+
+
+def muted_label(text: str) -> QLabel:
+    """입력칸 앞 이름표 (옅은 회색, 작게)."""
+    return theme.role(QLabel(text), "muted")
+
+
+def section(text: str) -> QLabel:
+    """카드 안 소제목 (페이지 제목보다 작게)."""
+    return theme.role(QLabel(text), "section")
+
+
+def help_icon(text: str) -> QLabel:
+    """ⓘ — 마우스를 올리면 자세한 설명. 화면엔 한 줄 요약만 두고 긴 설명은 여기로."""
+    lb = QLabel("ⓘ")
+    lb.setToolTip(text)
+    lb.setCursor(Qt.CursorShape.WhatsThisCursor)
+    return theme.role(lb, "help")
+
+
+def callout(text: str = "", kind: str = "callout") -> QLabel:
+    """눈에 띄어야 하는 안내 상자 (kind: callout = 주의 / info = 정보). 착용 주의처럼 꼭 읽어야 하는 것만."""
+    lb = QLabel(text)
+    lb.setWordWrap(True)
+    return theme.role(lb, kind)
+
+
+def button_row(*items, stretch: bool = True, spacing: int = theme.SP2) -> QHBoxLayout:
+    """버튼 줄: 왼쪽부터 내용 크기만큼, 끝은 비움. items 에 None 이 있으면 그 자리에서 띄움(오른쪽 정렬용)."""
+    row = QHBoxLayout()
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(spacing)
+    for it in items:
+        if it is None:
+            row.addStretch(1)
+        elif isinstance(it, int):
+            row.addSpacing(it)
+        elif hasattr(it, "addWidget") and not hasattr(it, "setText"):
+            row.addLayout(it)
+        else:
+            row.addWidget(it)
+    if stretch and None not in items:
+        row.addStretch(1)
+    return row
+
+
+class Card(QFrame):
+    """
+    흰 카드: [제목  ⓘ ······ 오른쪽 위젯들] / 한 줄 설명 / 본문(self.body).
+    QGroupBox 대신 씀 (제목 옆에 ⓘ·버튼을 둘 수 있게).
+    """
+
+    def __init__(self, title: str = "", subtitle: str = "", help_text: str = "", parent=None,
+                 margins=(theme.SP4, theme.SP3 + 2, theme.SP4, theme.SP4)):
+        super().__init__(parent)
+        self.setObjectName("card")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(*margins)
+        outer.setSpacing(theme.SP2)
+        self.header = QHBoxLayout()
+        self.header.setContentsMargins(0, 0, 0, 0)
+        self.header.setSpacing(theme.SP2)
+        self.title_lb = section(title)
+        self.header.addWidget(self.title_lb)
+        if help_text:
+            self.header.addWidget(help_icon(help_text))
+        self.header.addStretch(1)
+        if title or help_text:
+            outer.addLayout(self.header)
+        else:
+            self.title_lb.setVisible(False)
+        self.subtitle_lb = hint(subtitle, autohide=True)
+        outer.addWidget(self.subtitle_lb)
+        self.body = QVBoxLayout()
+        self.body.setContentsMargins(0, 0, 0, 0)
+        self.body.setSpacing(theme.SP2)
+        outer.addLayout(self.body, 1)
+
+    def add_header_widget(self, w):
+        self.header.addWidget(w)
+        return w
+
+
+def page_header(title: str, summary: str = "", help_text: str = "") -> QWidget:
+    """탭 맨 위: 큰 제목 + ⓘ + 한 줄 요약."""
+    w = QWidget()
+    lay = QVBoxLayout(w)
+    lay.setContentsMargins(0, 0, 0, theme.SP1)
+    lay.setSpacing(2)
+    row = QHBoxLayout()
+    row.setSpacing(theme.SP2)
+    row.addWidget(heading(title))
+    if help_text:
+        row.addWidget(help_icon(help_text))
+    row.addStretch(1)
+    lay.addLayout(row)
+    if summary:
+        lay.addWidget(hint(summary))
+    return w
 
 
 def hline() -> QFrame:

@@ -46,7 +46,7 @@ class MainWindow(QMainWindow):
         side = QWidget()
         side.setObjectName("sidebar")
         side.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        side.setFixedWidth(220)
+        side.setFixedWidth(196)
         sl = QVBoxLayout(side)
         sl.setContentsMargins(12, 18, 12, 14)
         sl.setSpacing(2)
@@ -62,6 +62,10 @@ class MainWindow(QMainWindow):
         for w_ in (t, sub, nh, self.nav):
             sl.addWidget(w_)
         sl.setStretchFactor(self.nav, 1)
+        # 사이드바 아래: 업데이트 확인 (상단 바에서 옮김 — 자주 안 누름)
+        self.btn_update = QPushButton("업데이트 확인")
+        role(self.btn_update, "ghost")
+        sl.addWidget(self.btn_update)
         root.addWidget(side)
 
         # ---- 오른쪽: 상단 바 + 본문 ----
@@ -77,8 +81,8 @@ class MainWindow(QMainWindow):
         top.setObjectName("topbar")
         top.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         bar = QHBoxLayout(top)
-        bar.setContentsMargins(16, 10, 16, 10)
-        bar.setSpacing(8)
+        bar.setContentsMargins(theme.PAGE_MARGIN, 10, theme.PAGE_MARGIN, 10)
+        bar.setSpacing(theme.SP2)
 
         def muted(text):
             return role(QLabel(text), "muted")
@@ -105,37 +109,49 @@ class MainWindow(QMainWindow):
         act_delete = menu.addAction("삭제…")
         self.btn_more.setMenu(menu)
         bar.addWidget(self.btn_more)
-        bar.addSpacing(20)
-        bar.addWidget(muted("출력 장치"))
+        bar.addStretch(1)
+        # ---- 재생 묶음 (오른쪽) ----
+        bar.addWidget(muted("출력"))
         self.dev_cb = QComboBox()
-        self.dev_cb.setMinimumWidth(150)
+        self.dev_cb.setMinimumWidth(120)
+        self.dev_cb.setMaximumWidth(280)
         self._shrinkable(self.dev_cb, 16)            # 장치 이름이 길어도 창이 넓어지지 않게
         bar.addWidget(self.dev_cb, 1)
-        bar.addSpacing(8)
+        bar.addSpacing(theme.SP2)
         bar.addWidget(muted("볼륨"))
         self.vol = QSlider(Qt.Orientation.Horizontal)
         self.vol.setRange(-50, 0)
         self.vol.setValue(0)               # 음원은 -14 LUFS 로 맞춰 두고 EQ 부스트는 프리앰프가 낮추니 기본은 0
-        self.vol.setFixedWidth(120)
+        self.vol.setFixedWidth(100)
         self.vol_lb = QLabel("0 dB")
         self.vol_lb.setMinimumWidth(44)
         bar.addWidget(self.vol)
         bar.addWidget(self.vol_lb)
         self.pre_lb = muted("")
         self.pre_lb.setToolTip("EQ 부스트만큼 자동으로 낮춘 양 (EqualizerAPO Preamp 와 같은 개념). 볼륨과는 별개예요.")
+        try:                                       # 재생 중에 글자가 생겨도 잘리지 않게 자리를 잡아 둠
+            self.pre_lb.setMinimumWidth(int(self.pre_lb.fontMetrics().horizontalAdvance("프리앰프 -12.0 dB")) + 4)
+        except (TypeError, ValueError):            # 테스트용 가짜 Qt
+            pass
         bar.addWidget(self.pre_lb)
         self.clip_lb = QLabel("● 클리핑 없음")
         self.clip_lb.setToolTip("출력이 0dBFS를 넘으면 빨간불이 켜져요. 볼륨을 낮추거나 EQ 부스트를 줄여 주세요.")
+        # 글자가 바뀌어도(클리핑! (12) 등) 잘리지 않게 가장 긴 문구 폭만큼 (+ 빨간 배경 여백)
+        try:
+            fm = self.clip_lb.fontMetrics()
+            self.clip_lb.setMinimumWidth(int(max(fm.horizontalAdvance(t) for t in (
+                "● 클리핑 없음", "● 클리핑 기록 99", "● 클리핑! (99)"))) + 22)
+        except (TypeError, ValueError):            # 테스트용 가짜 Qt
+            pass
         bar.addWidget(self.clip_lb)
+        self.btn_stop = QPushButton("■ 정지")
+        self.btn_stop.setToolTip("지금 나는 소리를 멈춰요 (어느 탭에서든).")
+        bar.addWidget(self.btn_stop)
         self.btn_refit = QPushButton("⟳ 필터 재계산")
+        role(self.btn_refit, "ghost")
         self.btn_refit.setToolTip("지금 측정치·타겟·조정값으로 기기 보정 필터(AutoEQ)를 다시 계산해요. "
                                   "손으로 고친 PEQ 값은 새로 계산한 값으로 바뀌어요.")
         bar.addWidget(self.btn_refit)
-        self.btn_stop = QPushButton("■ 정지")
-        bar.addWidget(self.btn_stop)
-        self.btn_update = QPushButton("업데이트 확인")
-        role(self.btn_update, "small")
-        bar.addWidget(self.btn_update)
         lay.addWidget(top)
 
         self.tabs = QTabWidget()
@@ -148,9 +164,14 @@ class MainWindow(QMainWindow):
         self.cal_tab.get_music = self.music.get
         pages = ((self.device_tab, "1. EQ (기기 보정)", "①  기기 보정"), (self.cal_tab, "2. 개인화", "②  개인화"),
                  (self.pref_tab, "3. 취향", "③  취향"), (self.export_tab, "4. 내보내기", "④  내보내기"))
+        self._nav_names = []
         for page, tab_name, nav_name in pages:
             self.tabs.addTab(page, tab_name)
             self.nav.addItem(QListWidgetItem(nav_name))
+            self._nav_names.append(nav_name.split(maxsplit=1)[1])
+        self.state.subscribe(lambda _what: self._update_nav_done())
+        self.export_tab.export_listeners.append(self._update_nav_done)
+        self._update_nav_done()
         self.nav.setCurrentRow(0)
         # 항목 간격이 스타일시트(패딩) 적용 전 높이로 계산된 채 남으면 항목이 겹쳐 보임 → 창이 뜬 뒤 한 번 다시 배치
         QTimer.singleShot(0, self.nav.doItemsLayout)
@@ -158,7 +179,7 @@ class MainWindow(QMainWindow):
         self.tabs.currentChanged.connect(lambda i: self.nav.currentRow() != i and self.nav.setCurrentRow(i))
         body = QWidget()
         bl = QVBoxLayout(body)
-        bl.setContentsMargins(18, 14, 18, 14)
+        bl.setContentsMargins(theme.PAGE_MARGIN, 16, theme.PAGE_MARGIN, 16)
         bl.addWidget(self.tabs)
         lay.addWidget(body, 1)
         self.setCentralWidget(central)
@@ -222,13 +243,13 @@ class MainWindow(QMainWindow):
             self._clip_seen = n
             self._clip_until = now + 2.0
         if now < self._clip_until:
-            self.clip_lb.setText(f"● 클리핑! ({n})")
+            self.clip_lb.setText(f"● 클리핑! ({n if n < 100 else '99+'})")
             self.clip_lb.setStyleSheet(f"color: white; background: {theme.RED}; font-weight: 600;"
                                        " padding: 3px 9px; border-radius: 10px;")
         else:
-            self.clip_lb.setText("● 클리핑 없음" if n == 0 else f"● 클리핑 기록 {n}")
+            self.clip_lb.setText("● 클리핑 없음" if n == 0 else f"● 클리핑 기록 {n if n < 100 else '99+'}")
             self.clip_lb.setStyleSheet(f"color: {theme.GREEN if n == 0 else theme.ORANGE}; padding: 3px 9px;")
-        self.pre_lb.setText(f"자동 프리앰프 {self.pb.applied_db:+.1f} dB" if self.pb.playing else "")
+        self.pre_lb.setText(f"프리앰프 {self.pb.applied_db:+.1f} dB" if self.pb.playing else "")
 
     def _refit(self):
         """수동 필터 재계산 (기기 보정 탭의 AutoEQ 와 같음, 어느 탭에서든)."""
@@ -335,6 +356,8 @@ class MainWindow(QMainWindow):
         st.notify("profiles")
         self._update_title()
         self.statusBar().showMessage(f"프로필 저장: {path}", 5000)
+        from .common import toast
+        toast(self, f"저장했어요 · {Path(path).stem}")
         return True
 
     def _load_profile(self):
@@ -408,6 +431,26 @@ class MainWindow(QMainWindow):
         if curve_changed:
             self.device_tab._auto_refit()
             self.statusBar().showMessage("타겟 파일이 바뀌어서 다시 읽고 AutoEQ 를 다시 했어요", 6000)
+
+    # ---------- 사이드바 완료 표시 ----------
+    NAV_NUMS = ("①", "②", "③", "④")
+
+    def steps_done(self) -> list[bool]:
+        """[기기 보정, 개인화, 취향, 내보내기] 완료 여부."""
+        st = self.state
+        device = st.measurement is not None and bool(st.device_fit)
+        ear = bool((st.ear_log or {}).get("trials"))          # 개인화를 검수까지 끝내면 기록이 남음
+        pref = st.group_result is not None
+        export = bool(getattr(self.export_tab, "exported", False))
+        return [device, ear, pref, export]
+
+    def _update_nav_done(self):
+        for i, done in enumerate(self.steps_done()):
+            it = self.nav.item(i)
+            if it is None:
+                continue
+            it.setText(f"{'✓' if done else self.NAV_NUMS[i]}  {self._nav_names[i]}")
+            it.setToolTip("완료" if done else "")
 
     def closeEvent(self, e):
         # 프로필 파일이 없는 상태(새 프로필·지운 프로필)면 지킬 파일이 없으니 묻지 않고 닫음

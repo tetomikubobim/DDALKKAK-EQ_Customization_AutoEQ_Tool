@@ -391,8 +391,8 @@ def page_calibration(app, w):
          "이어 게인 3.5k · 6k · 8k · 10k 피크 · 초고역. 위에서부터 하나씩, 끝난 단계는 값이 표시돼요. "
          "'AutoEQ 컷 되돌리기'는 스윕으로 피크가 옮겨 갔을 때만 해요. '개인화 초기화'는 개인화 값만 지워요."),
         (cmp_area, "크기 비교",
-         "앞(기준)·뒤 노이즈 중 어느 쪽이 더 큰지만 고르세요. 음색은 신경 쓰지 마세요. "
-         "단축키 1 / 2, Ctrl+Z 되돌리기. 2바퀴(다시 착용하고 한 번 더)를 추천해요."),
+         "낮은 소리와 높은 소리 중 어느 쪽이 더 큰지만 고르세요 (나오는 순서는 상관없어요). 음색은 신경 쓰지 마세요. "
+         "Ctrl+Z 되돌리기. 기본 3바퀴(바퀴마다 다시 착용) — 결과가 갈린 단계는 그 단계만 한 바퀴 더 해요. 끝나면 바뀐 dB 를 표로 보여줘요."),
     ])
 
 
@@ -403,15 +403,15 @@ def page_preference(app, w):
     pt.btn_start.click()
     pump(app)
     R = lambda x: widget_rect(x, w)
-    return annotate(grab(w), "③ 취향", "저음 양 → 고음 밝기 순서로, 두 소리 중 더 좋은 쪽을 골라요", [
+    return annotate(grab(w), "③ 취향", "저음 양 → 고음 밝기 순서로, 후보를 바꿔 들으며 가장 좋은 걸 골라요", [
         (union(R(pt.src_cb), R(pt.btn_music)), "비교 소리",
          "내장 합성 믹스로도 되지만 평소 듣는 음악(WAV/FLAC/MP3)을 추가해서 하는 걸 추천해요."),
-        (union(R(pt.btn_a), R(pt.btn_b)), "A / B 듣기",
-         "두 소리는 체감 음량을 맞춰 뒀어요. 번갈아 들어 보세요 (단축키 1 / 2).", "r"),
-        (union(R(pt.btn_pick_a), R(pt.btn_pick_b), R(pt.btn_same)), "고르기",
-         "더 좋은 쪽을 고르세요. 구분이 안 되면 '차이 없음' — 중간 값으로 정해요.", "r"),
+        (union(*[R(b) for b in pt.cand_btns[:4]]), "후보 듣기",
+         "체감 음량은 맞춰 뒀어요. 버튼(또는 숫자 키)으로 바꿔 가며 들어 보세요.", "r"),
+        (R(pt.btn_choose), "고르기",
+         "가장 좋은 후보에서 '이걸로 할게요'. 단계마다 한 번이면 끝나요.", "r"),
         (R(pt.list), "결과",
-         "고른 저음·고음이 그대로 타겟이 돼요. 가까운 Harman 프리셋(C1~C4)은 참고로 보여 줘요."),
+         "고른 저음·고음이 그대로 타겟이 돼요. 한쪽만 다시 하려면 '저음 양' / '고음 밝기'를 누르세요."),
         (R(pt.btn_reset), "취향 초기화",
          "저음·고음을 MoA 평균으로 되돌려요. 기기 보정·개인화는 그대로예요.", "r"),
     ])
@@ -425,8 +425,10 @@ def page_export(app, w):
     return annotate(grab(w), "④ 내보내기", "프로필을 저장하고 EqualizerAPO 용 파일을 만들어요", [
         (union(R(ex.name_ed), R(ex.btn_save)), "프로필 저장",
          "기기(+팁/패드)마다 이름을 붙여 저장하세요. 다음에 위쪽 프로필 목록에서 바로 불러와요."),
-        (union(R(ex.btn_preview), R(ex.chk_eq_off), *[R(c) for c in ex.layer_chks.values()]), "미리 듣기",
-         "EqualizerAPO 로 들을 때와 같은 소리예요. 단계 체크를 하나씩 꺼 보면 어느 단계가 소리를 바꾸는지 비교할 수 있어요."),
+        (union(R(ex.btn_preview), R(ex.chk_eq_off), *[R(c) for c in ex.layer_chks.values()], R(ex.chk_spatial),
+               R(ex.chk_room)), "미리 듣기",
+         "EqualizerAPO 로 들을 때와 같은 소리예요. 단계 체크를 하나씩 꺼 보면 어느 단계가 소리를 바꾸는지 비교할 수 있어요. "
+         "'HRTF 크로스피드'를 켜면 스피커처럼 소리가 앞에 맺히고(가운데 음색은 그대로), '리버브 추가'로 울림도 더할 수 있어요."),
         (union(R(ex.plot), R(ex.table)), "최종 EQ",
          "모든 단계를 합친 필터와 결과 곡선이에요. 프리앰프는 클리핑이 안 나게 자동으로 정해져요."),
         (union(R(ex.text), R(ex.btn_apo), R(ex.btn_copy)), "EqualizerAPO 에 적용",
@@ -434,8 +436,8 @@ def page_export(app, w):
          "Configuration Editor 에서 Include 하세요. "
          "Peace 는 'Load', Wavelet 등은 GraphicEQ txt 를 쓰세요."),
         (union(*[R(c) for c in ex.rate_chks.values()], R(ex.btn_conv)), "컨볼루션 WAV",
-         "PEQ 를 못 읽는 재생기(foobar2000 Convolver, Roon, HQPlayer, JamesDSP 등)용. txt 와 같은 소리이고 "
-         "좌우 밸런스·프리앰프까지 들어가요. 재생 샘플레이트와 같은 파일을 쓰세요 (잘 모르겠으면 48k)."),
+         "PEQ 를 못 읽는 재생기용. 좌우 밸런스·프리앰프까지 들어가요. 재생 샘플레이트와 같은 파일을 쓰세요 (잘 모르겠으면 48k). "
+         "리버브는 WAV 로만 저장돼요 — 크로스피드를 켜면 같이 생기는 EqualizerAPO txt 를 Include 하세요."),
     ])
 
 

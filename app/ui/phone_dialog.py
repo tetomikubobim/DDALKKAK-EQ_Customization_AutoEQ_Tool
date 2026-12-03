@@ -218,7 +218,7 @@ class PhoneDialog(QDialog):
         prof = b.get("profile", {})
         n = len(b.get("peq", {}).get("filters", []))
         bal = " · 좌우 밸런스" if b.get("balance") else ""
-        self.what_lb.setText(f"{prof.get('name', '')}\n필터 {n}개 · 프리앰프 {b.get('peq', {}).get('preamp', 0):.1f} dB{bal} · "
+        self.what_lb.setText(f"{prof.get('name', '')}\n필터 {n}개 · 프리앰프 {(b.get('spatial') or b.get('peq') or {}).get('preamp', 0):.1f} dB{bal} · "
                              f"컨볼루션 44.1k/48k")
         ips = [h for h in uri.split("&h=")[1].split("&")[0].split(",") if h]
         self.addr_lb.setText(("주소: " + " / ".join(f"{ip}:{self.link.port}" for ip in ips)) if ips

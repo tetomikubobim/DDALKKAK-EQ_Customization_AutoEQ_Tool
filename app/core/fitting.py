@@ -111,13 +111,15 @@ class FitResult:
     settings: AutoEQSettings
     extra_db: np.ndarray | None = None      # 맞출 때 같이 본 다른 단계(취향 차이·개인화) 응답 — 합계 상한용
     base_db: np.ndarray | None = None       # 타겟에 미리 넣은 선호 셸프 응답 — 채우기 한도 추가 허용분
+    pref_db: np.ndarray | None = None       # 기기 보정 밖에 얹는 취향 차이 응답 — 극저역 채우기 한도에서 뺌
 
     @property
     def corrected(self) -> np.ndarray:
         return self.measurement_aligned + chain_response_db(self.filters, GRID)
 
     def recompute_error(self):
-        e = _desired_correction(self.measurement_aligned, self.target, self.settings, self.extra_db, self.base_db)
+        e = _desired_correction(self.measurement_aligned, self.target, self.settings, self.extra_db, self.base_db,
+                                self.pref_db)
         w = weights(self.settings) * inside(self.settings)
         self.error_after = weighted_rms(e - chain_response_db(self.filters, GRID), w)
 
@@ -162,12 +164,15 @@ def _smooth_correction(e: np.ndarray) -> np.ndarray:
 
 
 def boost_cap(s: AutoEQSettings, extra_db: np.ndarray | None = None, grid: np.ndarray = GRID,
-              base_db: np.ndarray | None = None) -> np.ndarray:
+              base_db: np.ndarray | None = None, pref_db: np.ndarray | None = None) -> np.ndarray:
     """
     기기 보정이 각 주파수에서 올릴 수 있는 최대 (dB).
     - 합계 한도: 게인 범위 상한(g_hi) − 다른 단계(취향 차이·개인화, extra_db)가 이미 올린 만큼
     - 채우기 한도: 극저역(SUB_BOOST_MAX, 40Hz 아래 → 80Hz 에서 풀림)·중고역(2kHz 위 +6) 은 '측정치 부족분을 채우는 양'에 거는 것
-      → 타겟에 미리 넣은 선호 셸프(base_db, 예: MoA 평균 저음 +5.6)만큼은 그 위에 따로 허용
+      → 타겟에 미리 넣은 선호 셸프(base_db, 예: MoA 평균 저음 +5.6)만큼은 그 위에 따로 허용 (극저역은 빼고: 40Hz 아래 0 → 80Hz 전부)
+    - 취향 차이(pref_db: 기기 보정 밖에 얹는 저음 셸프)가 올린 만큼은 극저역 채우기 한도에서 뺌 (40Hz 아래 전부 → 80Hz 에서 0).
+      예전엔 취향에서 저음을 더 올리면 그 셸프가 롤오프 구간(드라이버가 못 내는 곳)까지 그대로 더 올려서 무리하게 메웠음
+      → 이제 극저역 합계(기기 보정 + 취향 차이)는 취향 전과 같고, 그 위(80Hz~)만 취향만큼 올라감
     """
     at = lambda c: np.interp(np.log10(grid), np.log10(GRID), c)
     total = np.full_like(grid, s.g_hi, dtype=float)
@@ -178,12 +183,17 @@ def boost_cap(s: AutoEQSettings, extra_db: np.ndarray | None = None, grid: np.nd
     sub = SUB_BOOST_MAX + (s.g_hi - SUB_BOOST_MAX) * t
     fill = np.minimum(high_boost_cap(s, grid), sub)
     if base_db is not None:
-        fill = fill + at(base_db)
+        # 미리 넣은 셸프(MoA 평균 저음 +5.6 등)도 극저역(40Hz 아래)에선 한도를 늘리지 않음 → 80Hz 에서 다 허용.
+        # 예전: KSC75 같은 롤오프 기기가 MoA 타겟이면 20Hz 를 +6 + 5.6 = +11 넘게 올렸음
+        fill = fill + at(base_db) * t
+    if pref_db is not None:
+        fill = fill - np.maximum(at(pref_db), 0.0) * (1 - t)
     return np.minimum(total, fill)
 
 
 def _desired_correction(measure: np.ndarray, target: np.ndarray, s: AutoEQSettings,
-                        extra_db: np.ndarray | None = None, base_db: np.ndarray | None = None) -> np.ndarray:
+                        extra_db: np.ndarray | None = None, base_db: np.ndarray | None = None,
+                        pref_db: np.ndarray | None = None) -> np.ndarray:
     from scipy.ndimage import median_filter
     from .fr import POINTS_PER_OCT, smooth
     e = _smooth_correction(target - measure)
@@ -195,7 +205,7 @@ def _desired_correction(measure: np.ndarray, target: np.ndarray, s: AutoEQSettin
     narrow_cap = broad + NARROW_BOOST_MAX + (1 - t) * 100.0          # 40Hz 아래는 극저역 상한(+6)이 따로 맡음
     e = np.minimum(e, np.maximum(narrow_cap, np.minimum(e, 0.0)))     # 깎는 쪽은 건드리지 않음
     e = np.clip(e, s.g_lo, s.g_hi)
-    e = np.minimum(e, boost_cap(s, extra_db, base_db=base_db))   # 합계·극저역·중고역 상한
+    e = np.minimum(e, boost_cap(s, extra_db, base_db=base_db, pref_db=pref_db))   # 합계·극저역·중고역 상한
     if extra_db is not None:
         e = np.maximum(e, s.g_lo - extra_db)                  # 깎는 쪽도 합계로
     # 범위 밖은 보정하지 않음 → 목표 0dB. 경계에서 갑자기 꺾이지 않게 1/3 옥타브에 걸쳐 0 으로
@@ -284,17 +294,18 @@ def weighted_rms(x: np.ndarray, w: np.ndarray) -> float:
 
 def fit_peq(measurement: np.ndarray, target: np.ndarray, settings: AutoEQSettings | None = None,
             min_gain: float = 0.3, extra_db: np.ndarray | None = None,
-            base_db: np.ndarray | None = None) -> FitResult:
+            base_db: np.ndarray | None = None, pref_db: np.ndarray | None = None) -> FitResult:
     """
     measurement, target: GRID 위의 dB 곡선.
     extra_db: 기기 보정 위에 얹히는 다른 단계(취향 차이·개인화)의 응답 — 게인 상한을 합계로 지키는 데 씀.
     base_db: 타겟에 미리 들어 있는 선호 셸프 응답(예: MoA 평균 저음·고음) — 극저역·중고역 '채우기 한도'를 그만큼 더 허용.
+    pref_db: 기기 보정 밖에 얹는 취향 차이 응답 — 올린 만큼 극저역 채우기 한도에서 뺌 (롤오프를 더 메우지 않게).
     """
     s = (settings or AutoEQSettings()).sanitized()
     m = align_to(measurement, target)
-    e = _desired_correction(m, target, s, extra_db, base_db)
+    e = _desired_correction(m, target, s, extra_db, base_db, pref_db)
     w = weights(s)
-    cap = boost_cap(s, extra_db, base_db=base_db)
+    cap = boost_cap(s, extra_db, base_db=base_db, pref_db=pref_db)
 
     # 1) 셸프 2개로 큰 기울기부터
     kinds = ["LSC", "HSC"]
@@ -345,4 +356,4 @@ def fit_peq(measurement: np.ndarray, target: np.ndarray, settings: AutoEQSetting
     wi = w * inside(s)                       # 보고하는 오차는 범위 안만
     before = weighted_rms(e, wi)
     after = weighted_rms(e - chain_response_db(filters, GRID), wi)
-    return FitResult(filters, before, after, m, target, s, extra_db, base_db)
+    return FitResult(filters, before, after, m, target, s, extra_db, base_db, pref_db)

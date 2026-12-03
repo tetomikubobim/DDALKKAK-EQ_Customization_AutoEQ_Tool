@@ -39,6 +39,19 @@ def flt(f: Biquad) -> dict:
     return {"type": f.kind, "fc": f.fc, "gain": f.gain, "q": f.q}
 
 
+def spatial_golden() -> dict:
+    """가상 스피커 IIR: 모델 + 정해진 입력(왼쪽 임펄스 · 오른쪽 반 크기 임펄스 3샘플 뒤)의 처음 64샘플 출력."""
+    from app.core.spatial import default_model
+    m = default_model()
+    x = np.zeros((64, 2))
+    x[0, 0] = 1.0
+    x[3, 1] = 0.5
+    y = m.process(x, 48000)
+    return {"model": m.to_dict(), "fs": 48000, "delay_samples": m.delay_samples(48000),
+            "input": {"L": [[0, 1.0]], "R": [[3, 0.5]]}, "n": 64,
+            "out_L": [round(float(v), 7) for v in y[:, 0]], "out_R": [round(float(v), 7) for v in y[:, 1]]}
+
+
 def main():
     f = np.array(FREQS, float)
     chains = []
@@ -72,6 +85,7 @@ def main():
                                        zip(_LM_F[::60], _k_weight_db(_LM_F[::60]), _music_db(_LM_F[::60]))},
         "chains": chains,
         "balances": bals,
+        "spatial": spatial_golden(),
     }
     p = ROOT / "docs" / "mobile" / "golden.json"
     p.parent.mkdir(parents=True, exist_ok=True)

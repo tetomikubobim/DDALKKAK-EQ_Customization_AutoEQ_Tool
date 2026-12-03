@@ -51,9 +51,16 @@ def _hz(f: float) -> str:
     return f"{f / 1000:g}kHz" if f >= 1000 else f"{f:g}Hz"
 
 
-def band_hint(band: float, ref: float = 1000.0) -> str:
-    """크기 비교 단계 안내 (앞 = 기준, 뒤 = 테스트)."""
-    s = (f"좁은 대역 노이즈 두 개가 번갈아 나와요. 앞 소리는 기준({_hz(ref)}), 뒤 소리는 {_hz(band)}. "
+def band_hint(band: float, ref: float = 1000.0, fixed_order: bool = False) -> str:
+    """크기 비교 단계 안내. 보통은 기준이 늘 더 낮은 소리 — 순서는 비교마다 바뀌지만 높낮이로 답함.
+    fixed_order(초고역): 둘 다 너무 높아 높낮이 구분이 어려워서 기준이 늘 앞, '앞/뒤'로 답함."""
+    if fixed_order:
+        lead = (f"좁은 대역 노이즈 두 개가 번갈아 나와요 — 앞 소리는 늘 기준({_hz(ref)}), 뒤 소리는 {_hz(band)}. "
+                "둘 다 아주 높은 소리라 높낮이 대신 앞·뒤로 골라요. ")
+    else:
+        lead = (f"좁은 대역 노이즈 두 개가 번갈아 나와요 — 낮은 소리는 기준({_hz(ref)}), 높은 소리는 {_hz(band)} "
+                "(어느 쪽이 먼저 나오는지는 상관없어요). ")
+    s = (lead +
          "음높이·음색은 신경 쓰지 말고 어느 쪽이 더 크게 들리는지만 고르세요. "
          "평균적인 귀라면 타겟대로 들릴 때 똑같이 크게 들리도록 맞춰 둔 소리예요")
     if ref != 1000:
@@ -74,9 +81,9 @@ CAL_STEPS: list[CalStep] = [
     # 스윕으로 위치 옮기기는 안 함 (귀가 가장 예민한 대역이라 '튄다' 거짓 표시가 늘어남)
     CalStep("3.5k", "이어 게인 3.5kHz", "", "PK", 3500, 1.4, -6, 3, band_hint(3500), band=3500),
     # 고역 피크: 크기 비교 기준 자체에 ±2dB 오차가 있어서 범위를 좁게
-    CalStep("6k", "고역 피크 6kHz", "", "PK", 6000, 2.5, -4, 3, band_hint(6000), band=6000, movable=True),
-    CalStep("8k", "고역 피크 8kHz", "", "PK", 8000, 2.5, -4, 3, band_hint(8000), band=8000, movable=True),
-    CalStep("10k", "고역 피크 10kHz", "", "PK", 10000, 2.0, -4, 3, band_hint(10000), band=10000, movable=True),
+    CalStep("6k", "고역 피크 6kHz", "", "PK", 6000, 2.5, -6, 3, band_hint(6000), band=6000, movable=True),
+    CalStep("8k", "고역 피크 8kHz", "", "PK", 8000, 2.5, -6, 3, band_hint(8000), band=8000, movable=True),
+    CalStep("10k", "고역 피크 10kHz", "", "PK", 10000, 2.0, -6, 3, band_hint(10000), band=10000, movable=True),
     # 초고역: 셸프라 15~20k 전체에 걸림. 지금 낀 리시버 + 지금 EQ 로 듣고 고르므로, AutoEQ(8k 까지)가 못 채운
     # 리시버 롤오프도 같이 채움 → 올리는 쪽 +4 까지 (그 이상은 프리앰프 손해·드라이버 왜곡·청력 편차가 큼).
     # 정밀하게 맞출 근거가 약한 구간이라 러프하게 (2dB 간격, 1dB 단위). 착용마다 흔들림이 커서 2바퀴(다시 끼우고 평균)는 함
@@ -84,7 +91,7 @@ CAL_STEPS: list[CalStep] = [
     # AutoEQ 컷이 내 귀에선 필요 이상으로 깎는 경우. 그 컷과 같은 fc·Q 로 올리기만, 최대 = 컷 크기 (= AutoEQ 를 끈 상태까지)
     # → 새 피크는 못 만듦. 해당 없으면 건너뜀. 실제 fc·Q·상한은 EarOffsets.fill (state.refresh_fill 이 기기 보정에서 찾음)
     CalStep("fill", "AutoEQ 컷 되돌리기", "", "PK", 8000, 2.5, 0, 0, band_hint(8000), band=8000, optional=True),
-    CalStep("air", "초고역 (12kHz~)", "", "HSC", AIR_FC, AIR_Q, -4, AIR_BOOST_MAX_DB, band_hint(12500, 8000), free=True,
+    CalStep("air", "초고역 (12kHz~)", "", "HSC", AIR_FC, AIR_Q, -4, AIR_BOOST_MAX_DB, band_hint(12500, 8000, fixed_order=True), free=True,
             band=12500, ref=8000, steps=(2.0,), rough=True),
 ]
 
@@ -402,8 +409,8 @@ class BracketLadder:
 # 고역 피크 단계는 필터가 서로 겹쳐서, 같은 방향으로 고르면 합계가 크게 쌓인다.
 # - 올리는 쪽: 고음 셸프(타겟 기준 조정분)까지 합쳐서 +3dB 상한 (치찰 방지).
 #   고음 셸프만으로 이미 넘으면 피크가 더 보태지 못하게 함
-# - 깎는 쪽: 피크 합계 -5dB 하한
-EAR_SUM_LIMIT_DB = 5.0          # 깎는 쪽
+# - 깎는 쪽: 피크 합계 -6dB 하한 (단계 하한과 같게 — 한 단계를 끝까지 깎아도 줄어들지 않게)
+EAR_SUM_LIMIT_DB = 6.0          # 깎는 쪽
 EAR_BOOST_LIMIT_DB = 3.0        # 올리는 쪽 (고음 셸프 포함)
 HIGH_BAND = (2500.0, 14000.0)
 HIGH_KEYS = ("6k", "8k", "10k")

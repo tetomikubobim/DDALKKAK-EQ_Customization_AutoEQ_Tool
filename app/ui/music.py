@@ -10,8 +10,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QFileDialog, QMessageBox, QApplication, QWidget, QHBoxLayout, QComboBox, QPushButton
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (QFileDialog, QMessageBox, QApplication, QWidget, QHBoxLayout, QComboBox, QPushButton,
+                               QSlider, QLabel)
 
 from ..core import paths
 
@@ -165,3 +166,115 @@ class MusicPicker(QWidget):
         path = self.combo.currentData()
         if path:
             self.store.remove(path)
+
+
+def _mmss(sec: float) -> str:
+    sec = max(0, int(sec))
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+class SeekBar(QWidget):
+    """
+    곡 재생바: ──●──────  1:23 / 3:45  [⟲ 구간 반복]
+    active() 가 True 일 때만(이 탭이 곡을 틀고 있을 때) 움직이고 옮길 수 있음. A/B 는 같은 입력을 보니 위치도 같이 감.
+    구간 반복은 버튼 하나: 누르면 지금 위치가 시작 → 다시 누르면 끝(반복 시작) → 한 번 더 누르면 해제.
+    구간 밖으로 옮기면 해제.
+    """
+
+    STEPS = 1000
+    WIDTH = 320                          # 화면 끝까지 늘어나지 않게
+
+    def __init__(self, playback, active, parent=None):
+        super().__init__(parent)
+        self.pb = playback
+        self.active = active                 # () -> bool
+        self._guard = False
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setRange(0, self.STEPS)
+        self.slider.setFixedWidth(self.WIDTH)
+        self.slider.setToolTip("드래그하거나 눌러서 곡 위치를 옮겨요. A/B 둘 다 같은 위치로 가요.")
+        self.time_lb = QLabel("0:00 / 0:00")
+        self.time_lb.setMinimumWidth(90)
+        self.btn_loop = QPushButton("⟲ 구간 시작")
+        self.btn_loop.setToolTip("같은 구간(후렴 등)만 반복해서 비교할 때.\n"
+                                 "① 시작할 곳에서 누르기 → ② 끝낼 곳에서 다시 누르면 그 구간만 반복 → ③ 한 번 더 누르면 해제.\n"
+                                 "재생바로 구간 밖을 누르면 반복이 풀려요. A/B 를 바꿔도 같은 구간이에요.")
+        self._loop_a: float | None = None     # 시작만 찍은 상태
+        lay.addWidget(self.slider)
+        lay.addWidget(self.time_lb)
+        lay.addWidget(self.btn_loop)
+        lay.addStretch(1)
+        self.slider.valueChanged.connect(self._on_slider)
+        self.btn_loop.clicked.connect(self.loop_click)
+        self._timer = QTimer(self)
+        self._timer.setInterval(250)
+        self._timer.timeout.connect(self.refresh)
+        self._timer.start()
+        self.refresh()
+
+    def _on(self) -> bool:
+        try:
+            return bool(self.active()) and self.pb.engine.duration_sec > 0
+        except Exception:  # noqa: BLE001 - 상태 확인 실패는 '꺼짐'으로
+            return False
+
+    def refresh(self):
+        on = self._on()
+        self.slider.setEnabled(on)
+        self.btn_loop.setEnabled(on)
+        if not on:
+            self._set(0)
+            self.time_lb.setText("—:— / —:—")
+            self._loop_a = None
+            self._loop_text()
+            return
+        if self.slider.isSliderDown():       # 드래그 중엔 손가락 위치 그대로
+            return
+        dur = self.pb.engine.duration_sec
+        pos = self.pb.engine.position_sec
+        self._set(int(round(pos / dur * self.STEPS)) if dur else 0)
+        self.time_lb.setText(f"{_mmss(pos)} / {_mmss(dur)}")
+        self._loop_text()
+
+    def _set(self, v: int):
+        self._guard = True
+        self.slider.setValue(v)
+        self._guard = False
+
+    def _on_slider(self, v: int):
+        if self._guard or not self._on():
+            return
+        dur = self.pb.engine.duration_sec
+        t = v / self.STEPS * dur
+        lp = self.pb.engine.loop_sec
+        if lp is not None and not lp[0] <= t < lp[1]:
+            self.pb.engine.set_loop(None)        # 구간 밖으로 옮기면 반복 해제
+        self.pb.seek(t)
+        self.time_lb.setText(f"{_mmss(t)} / {_mmss(dur)}")
+        self._loop_text()
+
+    def loop_click(self):
+        """⟲ 버튼: 시작 찍기 → 끝 찍기(반복 시작) → 해제."""
+        if not self._on():
+            return
+        eng = self.pb.engine
+        if eng.loop_sec is not None:
+            eng.set_loop(None)
+            self._loop_a = None
+        elif self._loop_a is None:
+            self._loop_a = eng.position_sec
+        else:
+            eng.set_loop(self._loop_a, eng.position_sec)
+            self._loop_a = None
+        self._loop_text()
+
+    def _loop_text(self):
+        lp = self.pb.engine.loop_sec if self._on() else None
+        if lp is not None:
+            self.btn_loop.setText(f"⟲ {_mmss(lp[0])}–{_mmss(lp[1])} 반복 중 (해제)")
+        elif self._loop_a is not None:
+            self.btn_loop.setText(f"⟲ {_mmss(self._loop_a)}~ 끝 찍기")
+        else:
+            self.btn_loop.setText("⟲ 구간 시작")

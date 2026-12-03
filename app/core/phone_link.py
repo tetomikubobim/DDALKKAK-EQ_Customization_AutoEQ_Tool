@@ -266,10 +266,8 @@ def _make_handler(link: PhoneLink):
                 self._json(200, b)
                 link._log(ip, "bundle")
             elif u.path.startswith("/v1/ir/") and u.path.endswith(".wav"):
-                try:
-                    fs = int(u.path[len("/v1/ir/"):-4])
-                except ValueError:
-                    fs = -1
+                rest = u.path[len("/v1/ir/"):-4]              # "48000" · "spatial/48000" · "reverb/48000_L"
+                fs = int(rest) if rest.isdigit() else rest
                 if fs in wavs:
                     self._send(200, wavs[fs], "audio/wav")
                     link._log(ip, f"ir{fs}")

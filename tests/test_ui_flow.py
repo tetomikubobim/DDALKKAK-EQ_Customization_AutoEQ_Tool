@@ -42,7 +42,7 @@ def main():
     # 그래프 세로 범위: 기본 50dB, 바꾸면 모든 그래프가 같이 바뀌고 설정 파일에 남음
     from app.core import ui_prefs
     assert dt.plot._yr == (-22.0, 28.0) and w.export_tab.plot._yr == (-22.0, 28.0), dt.plot._yr
-    assert dt.span_cb.currentText() == "50 dB (기본값)" and [dt.span_cb.itemData(i) for i in range(3)] == [40, 50, 60]
+    assert dt.span_cb.currentText() == "세로 50 dB (기본값)" and [dt.span_cb.itemData(i) for i in range(3)] == [40, 50, 60]
     dt.span_cb.setCurrentIndex(0)
     assert dt.plot._yr == (-17.0, 23.0) and w.export_tab.plot._yr == (-17.0, 23.0)
     ui_prefs._cache = None
@@ -134,8 +134,11 @@ def main():
     dt.rows[2].chk.setChecked(False)
     assert not st.device_fit[2].enabled and st.device_fit[2] not in st.all_filters()
     dt.rows[2].chk.setChecked(True)
+    assert not dt.btn_remove.isEnabled(), "고른 줄이 없으면 빼기 꺼짐"
     dt.btn_add.click()
     assert len(st.device_fit) == n0 + 1 and len(dt.rows) == n0 + 1
+    assert not st.device_fit[-1].enabled and not dt.rows[-1].chk.isChecked(), "추가한 필터는 기본 꺼짐"
+    dt.rows[-1].chk.setChecked(True)
     dt.rows[-1].fc.setValue(1500); dt.rows[-1].gain.setValue(-1.0)
     dt.btn_sort.click()
     assert [f.fc for f in st.device_fit] == sorted(f.fc for f in st.device_fit)
@@ -144,8 +147,13 @@ def main():
     dt.btn_toggle.click()
     assert all(f.enabled for f in st.device_fit)
     i = [f.fc for f in st.device_fit].index(1500)
-    st.remove_device_filter(i)
-    assert len(st.device_fit) == n0
+    last = st.device_fit[-1]
+    dt.rows[i].select()                                  # 줄을 눌러 고르고 빼기 → 그 줄만 (맨 아래가 아니라)
+    assert dt.btn_remove.isEnabled()
+    dt.btn_remove.click()
+    assert len(st.device_fit) == n0 and 1500 not in [f.fc for f in st.device_fit]
+    assert (i == n0) or st.device_fit[-1] is last, "다른 줄은 그대로"
+    assert not dt.btn_remove.isEnabled(), "뺀 뒤엔 선택 없음"
     # DF + 틸트 → 자동 재보정 (타이머는 가짜라 즉시)
     dt.target_btns[DF_I].click()
     assert st.fit is not None and st.tilt == -1.0
@@ -315,6 +323,8 @@ def main():
 
     # 2. 개인화 — 6k·8k·10k·초고역 크기 비교
     cal = w.cal_tab
+    import random as _random
+    cal._rng = _random.Random(7)
     dt.target_btns[0].click()                                    # Harman 2025 MoA Average
     assert st.target.is_moa and st.fit is not None
     assert [c.key for c in CAL_STEPS] == ["3.5k", "6k", "8k", "10k", "fill", "air"]
@@ -329,7 +339,10 @@ def main():
     cal._seal(); cal._seal_answer(1); cal._seal_answer(0)
     assert "정상" in cal.seal_lb.text()
     row = {c.key: i for i, c in enumerate(CAL_STEPS)}
-    cal.list.setCurrentRow(0)
+    assert w.nav.item(0).text().startswith("✓") and not w.nav.item(1).text().startswith("✓"), "사이드바 완료 표시"
+    assert cal.btn_begin.isEnabled() and cal.btn_begin.text() == "▶ 개인화 시작", cal.btn_begin.text()
+    cal.btn_begin.click()                                          # 가운데 시작 버튼 = 1단계부터
+    assert cal.idx == 0 and not cal.btn_begin.isEnabled()
     assert cal.sc is not None and cal._band_mode
     band_truth = {"3.5k": -1.5, "6k": -2.0, "8k": 1.5, "10k": -1.0, "air": 0.5}   # 같은 크기 점(dB)
     guard = 0
@@ -341,23 +354,108 @@ def main():
         cal._pick("A" if dx > 0.4 else ("B" if dx < -0.4 else "same"))
     assert any(x[0] == "info" and x[1][0] == "착용 확인" for x in QMB.log), "처음 시작할 때 착용 주의"
     assert cal.between and "다시 착용" in cal.title_lb.text(), cal.title_lb.text()
-    cal.btn_pass2.click()
-    assert cal.pass_no == 2 and CAL_STEPS[cal.idx].key == "3.5k" and cal.sc.x in (-3, -2, 2, 3)
-    truth2 = dict(band_truth, **{"10k": 3.0})                      # 10k 만 두 번이 4dB 다름
-    guard, seen2 = 0, set()
-    while cal.sc is not None and guard < 60:
-        guard += 1
-        key = CAL_STEPS[cal.idx].key
-        seen2.add(key)
-        dx = cal.sc.x - truth2[key]
-        cal._pick("A" if dx > 0.4 else ("B" if dx < -0.4 else "same"))
-    assert "air" in seen2 and set(cal.trials["air"]) == {1, 2}, "초고역도 2바퀴 (러프 = 2dB 간격·1dB 단위만)"
-    assert not cal.between and "완료" in cal.title_lb.text() and "불확실" in cal.hint_lb.text()
-    assert st.ear_uncertain == {"10k"}, st.ear_uncertain
-    x10, unc = cal.combined_x("10k")
-    t10 = list(cal.trials["10k"].values())
-    assert unc and (x10 == 0.0 if min(t10) < 0 < max(t10) else x10 == min(t10, key=abs)), (t10, x10)
-    # 불확실 규칙: 방향이 다르면 0, 같은 방향이면 작은 쪽
+    assert cal.passes == 3 and "2바퀴 시작" in cal.btn_next_pass.text(), "기본 3바퀴"
+    from app.core import ui_prefs as _up
+    cal.pass_sb.setValue(5); assert _up.get("cal_passes") == 5 and cal.passes == 5, "바퀴 수 설정은 기억"
+    cal.pass_sb.setValue(3); assert _up.get("cal_passes") == 3
+    assert cal.btn_end_now.text().startswith("1바퀴로 끝내기")
+
+    def run_pass(truth):
+        guard, seen = 0, set()
+        while cal.sc is not None and guard < 60:
+            guard += 1
+            key = CAL_STEPS[cal.idx].key
+            seen.add(key)
+            dx = cal.sc.x - truth[key]
+            cal._pick("A" if dx > 0.4 else ("B" if dx < -0.4 else "same"))
+        return seen
+
+    cal.btn_next_pass.click()
+    assert cal.pass_no == 2 and CAL_STEPS[cal.idx].key == "3.5k"
+    assert cal.sc.start == round(cal.trials["3.5k"][1] * 2) / 2, "2바퀴부터 앞 결과 근처에서 출발"
+    assert "2/3바퀴" in cal.title_lb.text(), cal.title_lb.text()
+    seen2 = run_pass(dict(band_truth, **{"10k": 3.0}))              # 10k 만 2바퀴가 4dB 튐
+    assert "air" in seen2 and set(cal.trials["air"]) == {1, 2}, "초고역도 여러 바퀴 (러프 = 2dB 간격·1dB 단위만)"
+    assert cal.between and "2바퀴 끝" in cal.title_lb.text(), "기본 3바퀴: 2바퀴 뒤에도 다시 착용 안내"
+    assert st.ear_uncertain == {"10k"}, "2바퀴까지는 10k 가 불확실"
+    cal.btn_next_pass.click()
+    assert cal.pass_no == 3
+    assert cal.sc.start == round(np.mean([cal.trials["3.5k"][1], cal.trials["3.5k"][2]]) * 2) / 2, "앞 바퀴들 평균"
+    seen3 = run_pass(dict(band_truth, **{"10k": -1.5}))             # 3바퀴는 1바퀴와 비슷 → 2바퀴만 빼고 평균
+    assert "air" in seen3 and set(cal.trials["air"]) == {1, 2, 3}
+    assert st.ear_uncertain == set(), st.ear_uncertain
+    # 검수: 바퀴를 다 돌면 단계마다 값이 적용된 비교 소리 → 유지 / 폐기 / 다시 하기
+    assert not cal.between and cal.reviewing and "검수 1/5" in cal.title_lb.text(), cal.title_lb.text()
+    assert w.pb._src_id.startswith("band:3.5k:") and w.pb.owner is cal and cal.sc is None
+    g35 = st.ear.gains["3.5k"]
+    cal._prev_step(); cal._skip(); assert cal.review_pos == 0 and cal.reviewing, "검수 중엔 단계 이동 버튼 무시"
+    assert not cal.btn_rev_back.isEnabled(), "첫 검수엔 되돌릴 결정이 없음"
+    cal.btn_rev_drop.click()                                        # 3.5k 폐기 → 이전 값(없음)으로
+    assert "3.5k" not in st.ear.gains and cal.btn_rev_back.isEnabled()
+    cal.btn_rev_back.click()                                        # 잘못 눌렀음 → 이전 검수 다시 하기
+    assert "검수 1/5" in cal.title_lb.text() and st.ear.gains["3.5k"] == g35 and "3.5k" not in cal.review_result
+    assert not cal.btn_rev_back.isEnabled()
+    cal.btn_rev_drop.click()
+    assert "3.5k" not in st.ear.gains and cal.review_result["3.5k"] == "drop"
+    assert "검수 2/5" in cal.title_lb.text() and w.pb._src_id.startswith("band:6k:")
+    cal.btn_rev_ok.click(); cal.btn_rev_ok.click()                  # 6k · 8k 유지
+    assert "검수 4/5" in cal.title_lb.text() and w.pb._src_id.startswith("band:10k:")
+    old10 = dict(cal.trials["10k"])
+    cal.btn_rev_redo.click()                                        # 10k 다시 하기 → 1바퀴부터
+    assert cal.sc is not None and CAL_STEPS[cal.idx].key == "10k" and "1/3바퀴" in cal.title_lb.text(), cal.title_lb.text()
+    assert cal.pass_no == 1 and cal.sc.start == 0 and "10k" not in cal.trials
+    for n in (1, 2, 3):
+        seen = run_pass(dict(band_truth, **{"10k": -1.0}))
+        assert seen == {"10k"}, "그 단계만"
+        if n < 3:
+            assert cal.between and f"{n}바퀴 끝" in cal.title_lb.text() and not cal.btn_rev_ok.isEnabled()
+            cal.btn_next_pass.click()
+    assert cal.reviewing and "검수 4/5" in cal.title_lb.text(), "다시 한 뒤 같은 단계를 새 값으로 다시 검수"
+    assert set(cal.trials["10k"]) == {1, 2, 3} and cal.trials["10k"] != old10
+    assert st.ear.gains["10k"] == st.band_gain(CAL_STEPS[row["10k"]], cal.combined_x("10k")[0], cal.ranges["10k"][:2])
+    cal.btn_rev_ok.click()                                          # 새 값 유지 → '다시 함'
+    assert cal.review_result["10k"] == "redo" and "검수 5/5" in cal.title_lb.text()
+    cal.btn_rev_ok.click()                                          # 초고역 유지
+    assert not cal.reviewing and "완료" in cal.title_lb.text() and "폐기" in cal.hint_lb.text()
+    assert cal.review_result == {"3.5k": "drop", "6k": "keep", "8k": "keep", "10k": "redo", "air": "keep"}
+    d10 = cal.combine_detail("10k")
+    d10 = cal.combine_detail("10k")
+    assert d10["dropped"] is None and not d10["unc"] and d10["rule"] == "평균", (cal.trials["10k"], d10)
+    # 결과 비교표: 바퀴별 값 · 이전 → 지금 · 실제 소리 변화
+    rows = {r["key"]: r for r in cal.result_rows()}
+    assert set(rows) == {"3.5k", "6k", "8k", "10k", "air"}, rows.keys()
+    assert all(set(r["passes"]) == {1, 2, 3} and r["before"] == 0.0 for r in rows.values())
+    assert rows["3.5k"]["after"] == 0.0 and rows["3.5k"]["review"] == "drop" and rows["10k"]["review"] == "redo"
+    assert all(abs(r["delta"] - (r["after"] - r["before"])) < 0.051 for r in rows.values())
+    assert rows["6k"]["after"] < 0 and rows["6k"]["heard"] < 0, rows["6k"]
+    # 합친 소리 = 이 단계 효과 + 이웃이 번진 몫. 이웃이 1dB 넘게 번지면 이름 표시
+    for r in rows.values():
+        assert abs(r["self_heard"]) <= abs(r["heard"]) + 3.0
+        assert r["near"] is None or r["near"] != r["title"]
+    from app.core.calibration import CAL_STEPS as _CS
+    st8 = next(s_ for s_ in _CS if s_.key == "8k")
+    saved = dict(cal.trials.get("8k", {}))
+    cal.trials["8k"] = {1: -9.0, 2: -9.0, 3: -9.0}                 # 범위(-6) 넘게 필요 → '범위 끝에 막힘'
+    r8 = {r["key"]: r for r in cal.result_rows()}["8k"]
+    assert r8["need"] is not None and r8["need"] < r8["combined"] == st8.lo, r8
+    cal.trials["8k"] = saved
+    tbl = cal.result_table
+    assert tbl.rowCount() == 5
+    r10 = [r for r in range(5) if tbl.item(r, 0).text().startswith("고역 피크 10")][0]
+    assert "다시 함" in tbl.item(r10, 6).text() and tbl.item(r10, 4).text().startswith("±")
+    r6 = [r for r in range(5) if tbl.item(r, 0).text().startswith("고역 피크 6")][0]
+    assert "유지" in tbl.item(r6, 6).text() and "낮춤" in tbl.item(r6, 10).text(), [tbl.item(r6, c).text() for c in range(11)]
+    assert rows["10k"]["spread"] is not None and rows["10k"]["spread"] <= 1.0, rows["10k"]
+    # 기록은 state.ear_log 로 (프로필 저장) · 내보내기 주석 한 줄
+    log = st.ear_log
+    assert log["passes"] == 3 and log["review"]["3.5k"] == "drop" and set(log["trials"]["6k"]) == {"1", "2", "3"}
+    note = st.ear_note()
+    assert note.startswith("Personalization: ") and "6k -" in note and "3 passes" in note and "dropped: 3.5k" in note, note
+    apo = w.export_tab._apo_text().splitlines()
+    assert "# " + note in apo[:3], apo[:3]
+    assert "낮아진 곳" in cal.result_lb.text() and "6kHz" in cal.result_lb.text(), cal.result_lb.text()
+    print("  결과 비교:", cal.result_lb.text())
+    # 합치는 규칙: 2개는 2dB 넘게 다르면 방향이 다르면 0, 같으면 작은 쪽 / 3개는 혼자 튀는 한 번을 빼고
     saved_trials = dict(cal.trials["10k"])
     cal.trials["10k"] = {1: -1.0, 2: -4.0}
     assert cal.combined_x("10k") == (-1.0, True)
@@ -365,7 +463,14 @@ def main():
     assert cal.combined_x("10k") == (0.0, True)
     cal.trials["10k"] = {1: -2.0, 2: -3.0}
     assert cal.combined_x("10k") == (-2.5, False)
+    cal.trials["10k"] = {1: -1.0, 2: -4.0, 3: -1.5}
+    assert cal.combined_x("10k") == (-1.25, False) and cal.combine_detail("10k")["dropped"] == 2
+    cal.trials["10k"] = {1: 2.0, 2: -1.5, 3: -4.0}
+    assert cal.combined_x("10k") == (0.0, True)
+    cal.trials["10k"] = {1: -1.0, 2: -4.0, 3: -5.0}
+    assert cal.combined_x("10k") == (-4.5, False), "1바퀴가 혼자 튐"
     cal.trials["10k"] = saved_trials
+    st.apply_step(CAL_STEPS[row["3.5k"]], g35)                     # 폐기한 3.5k 는 아래 확인을 위해 되돌려 둠
     for k, xt in band_truth.items():
         stp = CAL_STEPS[row[k]]
         got = st.current_step_value(stp)
@@ -412,12 +517,18 @@ def main():
     cal.list.setCurrentRow(row["6k"]); cal._restart_selected()
     cal._pick("B")                                               # 기준이 더 큼 → 테스트 올림
     cal._undo(); assert cal.sc.rounds == 0
-    start6 = cal.sc.current
+    assert cal.sc.start == 0, "끝난 단계 다시 하기 = 1바퀴부터 (예측값에서 시작)"
+    assert sorted(t.x for t in cal.sc.tracks) == [-2.0, 2.0], "위·아래 두 계단"
     cal._pick("B")
-    v_now = cal.sc.current
+    sc6 = cal.sc
     cal.btn_confirm.click()
-    assert v_now == start6 + 3.0 and cal.trials["6k"][2] == v_now
+    assert sc6.done and cal.trials["6k"] == {1: sc6.result}, (sc6.result, cal.trials["6k"])
+    assert cal.between and cal.btn_end_now.text().startswith("1바퀴로 끝내기")
+    cal.btn_end_now.click()
     assert st.ear.gains["6k"] == st.band_gain(CAL_STEPS[row["6k"]], cal.combined_x("6k")[0], cal.ranges["6k"][:2])
+    assert cal.reviewing and "검수 1/1" in cal.title_lb.text(), "끝난 뒤 한 단계만 다시 하면 그 단계만 검수"
+    cal.btn_rev_ok.click()
+    assert not cal.reviewing and "완료" in cal.title_lb.text()
     cal.list.setCurrentRow(row["8k"])
     assert cal.sc is None and "완료" in cal.title_lb.text()
     assert w.pb._src_id.startswith("band:8k:"), w.pb._src_id     # 옛 A/B 합성 신호(hihat_open 등) 아님
@@ -426,8 +537,52 @@ def main():
         assert w.pb._src_id.startswith(f"band:{k}:"), w.pb._src_id
     cal.list.setCurrentRow(row["8k"])
     cal._restart_selected(); assert cal.sc is not None and CAL_STEPS[cal.idx].key == "8k"
-    cal._skip(); assert cal.sc is None
+    cal.btn_skip.click(); assert cal.sc is None
     assert cal.list.currentRow() == -1 or "완료" not in cal.title_lb.text()
+    # ---- 앞·뒤 순서 무작위: 버튼(앞/뒤)을 순서에 맞게 '테스트가 큼 / 기준이 큼'으로 ----
+    cal.list.setCurrentRow(row["6k"]); cal._restart_selected()
+    assert cal.sc is not None and cal._band_mode
+    assert cal.btn_pick_a.text() == "낮은 소리가 더 커요" and cal.btn_pick_b.text() == "높은 소리가 더 커요"
+    assert "앞" not in cal.round_lb.text() and "기준 1kHz" in cal.round_lb.text(), "순서는 안 보여줌"
+    orders = set()
+    for _ in range(16):
+        cal._round()
+        orders.add(cal._test_first)
+        assert w.pb._src_id.endswith(":t" if cal._test_first else ":r"), w.pb._src_id
+    assert orders == {True, False}, "순서는 매번 무작위"
+    sc = cal.sc
+    for tf, btn, want in ((True, cal.btn_pick_b, "high"), (False, cal.btn_pick_a, "low")):   # 순서와 상관없이 높낮이로
+        cal._test_first = tf                                      # B = 높은 소리(6k 테스트)가 큼 → 내림 / A = 낮은 소리(기준)가 큼 → 올림
+        tr, x0 = sc.active, sc.x
+        btn.click()
+        assert tr.history[-1] == (x0, want), tr.history
+    # 비교가 바뀌면 새 쌍은 끝쪽 쉼(0.4초)에서 시작 → 잠깐 쉬고 처음부터
+    from app.ui.tab_calibration import ROUND_LEAD_S
+    assert abs((w.engine.duration_sec - w.engine.position_sec) - ROUND_LEAD_S) < 0.01, w.engine.position_sec
+    cal._confirm()
+    cal.btn_end_now.click()
+    if cal.reviewing:
+        cal.btn_rev_ok.click()
+    assert not cal.reviewing and "catch" not in st.ear_log
+    # ---- 설정한 바퀴 뒤에도 갈린 단계는 그 단계만 한 바퀴 더 (최대 5바퀴) ----
+    cal.list.setCurrentRow(row["10k"]); cal._restart_selected()
+    for n, t10 in enumerate((-3.5, 1.0, 4.0), 1):                 # 바퀴마다 크게 다름 → 혼자 튄 한 번을 빼도 갈림
+        run_pass(dict(band_truth, **{"10k": t10}))
+        if n < 3:
+            cal.btn_next_pass.click()
+    assert cal.between and cal._extra_keys == {"10k"} and "갈린" in cal.title_lb.text(), cal.title_lb.text()
+    assert "4바퀴" in cal.btn_next_pass.text() and "10k만" in cal.btn_next_pass.text(), cal.btn_next_pass.text()
+    cal.btn_next_pass.click()
+    assert cal.pass_no == 4 and CAL_STEPS[cal.idx].key == "10k"
+    run_pass(dict(band_truth, **{"10k": 1.5}))
+    while cal.between:                                            # 아직 갈렸으면 5바퀴까지
+        assert cal.pass_no < 5
+        cal.btn_next_pass.click()
+        run_pass(dict(band_truth, **{"10k": 1.5}))
+    assert {1, 2, 3, 4} <= set(cal.trials["10k"]) and max(cal.trials["10k"]) <= 5, cal.trials["10k"]
+    if cal.reviewing:
+        cal.btn_rev_ok.click()
+    assert not cal.reviewing and not cal.between and cal._extra_keys is None
     cal.level_cb.setCurrentText("크게"); assert w.pb.listen_spl == 85.0
     # 스윕으로 피크 위치 조정 (가짜 타이머는 바로 끝남 → 표시 없음 = 위치 그대로)
     cal.btn_sweep.click()
@@ -443,8 +598,10 @@ def main():
     assert len(st.ear_notches) == 1 and 9000 < st.ear_notches[0] < 9600
     assert cal._st(row["8k"]).title == "고역 피크 8.6kHz"
     cal.list.setCurrentRow(row["8k"])
-    assert cal.sc is not None and w.pb._src_id.startswith("band:8k:")
-    cal._confirm()
+    assert cal.sc is not None and w.pb._src_id.startswith("band:8k:") and cal.pass_no == 1
+    cal._confirm()                                                 # 바로 확정 = 두 계단 가운데(0) → 바뀐 값 없음
+    cal.btn_end_now.click()
+    assert not cal.reviewing and cal.review_result.get("8k") == "auto", "0.5dB 안 바뀐 단계는 검수 없이 자동 유지"
     # AutoEQ 컷 되돌리기: 해당 없으면 목록에서 건너뜀, 옮긴 피크(8.6k) 옆에 AutoEQ 컷이 남으면 생김
     assert st.ear.fill is None and "해당 없음" in cal.list.item(row["fill"]).text()
     cal.list.setCurrentRow(row["fill"]); assert cal.sc is None, "해당 없으면 시작 안 함"
@@ -544,17 +701,50 @@ def main():
     assert w.pb._src_id == "sig:mix" and pt.stage == "bass"; pump(w)
     pt.src_cb.setCurrentIndex(0)
     assert w.pb._src_id == w.music.key
+    # 곡 재생바: 옮기면 A/B 둘 다 그 위치에서, A/B 를 바꿔도 위치 유지
+    dur = w.engine.duration_sec
+    assert dur > 1 and pt._seek_active()
+    pt.seek.slider.setValue(500)
+    assert abs(w.engine.position_sec - dur / 2) < 0.01, (w.engine.position_sec, dur)
+    pump(w)
+    pos = w.engine.position_sec
+    pt._listen(1)
+    assert w.engine.position_sec == pos, "A/B 전환은 위치 그대로"
+    # 구간 반복: 버튼 하나 (시작 → 끝 → 해제)
+    pt.seek.slider.setValue(200); a0 = w.engine.position_sec
+    pt.seek.loop_click(); assert "끝 찍기" in pt.seek.btn_loop.text()
+    pt.seek.slider.setValue(300); b0 = w.engine.position_sec
+    pt.seek.loop_click()
+    lp = w.engine.loop_sec
+    assert lp and abs(lp[0] - a0) < 0.01 and abs(lp[1] - b0) < 0.01 and "반복 중" in pt.seek.btn_loop.text()
+    for _ in range(int((b0 - a0) * 48000 / 512) + 50):            # 끝을 지나면 시작으로
+        w.engine.process(512)
+        assert a0 - 0.01 <= w.engine.position_sec < b0 + 0.01
+    pt._listen(0); assert w.engine.loop_sec == lp, "A/B 바꿔도 같은 구간"
+    pt.seek.loop_click(); assert w.engine.loop_sec is None and pt.seek.btn_loop.text() == "⟲ 구간 시작"
+    pt.seek.slider.setValue(400); pt.seek.loop_click(); pt.seek.slider.setValue(500); pt.seek.loop_click()
+    assert w.engine.loop_sec is not None
+    pt.seek.slider.setValue(100)                                   # 구간 밖으로 → 해제
+    assert w.engine.loop_sec is None
+    assert abs(w.engine.position_sec - dur / 10) < 0.01 and "/" in pt.seek.time_lb.text()
+    pt.src_cb.setCurrentIndex(1)                                   # 내장 신호면 재생바 꺼짐
+    assert not pt._seek_active(); pt.seek.refresh()
+    assert pt.seek.time_lb.text().startswith("—")
+    pt.src_cb.setCurrentIndex(0)
     assert pt.levels["bass"] == [2.0, 4.2, 5.6, 8.8] and pt.levels["treble"] == [-4.8, -3.4, -1.8, 0.0]
 
     def listener(want_b, want_t):
+        """단계마다 원하는 값에 가장 가까운 후보를 눌러 듣고 '이걸로' — 결정은 단계당 1번."""
         guard = 0
-        while pt.stage in ("bass", "treble") and guard < 20:
+        while pt.stage in ("bass", "treble") and guard < 5:
             guard += 1
-            want = want_b if pt.stage == "bass" else want_t
             lv = pt.levels[pt.stage]
-            va, vb = (pt._pref_for(pt.stage, v) for v in (pt.sc.value_a, pt.sc.value_b))
-            da, db = (abs(getattr(p, pt.stage) - want) for p in (va, vb))
-            pt.pick("same" if abs(da - db) < 1e-6 else ("A" if da < db else "B"))
+            want = want_b if pt.stage == "bass" else want_t
+            i = min(range(len(lv)), key=lambda k: abs(lv[k] - want))
+            pt.cand_btns[i].click()
+            assert pt.cur == i
+            pt.btn_choose.click()
+        assert guard == 2, "저음·고음 한 번씩"
         return pt.result
 
     n, _spec, p = listener(8.7, 0.2)                              # 저음 많이 · 고음 그대로 → C3
@@ -573,66 +763,60 @@ def main():
     assert (st.pref.bass, st.pref.treble) == (4.2, 0.0) and st.target.name == names[0] and st.fit is not None
     assert pt.refs[:2] == [names[2], names[0]] and "참고" in pt.result_lb.text(), (pt.refs, pt.result_lb.text())
     assert abs(st.pref_rel().bass - (4.2 - 5.6)) < 1e-9, "MoA 평균 기준 조정값으로"
-    # 되돌리기 / 확정
+    # 후보 버튼: 적게 → 많이 순서, 값은 안 보여줌. 바꿔도 곡 위치 그대로. 고음 단계에서 '이전 단계' = 저음 다시
     pt.start()
-    # 한 번 고른 걸로는 안 움직임 (순서 바꿔 확인)
-    first_pair = pt.sc.pair
-    pt.pick("A" if pt.sc.value_a > pt.sc.value_b else "B")        # 저음 많은 쪽(8.8) 한 번
-    assert pt.stage == "bass" and pt._pending is not None and pt.sc.pair == first_pair[::-1] and pt.sc.rounds == 0
-    assert pt.btn_undo.isEnabled()
-    pt.undo(); assert pt._pending is None and pt.sc.pair == first_pair and pt.sc.rounds == 0
-    # 첫 단계 = 평균 vs 위, 평균 vs 아래 둘 다 (순서 무작위). 확인 재생까지 두 번씩
-    def pick_twice(rule):
-        for _ in range(2):
-            a, b = pt.sc.value_a, pt.sc.value_b
-            pt.pick("A" if rule(a, b) == a else "B")
-    higher = lambda a, b: max(a, b)
-    avg_side = lambda a, b: a if a == pt.sc.start else b            # 평균(시작값) 쪽
-    # 첫 비교에서 엇갈리면 그쪽은 '차이 없음' → 다른 쪽은 평균이 좋음 → 평균과 '차이 없음' 쪽의 중간
-    side1 = 1 if max(pt.sc.value_a, pt.sc.value_b) > pt.sc.start else -1
-    pt.pick("A" if pt.sc.value_a > pt.sc.value_b else "B")
-    pt.pick("A" if pt.sc.value_a < pt.sc.value_b else "B")
-    assert pt.stage == "bass" and pt.sc.outcome == {side1: "same"}, "아직 반대쪽 비교가 남음"
-    pick_twice(avg_side)
-    assert pt.stage == "treble" and pt.chosen["bass"] == (7.2 if side1 > 0 else 4.9), (side1, pt.chosen)
-    # 둘 다 '차이 없음' → 평균 그대로 (예전엔 위쪽 중간 7.2 로 치우침)
-    pt.start()
-    for _ in range(2):
-        pt.pick("same")
-    assert pt.stage == "treble" and pt.chosen["bass"] == 5.6, pt.chosen
-    # 늘 많은 쪽이 좋음: 위는 이웃이 이기고 아래는 평균이 이김 → 위로 계속 → 8.8
-    pt.start()
-    guard = 0
-    while pt.stage == "bass" and guard < 10:
-        guard += 1
-        pick_twice(higher)
-    assert pt.chosen["bass"] == 8.8, pt.chosen
-    # 늘 적은 쪽이 좋음 → 아래로 계속 → 2.0
-    pt.start()
-    guard = 0
-    while pt.stage == "bass" and guard < 10:
-        guard += 1
-        pick_twice(lambda a, b: min(a, b))
-    assert pt.chosen["bass"] == 2.0, pt.chosen
-    pt.start()
-    pt.pick("A" if pt.sc.value_a == pt.sc.current else "B")       # 현재값을 고름 (순서는 무작위)
-    pt.undo(); assert pt.sc.rounds == 0 and pt._pending is None
-    pt.confirm(); assert pt.stage == "treble" and pt.chosen["bass"] == 5.6     # 안 고르고 확정 = 평균 값
-    pt.confirm(); assert pt.stage == "done" and pt.result[0] == names[0]
-    # 기준이 다른 타겟(5128 DF, 기본 틸트 -1)에서 시작하면 DF·틸트 0 기준으로 바꾸고 다시 보정
+    assert pt.stage == "bass" and pt.cur is not None and pt.btn_choose.isEnabled() and not pt.btn_undo.isEnabled()
+    assert [b.text() for b in pt.cand_btns[:4]] == ["1", "2", "3", "4"] and "적게" in pt.axis_lo.text()
+    assert "1/2" in pt.title_lb.text()
+    for _ in range(20):
+        w.engine.process(512)
+    pos = w.engine.position_sec
+    pt.cand_btns[0].click(); pt.cand_btns[3].click()
+    assert w.engine.position_sec == pos and pt.cand_btns[3].isChecked(), "후보를 바꿔도 위치 그대로"
+    pt.btn_choose.click()
+    assert pt.stage == "treble" and pt.chosen["bass"] == 8.8 and pt.btn_undo.isEnabled() and "밝게" in pt.axis_hi.text()
+    pt.btn_undo.click()
+    assert pt.stage == "bass" and "bass" not in pt.chosen
+    pt.cand_btns[0].click(); pt.btn_choose.click()
+    pt.cand_btns[2].click(); pt.btn_choose.click()
+    assert pt.stage == "done" and pt.chosen == {"bass": 2.0, "treble": -1.8}, pt.chosen
+    # 한쪽만 다시 (진행 목록의 단계 줄): 다른 쪽은 지금 값 그대로
+    keep_b = st.pref.bass
+    pt._on_list_row(1)
+    assert pt.stage == "treble" and pt.chosen == {"bass": round(keep_b, 2)} and "다시" in pt.title_lb.text()
+    assert not pt.btn_undo.isEnabled(), "한 단계만 할 땐 이전 단계 없음"
+    pt.cand_btns[3].click(); pt.btn_choose.click()
+    assert pt.stage == "done" and abs(st.pref.bass - keep_b) < 0.51 and pt.chosen["treble"] == 0.0
+    keep_t = st.pref.treble
+    pt._on_list_row(0)
+    assert pt.stage == "bass" and pt.chosen == {"treble": round(keep_t, 2)}
+    pt.cand_btns[1].click(); pt.btn_choose.click()
+    assert pt.stage == "done" and pt.chosen["bass"] == 4.2 and abs(st.pref.treble - keep_t) < 0.51
+    # 프리셋이 아닌 타겟(5128 DF, 틸트 -1): 타겟·틸트는 그대로, 하만 '그룹 차이'만 조정값으로
     dt.target_btns[[b.text() for b in dt.target_btns].index("5128 DF")].click()
-    assert not st.pref_ready()
+    tgt0, tilt0 = st.target.name, st.tilt
+    assert tilt0 == -1.0 and not st.target.is_moa
     pt.start()
-    assert st.pref_ready() and st.fit is not None and pt.stage == "bass"
-    pt.confirm(); pt.confirm()
-    assert pt.stage == "done"
+    assert st.target.name == tgt0 and st.tilt == tilt0 and pt.stage == "bass", "타겟·틸트 그대로"
+    base = st.pref_base
+    assert pt.levels["bass"] == [round(base.bass + v - 5.6, 2) for v in (2.0, 4.2, 5.6, 8.8)], pt.levels
+    assert pt.levels["treble"] == [round(base.treble + v + 1.8, 2) for v in (-4.8, -3.4, -1.8, 0.0)], pt.levels
+    pt.cand_btns[3].click(); pt.btn_choose.click()                 # 저음 그룹 최대 (+3.2)
+    pt.cand_btns[2].click(); pt.btn_choose.click()                 # 고음 평균 (0)
+    assert pt.stage == "done" and st.target.name == tgt0 and st.tilt == tilt0
+    assert abs(st.pref_rel().bass - 3.2) < 1e-6 and abs(st.pref_rel().treble) < 1e-6, st.pref_rel()
+    assert "타겟 대비" in pt.result_lb.text() and st.group_result and "하만 그룹 차이" in st.group_result
+    assert any("C3" in r or "C4" in r for r in pt.refs), pt.refs
+    pt._on_list_row(1)                                             # 한쪽만 다시: 저음 조정값 유지
+    pt.cand_btns[3].click(); pt.btn_choose.click()
+    assert abs(st.pref_rel().bass - 3.2) < 1e-6 and abs(st.pref_rel().treble - 1.8) < 1e-6
+    st.reset_pref()
+    dt.target_btns[0].click()                                      # MoA 평균으로 돌아가기
+    assert st.target.is_moa
 
     # 취향 초기화: 저음 많이(C3 쪽) 고른 뒤 → MoA 평균으로, 기기 보정·개인화는 그대로
     pt.start()
-    guard = 0
-    while pt.stage in ("bass", "treble") and guard < 20:
-        guard += 1
-        pick_twice(higher)
+    listener(8.8, -1.8)
     assert pt.stage == "done" and st.pref.bass > 6, st.pref
     fit_before, ear_before = st.fit, dict(st.ear.gains)
     st.ear.gains["6k"] = -1.0
@@ -648,10 +832,14 @@ def main():
     # 개인화 초기화: 개인화 값만 (취향은 그대로)
     st.set_pref_rel(bass=2.0)
     bass_now = st.pref.bass
+    log_before = dict(st.ear_log)
+    assert log_before
     cal.btn_reset_all.click()
     assert not st.ear.gains and st.pref.bass == bass_now, "개인화 초기화가 취향을 건드리면 안 됨"
+    assert st.ear_log == {} and not cal.trials, "개인화 초기화는 기록도 지움"
     st.set_pref_rel(bass=0.0)
     st.ear.gains.update(ear_before)
+    st.ear_log = log_before
     del fit_before
 
     # 다른 장비 → 5128 로 돌아오기
@@ -675,10 +863,38 @@ def main():
     ex = w.export_tab
     ex.btn_preview.click(); pump(w)
     assert w.pb.owner is ex and w.engine.playing and w.pb._src_id == w.music.key
+    assert ex._seek_active() and not pt._seek_active(), "재생바는 지금 틀고 있는 탭에서만"
+    ex.seek.slider.setValue(250)
+    assert abs(w.engine.position_sec - w.engine.duration_sec / 4) < 0.01
+    pos = w.engine.position_sec
     ex.layer_chks["pref"].setChecked(False)
     assert st.listen_layers["pref"] is False
     ex.layer_chks["pref"].setChecked(True)
     ex.chk_eq_off.setChecked(True); pump(w); ex.chk_eq_off.setChecked(False); pump(w)
+    assert w.engine.position_sec > pos, "층·EQ 끄기를 바꿔도 처음으로 안 돌아감"
+    # 가상 스피커: 미리 듣기 엔진에 좌우 섞기 단계 · 방 울림은 가상 스피커를 켜야 고를 수 있음
+    assert not ex.chk_room.isEnabled() and not w.engine.spatial_on
+    ex.chk_spatial.setChecked(True); pump(w)
+    assert st.spatial_on and w.engine.spatial_on and ex.chk_room.isEnabled()
+    assert "Copy: XL=R XR=L" in ex._apo_text()
+    ex.chk_room.setChecked(True); pump(w)
+    from app.core.spatial import RoomProcessor
+    assert st.spatial_room and isinstance(w.engine._spatial, RoomProcessor)
+    pump(w, 5)
+    assert np.all(np.isfinite(w.engine.process(512)))
+    on_db = w.pb.applied_db
+    from app.core.spatial import eq_preamp_db
+    assert abs(on_db - eq_preamp_db(st.all_filters(layers=st.listen_layers), st.spatial_model(), st.spatial_room_arg(), rates=(48000,))) < 1e-6, "EQ + 크로스피드·리버브를 합친 최대만큼 프리앰프"
+    assert ex.chk_spatial.text() == "HRTF 크로스피드" and ex.chk_room.text() == "리버브 추가"
+    ex.chk_eq_off.setChecked(True); pump(w)
+    assert not w.engine.spatial_on, "EQ 끄기 = 원음 (크로스피드도 끔)"
+    from app.core.mobile import loudness_offset_db
+    want = min(0.0, loudness_offset_db(st.all_filters(layers=st.listen_layers), on_db, st.channel_eq(layers=st.listen_layers)))
+    assert abs(w.pb.applied_db - want) < 1e-6 and w.pb.applied_db < 0, (w.pb.applied_db, want)
+    ex.chk_eq_off.setChecked(False); pump(w)
+    assert w.engine.spatial_on
+    ex.chk_spatial.setChecked(False); pump(w)
+    assert not st.spatial_on and not w.engine.spatial_on and "Copy:" not in ex._apo_text()
     # 틸트 + 저음 같이 쓰면 경고
     dt.target_btns[[b.text() for b in dt.target_btns].index("5128 DF")].click()
     st.set_pref_rel(bass=3.0); st.notify("pref_live")
@@ -687,7 +903,7 @@ def main():
     assert "두 번" not in dt.mode_lb.text()
     dt.target_btns[0].click()
     w._update_meter()
-    assert w.pb.applied_db <= 0 and "자동 프리앰프" in w.pre_lb.text()
+    assert w.pb.applied_db <= 0 and "프리앰프" in w.pre_lb.text()
     w.vol.setValue(0); pump(w, 20); w._update_meter()
     assert w.engine.clip_count == 0, "자동 프리앰프로 클리핑 없음"
     w.engine.clip_count = 3; w._update_meter()
@@ -705,7 +921,9 @@ def main():
     ex._save_profile()
     assert (PDIR / "테스트 IEM.json").exists() and w._current_path == str(PDIR / "테스트 IEM.json")
     QFD.next_save = str(TMP / "out.txt")
+    assert not w.nav.item(3).text().startswith("✓")
     ex._save_apo()
+    assert w.nav.item(3).text().startswith("✓") and w.steps_done()[1], "내보내기·개인화 완료 표시"
     txt = (TMP / "out.txt").read_text(encoding="utf-8")
     print("  " + "\n  ".join(txt.splitlines()[:6]) + "\n  ...")
     L, R = st.channel_eq()
@@ -716,11 +934,58 @@ def main():
     assert "balance not included" in (TMP / "geq.txt").read_text(encoding="utf-8")
     assert ex.selected_rates() == [48000] and "권장" in ex.rate_chks[48000].text()
     ex.rate_chks[44100].setChecked(True)
-    ex.save_conv_to(str(TMP), ex.selected_rates())
+    assert set(ex.rate_chks) == {44100, 48000, 96000}, "192k 이상은 뺌"
     import soundfile as _sf
+    QFD.next_save = str(TMP / "내 IR.wav")                          # 저장 창에서 이름을 정함 (여러 레이트면 이름_레이트)
+    ex._save_conv()
     for fs in (44100, 48000):
-        assert _sf.info(str(TMP / f"테스트 IEM_{fs}.wav")).samplerate == fs
+        assert _sf.info(str(TMP / f"내 IR_{fs}.wav")).samplerate == fs
     ex.rate_chks[44100].setChecked(False)
+    QFD.next_save = str(TMP / "하나만.wav")                         # 레이트 하나면 고른 이름 그대로
+    ex._save_conv()
+    assert _sf.info(str(TMP / "하나만.wav")).samplerate == 48000
+    QFD.next_save = ""                                             # 취소
+    ex._save_conv()
+    ex.save_conv_to(str(TMP), [48000])
+    assert (TMP / "테스트 IEM.wav").exists()
+    # 크로스피드: EqualizerAPO 는 4채널 true stereo 를 못 읽어서(1번 → L, 2번 → R) 입력 L·R 용 WAV 2개 + 거는 txt
+    from app.ui import common as _common
+    assert "저장했어요" in _common.last_toast
+    ex.chk_spatial.setChecked(True)                                # 크로스피드: 파일 3개라 폴더만 고름 (이름 = 프로필)
+    XD = TMP / "xf"; XD.mkdir(exist_ok=True)
+    QFD.getExistingDirectory = staticmethod(lambda *a: str(XD))
+    ex._save_conv()
+    assert "파일 3개" in _common.last_toast, _common.last_toast
+    # EqualizerAPO 는 txt 안 한글 파일 이름이 깨질 수 있어서 크로스피드 파일 이름은 ASCII 만 ("테스트 IEM" → "IEM")
+    for fn in ("IEM_fromL.wav", "IEM_fromR.wav", "IEM EqualizerAPO.txt"):
+        (XD / fn).replace(TMP / fn.replace("IEM", "XF"))
+    l, r = _sf.read(str(TMP / "XF_fromL.wav"))[0], _sf.read(str(TMP / "XF_fromR.wav"))[0]
+    assert l.shape[1] == 2 and r.shape[1] == 2
+    apo_xf = (TMP / "XF EqualizerAPO.txt").read_text(encoding="utf-8")
+    assert "Convolution: IEM_fromL.wav" in apo_xf and "Copy: L=XLL+XRL R=XLR+XRR" in apo_xf
+    # 좌우 대칭 (좌우 밸런스 없을 때): 왼쪽 입력→왼쪽 귀 = 오른쪽 입력→오른쪽 귀 (예전엔 R 에 반대쪽 경로가 걸려 임밸)
+    if st.channel_eq() is None:
+        assert np.allclose(l[:, 0], r[:, 1], atol=1e-6) and np.allclose(l[:, 1], r[:, 0], atol=1e-6)
+    assert st.to_profile().spatial == {"on": True, "room": True, "amount": 50}
+    # 리버브 양: 슬라이더(%) → 멈추면 한 번 다시 만듦 · 프로필에 저장
+    assert ex.room_sl.isVisible() and ex.room_lb.text() == "50%"
+    ex.room_sl.setValue(20); ex._apply_room_amount()
+    assert st.spatial_room_amount == 20 and st.spatial_room_arg() == 20 and ex.room_lb.text() == "20%"
+    from app.core.profile import Profile as _P0
+    assert _P0.from_dict(st.to_profile().to_dict()).spatial["amount"] == 20
+    ex.room_sl.setValue(50); ex._apply_room_amount()
+    # 리버브를 켜고 txt 저장·복사 → 리버브는 안 들어간다고 한 번 물어봄
+    QMB.log.clear()
+    QFD.next_save = str(TMP / "rv.txt")
+    ex._save_apo()
+    assert any(k == "question" and "리버브" in a[0] for k, a in QMB.log), QMB.log
+    assert "Copy: XL=R XR=L" in (TMP / "rv.txt").read_text(encoding="utf-8")
+    QMB.log.clear()
+    ex._copy_apo()
+    assert any(k == "question" for k, _ in QMB.log)
+    from app.core.profile import Profile as _P
+    assert _P.from_dict(st.to_profile().to_dict()).spatial["on"]
+    ex.chk_spatial.setChecked(False); ex.chk_room.setChecked(False)
     ex.layer_chks["balance"].setChecked(False); assert st.listen_layers["balance"] is False
     ex.layer_chks["balance"].setChecked(True)
 
@@ -760,6 +1025,8 @@ def main():
             st.autoeq.q_hi, dict(st.ear.fc), dict(st.balance), set(st.ear_uncertain),
             len(st.measurement_channels)) == saved, saved
     assert cal.bal_idx == 0 and cal.bal_slider.value() == 2 and "8.6" in cal.sweep_lb.text()
+    assert st.ear_log and cal.trials and cal.result_table.rowCount() >= 1, (st.ear_log, cal.trials)
+    assert cal.review_result == st.ear_log["review"]
     assert dt.q_hi.value() == 1.7
     assert st.fit is not None
 
