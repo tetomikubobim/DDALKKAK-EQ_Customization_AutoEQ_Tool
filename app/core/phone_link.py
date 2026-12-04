@@ -1,11 +1,11 @@
 """
-폰으로 보내기: 같은 와이파이에서 PC 가 잠깐 서버를 열고 폰이 받아 감 (QR 로 처음 한 번 페어링).
+폰으로 주고받기: 같은 와이파이에서 PC 가 잠깐 서버를 열고 폰이 받아 감 (QR 로 처음 한 번 페어링).
 
 - HTTP GET: /v1/info · /v1/bundle · /v1/ir/<rate>.wav — 토큰(Authorization: Bearer) 필요
 - HTTP POST /v1/upload: 폰에서 고친·만든 프리셋을 PC 로 (폰 프리셋 폴더에 JSON + EqualizerAPO txt 로 저장)
 - UDP 찾기: 폰이 PORT_DISCOVERY 로 'DDEQ_DISCOVER <pc_id>' 를 브로드캐스트 → 이 PC 면 'DDEQ_HERE <pc_id> <http 포트>'
   (페어링한 뒤엔 IP 가 바뀌어도 QR 없이 '다시 받기')
-- 서버는 '폰으로 보내기' 창이 열려 있을 때만 켬
+- 서버는 '폰으로 주고받기' 창이 열려 있을 때만 켬
 - pc_id·토큰은 앱 설정(settings.json)에 저장. '페어링 초기화'로 새로 만들면 예전에 페어링한 폰은 못 받음
 형식은 docs/mobile/protocol.md
 """
@@ -71,12 +71,6 @@ UPLOAD_FORMAT = "ddalkkak-phone-preset"
 UPLOAD_MAX_BYTES = 256 * 1024
 
 
-def phone_presets_dir():
-    d = paths.user_dir() / "phone_presets"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
-
-
 def _num(v, lo: float, hi: float) -> float:
     x = float(v)
     if not math.isfinite(x):
@@ -96,33 +90,99 @@ def _filters(raw) -> list:
     return out
 
 
+def profile_from_phone(data: dict, keep=None):
+    """
+    폰 프리셋 → PC 프로필. 만드는 법(recipe)이 있으면 측정·타겟·AutoEQ·취향·개인화까지 그대로 (PC 에서 이어서 고칠 수 있음),
+    없으면 폰의 최종 필터를 기기 보정 필터로. keep: 같은 이름의 기존 PC 프로필 (크로스피드·측정 파일 이름은 그대로 둠).
+    """
+    from .calibration import EarOffsets
+    from .filters import Biquad
+    from .profile import Profile
+    from .targets import Pref
+    name = str(data.get("name") or "폰 프리셋").strip()[:80] or "폰 프리셋"
+    bal = {str(k): _num(v, -12, 12) for k, v in (data.get("balance") or {}).items()}
+    r = data.get("recipe") if isinstance(data.get("recipe"), dict) else None
+    if r is not None and int(r.get("version", 0)) == 1:
+        t, m = r["target"], r.get("measurement") or {}
+        chans = [[float(v) for v in c] for c in (m.get("channels") or [])]
+        pick = int(m.get("pick", -1))
+        meas = chans[pick] if 0 <= pick < len(chans) else ([float(sum(v) / len(v)) for v in zip(*chans)] if chans else [])
+        ear = r.get("ear") or {}
+        p = Profile(
+            name=name, rig=str(t.get("rig", "5128")), kind=str(t.get("kind", "IEM")), tilt=float(r.get("tilt", 0.0)),
+            autoeq=dict(r.get("autoeq") or {}), target_name=str(t.get("name", "")),
+            measurement_source=str(m.get("source") or ""), measurement_db=meas,
+            measurement_channels_db=chans if len(chans) > 1 else [], meas_pick=pick if len(chans) > 1 else -1,
+            device_fit=[Biquad(f.get("type", "PK"), float(f["fc"]), float(f["gain"]), float(f["q"]), "기기 보정",
+                               bool(f.get("enabled", True))) for f in (r.get("device_fit") or [])],
+            pref=Pref.from_dict(r.get("pref") or {}), group_result=r.get("group_result"),
+            ear=EarOffsets.from_dict(ear.get("gains") or {}, ear.get("fc") or {}),
+            ear_uncertain=[str(k) for k in ear.get("uncertain") or []],
+            ear_notches=[float(x) for x in ear.get("notches") or []], ear_log=dict(ear.get("log") or {}),
+            target_points=[(float(f), float(g)) for f, g in r.get("points") or []],
+            target_points_pending=[(float(f), float(g)) for f, g in r.get("points") or []],
+            balance=bal)
+    else:
+        p = Profile(name=name, device_fit=_filters(data.get("filters")), balance=bal, measurement_source="폰에서 받음")
+    if keep is not None:
+        p.spatial = dict(keep.spatial)
+        if p.measurement_db and keep.measurement_db and not p.measurement_files:
+            p.measurement_files = list(keep.measurement_files)
+        if r is None:                                   # 필터만 왔으면 타겟·장비 종류는 PC 프로필 그대로
+            p.rig, p.kind, p.target_name = keep.rig, keep.kind, keep.target_name
+    return p
+
+
 def save_phone_preset(data: dict, overwrite: bool = False) -> tuple[str, bool]:
     """
-    폰이 보낸 프리셋 저장 → (저장한 이름, 덮어썼는지).
+    폰이 보낸 프리셋을 PC 프로필로 저장 (프로필 폴더 — PC 프로필 목록에 바로 보임) → (저장한 이름, 덮어썼는지).
     같은 이름이 있고 overwrite 가 아니면 FileExistsError (폰이 '덮어쓰기 / 새 프리셋으로'를 물어봄).
     """
-    from .balance import ChannelEQ
-    from .export import equalizer_apo_text
-    from .profile import safe_filename
+    from .profile import profile_path, save_profile, load_profile
     if data.get("format") != UPLOAD_FORMAT or int(data.get("version", 0)) != 1:
         raise ValueError("딸깍 EQ 폰 프리셋이 아니에요")
     name = str(data.get("name") or "폰 프리셋").strip()[:80] or "폰 프리셋"
-    flt = _filters(data.get("filters"))
-    chs = None
-    if isinstance(data.get("channels"), dict):
-        c = data["channels"]
-        chs = tuple(ChannelEQ(_num(c[k].get("preamp", 0), -30, 0), _filters(c[k].get("filters"))) for k in ("L", "R"))
-        if all(x.empty for x in chs):
-            chs = None
-    d = phone_presets_dir()
-    stem = safe_filename(name)
-    existed = (d / f"{stem}.json").exists()
+    path = profile_path(name)
+    existed = path.exists()
     if existed and not overwrite:
         raise FileExistsError(name)
-    keep = {k: data.get(k) for k in ("format", "version", "name", "source", "preamp", "filters", "channels", "balance", "sent")}
-    (d / f"{stem}.json").write_text(json.dumps(keep, ensure_ascii=False, indent=2), encoding="utf-8")
-    (d / f"{stem} ParametricEQ.txt").write_text(equalizer_apo_text(flt, name, channels=chs), encoding="utf-8")
+    keep = None
+    if existed:
+        try:
+            keep = load_profile(path)
+        except Exception:  # noqa: BLE001
+            keep = None
+    save_profile(profile_from_phone(data, keep))
     return name, existed
+
+
+def migrate_phone_presets() -> list[str]:
+    """예전 버전이 따로 두던 '폰에서 받은 프리셋' 폴더 → 프로필 폴더로 옮김 (한 번). 옮긴 이름들."""
+    from .profile import profile_path, save_profile
+    old = paths.user_dir() / "phone_presets"
+    if not old.is_dir():
+        return []
+    moved = []
+    for f in sorted(old.glob("*.json")):
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+            p = profile_from_phone(data)
+        except Exception:  # noqa: BLE001
+            continue
+        base, n = p.name, 2
+        while profile_path(p.name).exists():                  # 같은 이름의 PC 프로필은 그대로 두고 새 이름으로
+            p.name = f"{base} (폰 {n})" if n > 2 else f"{base} (폰)"
+            n += 1
+        save_profile(p)
+        moved.append(p.name)
+    dst, k = old.with_name("phone_presets_old"), 2
+    while dst.exists():                                       # 이미 있으면 phone_presets_old2 … (다시 옮기는 일 없게)
+        dst, k = old.with_name(f"phone_presets_old{k}"), k + 1
+    try:
+        old.rename(dst)                                       # 원본은 남겨 둠
+    except OSError:
+        pass
+    return moved
 
 
 class PhoneLink:

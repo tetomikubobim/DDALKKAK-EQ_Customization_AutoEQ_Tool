@@ -1,4 +1,4 @@
-"""폰으로 보내기: 묶음 형식 · 서버(토큰·경로) · UDP 찾기. 실행: python tests/test_mobile.py"""
+"""폰으로 주고받기: 묶음 형식 · 서버(토큰·경로) · UDP 찾기. 실행: python tests/test_mobile.py"""
 import json
 import os
 import socket
@@ -83,6 +83,15 @@ def test_recipe_from_state():
     assert [(f.kind, f.fc, f.gain, f.q) for f in got] == [(f.kind, f.fc, f.gain, f.q) for f in want]
     assert np.allclose(r["target"]["curve"], st.base_curve, atol=1e-4)
     assert r["df"] is not None and r["ear"]["off"] is False
+    # 폰 → PC: recipe 가 오면 PC 프로필로 그대로 (불러오면 같은 최종 필터, 개인화·측정까지)
+    from app.core.phone_link import profile_from_phone
+    pp = profile_from_phone({"format": "ddalkkak-phone-preset", "version": 1, "name": "레시피 (폰)", "filters": [],
+                             "balance": {"1k": 0.5}, "recipe": r})
+    st2 = AppState()
+    st2.apply_profile(pp)
+    got2 = st2.all_filters()
+    assert [(f.kind, round(f.fc, 2), round(f.gain, 2), round(f.q, 3)) for f in got2] ==         [(f.kind, round(f.fc, 2), round(f.gain, 2), round(f.q, 3)) for f in want]
+    assert st2.ear.gains == st.ear.gains and st2.balance == {"1k": 0.5} and len(st2.measurement_channels) == 2
 
 
 def test_loudness_offset():
@@ -163,10 +172,25 @@ def test_upload_phone_preset():
         assert _post(link.port, "/v1/upload", link.token, preset)[0] == 409, "같은 이름은 물어봄"
         code, body = _post(link.port, "/v1/upload?overwrite=1", link.token, preset)
         assert code == 200 and body["overwritten"]
-        txt = (pl.phone_presets_dir() / "IE200 (폰 수정) ParametricEQ.txt").read_text(encoding="utf-8")
-        assert "Filter 1: ON PK Fc 3000 Hz Gain -3" in txt and "Channel: L" in txt
-        assert "XX" not in txt
-        assert link.events[-1][2] == "upload:IE200 (폰 수정)"
+        # 따로 폴더 없이 PC 프로필 폴더에 프로필로 (목록에 바로 보임)
+        from app.core.profile import list_profiles, load_profile, profile_path, save_profile
+        from app.core import paths as _paths
+        assert profile_path("IE200 (폰 수정)") in list_profiles()
+        p = load_profile(profile_path("IE200 (폰 수정)"))
+        assert [(f.kind, f.fc, f.gain) for f in p.device_fit] == [("PK", 3000.0, -3.0)], "이상한 필터는 버림"
+        # 덮어쓰기: PC 쪽 크로스피드 설정은 그대로, 필터만 왔으면 타겟도 그대로
+        p.spatial = {"on": True, "room": False, "amount": 40}; p.target_name = "Harman 2025 MoA Average"
+        save_profile(p)
+        assert _post(link.port, "/v1/upload?overwrite=1", link.token, preset)[0] == 200
+        p = load_profile(profile_path("IE200 (폰 수정)"))
+        assert p.spatial["on"] and p.target_name == "Harman 2025 MoA Average"
+        assert link.events[-1][2].startswith("upload:")
+        # 예전 '폰에서 받은 프리셋' 폴더 → 프로필 폴더로 한 번 옮김 (같은 이름이 있으면 새 이름)
+        old = _paths.user_dir() / "phone_presets"
+        old.mkdir(exist_ok=True)
+        (old / "IE200 (폰 수정).json").write_text(json.dumps(preset, ensure_ascii=False), encoding="utf-8")
+        assert pl.migrate_phone_presets() == ["IE200 (폰 수정) (폰)"]
+        assert not old.exists() and (_paths.user_dir() / "phone_presets_old").is_dir() and pl.migrate_phone_presets() == []
     finally:
         link.stop()
 

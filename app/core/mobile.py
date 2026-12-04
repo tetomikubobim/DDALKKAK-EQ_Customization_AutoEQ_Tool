@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import io
+from pathlib import Path
 
 import numpy as np
 
@@ -150,7 +151,7 @@ def recipe_from_state(st) -> dict | None:
         "target": {"rig": st.rig, "kind": st.kind, "name": t.name, "is_df": bool(t.is_df), "is_moa": bool(t.is_moa),
                    "preset": {"bass": t.preset[0], "treble": t.preset[1], "mid": t.preset[2]}, "curve": _r5(st.base_curve)},
         "measurement": {"channels": [_r5(c) for c in chans], "pick": int(st.meas_pick if st.measurement_channels else -1),
-                        "source": st.measurement_source or ""},
+                        "source": st.measurement_source or " · ".join(Path(f).name for f in (st.measurement_files or []))},
         "tilt": float(st.tilt),
         "points": [[float(f), float(g)] for f, g in st.applied_points],
         "autoeq": st.autoeq.to_dict(),

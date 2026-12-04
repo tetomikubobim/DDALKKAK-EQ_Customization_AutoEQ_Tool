@@ -341,6 +341,8 @@ def main():
     row = {c.key: i for i, c in enumerate(CAL_STEPS)}
     assert w.nav.item(0).text().startswith("✓") and not w.nav.item(1).text().startswith("✓"), "사이드바 완료 표시"
     assert cal.btn_begin.isEnabled() and cal.btn_begin.text() == "▶ 개인화 시작", cal.btn_begin.text()
+    assert cal.passes == 1, "기본 1바퀴 (흔들린 단계만 한 번 더)"
+    cal.pass_sb.setValue(3)                                        # 여러 바퀴 흐름 확인 (설정으로 늘릴 수 있음)
     cal.btn_begin.click()                                          # 가운데 시작 버튼 = 1단계부터
     assert cal.idx == 0 and not cal.btn_begin.isEnabled()
     assert cal.sc is not None and cal._band_mode
@@ -354,10 +356,10 @@ def main():
         cal._pick("A" if dx > 0.4 else ("B" if dx < -0.4 else "same"))
     assert any(x[0] == "info" and x[1][0] == "착용 확인" for x in QMB.log), "처음 시작할 때 착용 주의"
     assert cal.between and "다시 착용" in cal.title_lb.text(), cal.title_lb.text()
-    assert cal.passes == 3 and "2바퀴 시작" in cal.btn_next_pass.text(), "기본 3바퀴"
+    assert cal.passes == 3 and "2바퀴 시작" in cal.btn_next_pass.text(), "3바퀴 설정"
     from app.core import ui_prefs as _up
-    cal.pass_sb.setValue(5); assert _up.get("cal_passes") == 5 and cal.passes == 5, "바퀴 수 설정은 기억"
-    cal.pass_sb.setValue(3); assert _up.get("cal_passes") == 3
+    cal.pass_sb.setValue(5); assert _up.get("cal_passes_v2") == 5 and cal.passes == 5, "바퀴 수 설정은 기억"
+    cal.pass_sb.setValue(3); assert _up.get("cal_passes_v2") == 3
     assert cal.btn_end_now.text().startswith("1바퀴로 끝내기")
 
     def run_pass(truth):
@@ -583,16 +585,62 @@ def main():
     if cal.reviewing:
         cal.btn_rev_ok.click()
     assert not cal.reviewing and not cal.between and cal._extra_keys is None
+    # ---- 기본 1바퀴: 한 바퀴 안에서 대답이 흔들린 단계만 한 번 더 → 검수에서 0.5dB 씩 다듬기 ----
+    cal.pass_sb.setValue(1)
+    cal.list.setCurrentRow(row["10k"]); cal._restart_selected()
+    guard = 0
+    while cal.sc is not None and guard < 60:                      # 위 계단엔 +2, 아래 계단엔 -2 처럼 답함 → 흔들림
+        guard += 1
+        dx = cal.sc.x - (-1.0 if cal.sc.cur == 0 else -5.0)
+        cal._pick("A" if dx > 0.4 else ("B" if dx < -0.4 else "same"))
+    assert cal.between and cal._extra_keys == {"10k"} and "2바퀴" in cal.btn_next_pass.text(), cal.btn_next_pass.text()
+    cal.btn_next_pass.click()
+    run_pass(dict(band_truth, **{"10k": -3.0}))                    # 이번엔 안 흔들림 → 검수로
+    assert not cal.between and cal.reviewing and "검수 1/1" in cal.title_lb.text(), (cal.review_result, cal.trials["10k"], cal._baseline, st.ear.gains.get("10k"))
+    assert cal.btn_rev_up.isVisible() and cal.btn_rev_down.isVisible()
+    g0 = st.ear.gains["10k"]
+    cal.btn_rev_up.click()
+    assert abs(st.ear.gains["10k"] - (g0 + 0.5)) < 1e-9 and w.pb._src_id.startswith("band:10k:"), st.ear.gains["10k"]
+    for _ in range(10):
+        cal.btn_rev_up.click()
+    assert st.ear.gains["10k"] <= g0 + 3.0 + 1e-9, "맞춘 값 +3dB 까지만"
+    for _ in range(4):
+        cal.btn_rev_down.click()
+    g1 = st.ear.gains["10k"]
+    assert abs(g1 - round(g1 * 2) / 2) < 1e-9, "0.5dB 단위"
+    cal.btn_rev_ok.click()
+    assert not cal.reviewing and st.ear.gains["10k"] == g1 and cal.review_result["10k"] == "keep"
+    # 단계 목록에서 끝난 단계 고르기 → '다시' 옆 ±0.5dB 로 바로 다듬기 (단계 범위 안)
+    cal.list.setCurrentRow(row["6k"]); cal.list.setCurrentRow(row["10k"])
+    assert cal.btn_adj_up.isVisible() and cal.btn_adj_down.isVisible() and cal.btn_restart.isVisible()
+    st.ear_uncertain.add("10k")
+    cal.btn_adj_down.click()
+    assert abs(st.ear.gains["10k"] - (g1 - 0.5)) < 1e-9 and "10k" not in st.ear_uncertain
+    assert w.pb._src_id.startswith("band:10k:") and cal.list.currentRow() == row["10k"] and cal.btn_adj_up.isVisible()
+    st10 = cal._st(row["10k"])
+    for _ in range(30):
+        cal.btn_adj_down.click()
+    assert st.ear.gains["10k"] >= st10.lo - 1e-9, "단계 범위 아래로는 안 감"
+    cal.btn_adj_up.click()
     cal.level_cb.setCurrentText("크게"); assert w.pb.listen_spl == 85.0
-    # 스윕으로 피크 위치 조정 (가짜 타이머는 바로 끝남 → 표시 없음 = 위치 그대로)
-    cal.btn_sweep.click()
-    assert w.pb._src_id.startswith("sweep:") and not st.ear.fc
-    g8 = st.ear.gains["8k"]
+    # 톤 제너레이터: 슬라이더로 직접 움직이며 튀는 곳·꺼지는 곳 표시 → 적용
     from app.core import sweep as _sw
-    lag = 2 ** (_sw._RATE * _sw.REACTION_S)                        # 올라가는 중이라 늦게 눌러 조금 높게 찍힘
-    cal.apply_sweep([("peak", 1, 8600 * lag), ("peak", 2, 8650 * lag), ("peak", 3, 8550 * lag),
-                     ("peak", 2, 11000 * lag),                     # 한 번만 누른 곳 → 버림
-                     ("notch", 1, 9600), ("notch", 3, 9500)])
+    assert not cal.btn_peak.isEnabled() and not cal.btn_sweep_apply.isEnabled(), "톤을 켜야 표시"
+    cal.btn_sweep.click()
+    assert w.pb._src_id.startswith("tone:") and cal._tone is not None and w.engine._tone is cal._tone and not st.ear.fc
+    assert cal.btn_sweep.text().startswith("■")
+    g8 = st.ear.gains["8k"]
+    cal.tone_slider.setValue(_sw.freq_to_slider(8600.0))
+    assert abs(cal._tone.freq / 8600.0 - 1) < 0.002 and "8.60 kHz" in cal.tone_lb.text(), cal.tone_lb.text()
+    cal.btn_peak.click()
+    cal.btn_tone_up.click(); cal.btn_tone_down.click()             # ◀ ▶ 로 미세 조정
+    cal.btn_peak.click()                                           # 같은 곳 근처 두 번 → 하나로
+    cal.tone_slider.setValue(_sw.freq_to_slider(11000.0)); cal.btn_peak.click()
+    cal.btn_mark_undo.click()                                      # 잘못 눌렀음 → 지움
+    cal.tone_slider.setValue(_sw.freq_to_slider(9550.0)); cal.btn_notch.click()
+    assert [k for k, _ in cal._marks] == ["peak", "peak", "notch"] and "튐" in cal.marks_lb.text()
+    cal.btn_sweep_apply.click()
+    assert cal._tone is None and not cal._sweep_on and cal._marks == []
     assert st.ear.fc == {"8k": 8600.0}, st.ear.fc
     assert "8k" not in st.ear.gains and "6k" in st.ear.gains, "옮긴 단계만 값 지움"
     assert len(st.ear_notches) == 1 and 9000 < st.ear_notches[0] < 9600

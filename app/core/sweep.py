@@ -1,14 +1,14 @@
 """
-공진 위치 찾기: 사인 스윕 4k → 13k 를 3번.
+공진 위치 찾기: 톤 제너레이터 (4k ~ 13k 사인, 사용자가 슬라이더로 직접 움직이며 찾음).
 
-- 스윕 음량은 '평균적인 귀라면 1kHz 기준과 같은 크기로 들리게' 주파수마다 미리 맞춤
+- 톤 음량은 '평균적인 귀라면 1kHz 기준과 같은 크기로 들리게' 주파수마다 미리 맞춤
   (개인화 크기 비교와 같은 계산: 지금 EQ 를 거친 5128 응답 - DF → ISO 226).
-  그래서 평균 귀에는 고르게 들리고, 튀는 곳 = 내 귀의 공진.
+  그래서 평균 귀에는 어디서나 같은 크기, 갑자기 커지는 곳 = 내 귀의 공진, 갑자기 작아지는 곳 = 골.
+- 슬라이더를 움직이면 주파수가 끊김 없이(위상 이어서) 부드럽게 따라감 (GLIDE_S). 정확히 맞출 땐 ◀ ▶ 로 FINE_OCT 씩.
+- 시간에 따라 저절로 올라가는 스윕과 달리 반응 지연·회차 투표가 필요 없음: 사용자가 멈춰서 직접 확인하고 표시.
+  같은 곳 근처(MERGE_OCT)에 여러 번 표시하면 하나로 묶음 (위치 = 기하 평균).
 - 대역: 4k~13k. 위치를 옮길 단계(6k·8k·10k)가 이 안에 있고, 그 아래(2~4k)는 기준 오차가 커서 거짓 표시가 늘어남.
   10k 단계가 12~13k 공진까지 따라갈 수 있게 13k 까지. 그 위 초고역은 셸프로 러프하게.
-- 같은 방향(올라가기)으로 3번 → 누른 위치에서 반응 지연(0.3초 ≈ 0.03옥타브)을 빼고,
-  3번 중 2번 이상 같은 곳(±0.15옥타브)을 누른 것만 진짜로 봄 (우발적인 한 번은 버림). 위치 = 중앙값.
-  (예전: 올라갔다 내려오기를 한 번 → 반응 지연은 짝지어 상쇄했지만 방향이 바뀌어 헷갈렸음)
 - 찾은 피크는 가까운 기존 단계(6k·8k·10k)의 중심을 옮기는 데만 씀 → 단계 수는 그대로.
 - 노치(꺼지는 곳)는 표시만. IEM 8~10k 골은 삽입 깊이에 따라 움직여서 올려 채우면 위험.
 """
@@ -18,94 +18,85 @@ import numpy as np
 
 SR = 48000
 SWEEP_LO, SWEEP_HI = 4000.0, 13000.0
-SWEEP_RATE = 0.11             # 옥타브/초 → 한 번 약 15.5초
-SWEEP_S = round(float(np.log2(SWEEP_HI / SWEEP_LO)) / SWEEP_RATE, 1)
-PASSES = 3                    # 몇 번 틀지
-VOTE_MIN = 2                  # 몇 번 이상 같은 곳을 눌러야 인정할지
-GAP_S, TAIL_S, FADE_S = 1.5, 0.5, 0.05
-REACTION_S = 0.3              # 반응 지연 보정 (들은 뒤 누르기까지)
+FINE_OCT = 1 / 48             # ◀ ▶ 한 번 (약 1.5%)
+GLIDE_S = 0.05                # 슬라이더를 따라가는 시간 상수 (끊김·지퍼 소리 없이)
+FADE_S = 0.05                 # 켤 때 키우는 시간
+SLIDER_N = 1000               # 슬라이더 칸 수 (로그 간격)
 MERGE_OCT = 0.15              # 이만큼 안의 표시는 같은 곳
 MAX_MOVE_OCT = 0.4            # 단계 중심을 옮길 수 있는 최대 거리 (6k → 4.5~7.9k)
 MIN_SPACING_OCT = 0.2         # 옮긴 뒤 단계끼리 최소 간격 (기본 8k~10k 가 0.32옥타브)
 
 _OCT = float(np.log2(SWEEP_HI / SWEEP_LO))
-_RATE = _OCT / SWEEP_S        # 옥타브/초
 
 
-def total_s() -> float:
-    return PASSES * SWEEP_S + (PASSES - 1) * GAP_S + TAIL_S
+def clamp_freq(f: float) -> float:
+    return float(min(max(f, SWEEP_LO), SWEEP_HI))
 
 
-def freq_at(t: float) -> tuple[int, float] | None:
-    """재생 시각(초) → (회차 1~PASSES, 주파수). 쉬는 구간이면 None."""
-    if t < 0:
-        return None
-    period = SWEEP_S + GAP_S
-    k = int(t // period)
-    if k >= PASSES:
-        return None
-    t1 = t - k * period
-    if t1 >= SWEEP_S:
-        return None
-    return k + 1, SWEEP_LO * 2 ** (_RATE * t1)
+def slider_to_freq(v: int) -> float:
+    """슬라이더 칸(0~SLIDER_N) → 주파수 (로그 간격)."""
+    return clamp_freq(SWEEP_LO * 2 ** (_OCT * v / SLIDER_N))
 
 
-def pass_at(t: float) -> int:
-    """재생 시각 → 지금 몇 회차인지 (쉬는 구간이면 다음 회차, 끝나면 PASSES)."""
-    return min(int(max(t, 0) // (SWEEP_S + GAP_S)) + 1, PASSES)
+def freq_to_slider(f: float) -> int:
+    return int(round(np.log2(clamp_freq(f) / SWEEP_LO) / _OCT * SLIDER_N))
 
 
-def sweep_signal(level_db_fn, sr: int = SR) -> np.ndarray:
+def step_freq(f: float, n: int) -> float:
+    """◀ ▶: FINE_OCT 씩 n 번."""
+    return clamp_freq(f * 2 ** (FINE_OCT * n))
+
+
+class Tone:
     """
+    끊김 없이 주파수를 바꿀 수 있는 사인 (스테레오 float32 블록을 내줌). set_freq 는 다른 스레드에서 불러도 됨.
     level_db_fn(f: ndarray) -> 그 주파수 사인의 디지털 RMS(dB).
-    반환: [올라가기][쉼] × PASSES (마지막은 짧은 꼬리) 스테레오 float32.
     """
-    n = int(sr * SWEEP_S)
-    t = np.arange(n) / sr
-    k = _RATE * np.log(2)                                   # f = f0·e^(kt)
-    f_up = SWEEP_LO * np.exp(k * t)
-    up = np.sin(2 * np.pi * SWEEP_LO * (np.exp(k * t) - 1) / k)
-    fs = np.geomspace(SWEEP_LO, SWEEP_HI, 80)
-    lv = np.asarray(level_db_fn(fs), float)
-    amp = np.sqrt(2) * 10 ** (np.interp(np.log(f_up), np.log(fs), lv) / 20)
-    m = int(sr * FADE_S)
-    ramp = 0.5 - 0.5 * np.cos(np.linspace(0, np.pi, m))
-    s = up * amp
-    s[:m] *= ramp
-    s[-m:] *= ramp[::-1]
-    gap = np.zeros(int(sr * GAP_S))
-    parts = []
-    for i in range(PASSES):
-        parts.append(s)
-        parts.append(gap if i < PASSES - 1 else np.zeros(int(sr * TAIL_S)))
-    x = np.concatenate(parts).astype(np.float32)
-    return np.stack([x, x], axis=1)
+
+    def __init__(self, level_db_fn, f: float = 6000.0, sr: int = SR):
+        self.sr = sr
+        self._grid = np.log(np.geomspace(SWEEP_LO, SWEEP_HI, 120))
+        self._lv = np.asarray(level_db_fn(np.exp(self._grid)), float)
+        self._f = clamp_freq(f)
+        self._target = float(np.log(self._f))
+        self._lf = self._target
+        self._phase = 0.0
+        self._g = 0.0                                   # 켤 때 0 → 1
+        self._a = 1.0 - np.exp(-1.0 / (GLIDE_S * sr))
+        self._ga = 1.0 / max(1, int(FADE_S * sr))
+
+    @property
+    def freq(self) -> float:
+        """사용자가 고른 주파수 (따라가는 중이어도 목표 값)."""
+        return self._f
+
+    def set_freq(self, f: float):
+        self._f = clamp_freq(f)
+        self._target = float(np.log(self._f))
+
+    def render(self, n: int) -> np.ndarray:
+        tgt = self._target
+        k = np.arange(1, n + 1)
+        lf = tgt + (self._lf - tgt) * (1 - self._a) ** k       # 로그 주파수가 목표로 지수적으로 다가감
+        self._lf = float(lf[-1])
+        ph = self._phase + np.cumsum(2 * np.pi * np.exp(lf) / self.sr)
+        self._phase = float(ph[-1] % (2 * np.pi))
+        g = np.minimum(self._g + k * self._ga, 1.0)
+        self._g = float(g[-1])
+        amp = np.sqrt(2) * 10 ** (np.interp(lf, self._grid, self._lv) / 20) * g
+        y = (np.sin(ph) * amp).astype(np.float32)
+        return np.stack([y, y], axis=1)
 
 
-def estimate(marks: list[tuple[int, float]]) -> list[float]:
-    """
-    누른 위치들(회차, 주파수) → 공진 위치 목록 (낮은 순).
-    반응 지연을 빼고(올라가는 중이라 늦게 누를수록 높게 찍힘), MERGE_OCT 안끼리 묶어서
-    서로 다른 회차 VOTE_MIN 번 이상인 묶음만. 위치 = 회차별 값의 중앙값.
-    """
-    lag = 2 ** (_RATE * REACTION_S)
-    pts = sorted((f / lag, p) for p, f in marks)
-    groups: list[list[tuple[float, int]]] = []
-    for f, p in pts:
-        if groups and np.log2(f / groups[-1][-1][0]) <= MERGE_OCT:
-            groups[-1].append((f, p))
+def merge(freqs: list[float]) -> list[float]:
+    """표시한 주파수들 → 공진 위치 목록 (낮은 순). MERGE_OCT 안끼리 하나로 (기하 평균)."""
+    groups: list[list[float]] = []
+    for f in sorted(float(f) for f in freqs):
+        if groups and np.log2(f / groups[-1][-1]) <= MERGE_OCT:
+            groups[-1].append(f)
         else:
-            groups.append([(f, p)])
-    out = []
-    for g in groups:
-        per_pass: dict[int, list[float]] = {}
-        for f, p in g:
-            per_pass.setdefault(p, []).append(f)
-        if len(per_pass) < VOTE_MIN:
-            continue
-        vals = [float(np.exp(np.mean(np.log(v)))) for v in per_pass.values()]   # 한 회차에 여러 번 눌렀으면 평균
-        out.append(float(np.exp(np.median(np.log(vals)))))
-    return out
+            groups.append([f])
+    return [float(np.exp(np.mean(np.log(g)))) for g in groups]
 
 
 def assign(found: list[float], steps: list[tuple[str, float]]) -> dict[str, float]:

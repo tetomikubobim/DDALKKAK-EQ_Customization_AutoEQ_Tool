@@ -133,7 +133,7 @@ class ExportTab(QWidget):
         sc = Card("저장", help_text=(
             "EqualizerAPO: 저장한 txt를 EqualizerAPO\\config 폴더에 넣고 Configuration Editor에서 "
             "'Include'로 불러오거나, config.txt 내용을 이걸로 바꾸면 돼요. Peace에서도 'Load'로 불러올 수 있어요.\n\n"
-            "컨볼루션 WAV: PEQ 를 못 읽는 재생기용 (폰은 '📱 폰으로 보내기'로 우리 앱이 컨볼루션까지 바로 받아요). "
+            "컨볼루션 WAV: PEQ 를 못 읽는 재생기용 (폰은 '📱 폰으로 주고받기'로 우리 앱이 컨볼루션까지 바로 받아요). "
             "HRTF 크로스피드를 켜면 폴더를 고르면 레이트마다 WAV 2개(입력 L 용 · R 용) + EqualizerAPO txt 가 생겨요 — "
             "EqualizerAPO 에선 WAV 를 직접 부르지 말고 그 txt 를 Include 하세요 (WAV 는 같은 폴더에). "
             "txt 와 같은 소리이고 좌우 밸런스·프리앰프까지 들어가요. 재생 샘플레이트와 같은 파일을 쓰세요 "
@@ -149,7 +149,7 @@ class ExportTab(QWidget):
         role(self.btn_apo, "primary")
         self.btn_geq = QPushButton("GraphicEQ txt 저장…")
         self.btn_copy = QPushButton("클립보드에 복사")
-        self.btn_phone = QPushButton("📱 폰으로 보내기…")
+        self.btn_phone = QPushButton("📱 폰으로 주고받기…")
         self.btn_phone.setToolTip("같은 와이파이의 폰 앱으로 지금 보정값(PEQ·좌우 밸런스·그래프·컨볼루션 IR)을 보내요. QR 로 처음 한 번 페어링.")
         bg = QGridLayout()
         bg.setSpacing(theme.SP2)
@@ -445,7 +445,7 @@ class ExportTab(QWidget):
 
     def _send_phone(self):
         if not self.state.all_filters() and not self.state.balance:
-            QMessageBox.information(self, "폰으로 보내기", "보낼 보정값이 없어요. 기기 보정 탭에서 먼저 AutoEQ 를 해 주세요.")
+            QMessageBox.information(self, "폰으로 주고받기", "보낼 보정값이 없어요. 기기 보정 탭에서 먼저 AutoEQ 를 해 주세요.")
             return
         from .phone_dialog import PhoneDialog
         dlg = PhoneDialog(self, self.state)

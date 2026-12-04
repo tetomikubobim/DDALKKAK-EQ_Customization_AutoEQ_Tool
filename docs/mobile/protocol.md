@@ -24,7 +24,7 @@ PC 쪽 구현: `app/core/mobile.py`(묶음) · `app/core/phone_link.py`(서버) 
 ## 2. 연동
 
 ### 2.1 QR (처음 한 번)
-PC 내보내기 탭 → '📱 폰으로 보내기…' 창의 QR:
+PC 내보내기 탭 → '📱 폰으로 주고받기…' 창의 QR:
 ```
 ddeq://pair?v=1&id=<pc_id>&t=<token>&p=<port>&h=<ip1>,<ip2>&n=<pc_name>
 ```
@@ -33,7 +33,7 @@ ddeq://pair?v=1&id=<pc_id>&t=<token>&p=<port>&h=<ip1>,<ip2>&n=<pc_name>
 - 앱은 `{id, token, name, 마지막 ip, 마지막 port}` 를 저장 (= 페어링)
 
 ### 2.2 다시 받기 (QR 없이)
-PC 에서 '폰으로 보내기' 창이 열려 있으면:
+PC 에서 '폰으로 주고받기' 창이 열려 있으면:
 1. 마지막 ip:port 로 `/v1/info` 시도
 2. 실패하면 UDP 브로드캐스트 `255.255.255.255:47810` 로 `DDEQ_DISCOVER <pc_id>` (ASCII)
 3. 그 PC 가 `DDEQ_HERE <pc_id> <port>` 로 답함 → 보낸 주소가 PC IP
@@ -53,7 +53,7 @@ PC 에서 '페어링 초기화'를 하면 id·토큰이 바뀌어서 예전 페�
 
 폰 프리셋 JSON: `{format:"ddalkkak-phone-preset", version:1, name, source:{pc_id, pc_profile}|null, preamp,
 filters:[{type,fc,gain,q,enabled}], channels:{L:{preamp,filters}, R:{...}}|null, balance:{1k:..}|null, sent}`.
-PC 는 `<사용자 폴더>/phone_presets/<이름>.json` 과 `<이름> ParametricEQ.txt`(EqualizerAPO, 프리앰프는 PC 규칙으로 다시 계산)로 저장.
+PC 는 PC 프로필로 저장 (`<사용자 폴더>/profiles/<이름>.json` — 프로필 목록에 바로 보임). 프리셋에 `recipe`(§3.1 과 같은 모양)가 있으면 측정·타겟·AutoEQ·취향·개인화까지 그대로 옮기고, 없으면 `filters` 를 기기 보정 필터로. 덮어쓸 때 PC 쪽 크로스피드 설정은 그대로 둠. (예전 버전의 `phone_presets/` 폴더는 처음 실행 때 프로필 폴더로 옮김)
 PC 프로필(측정·AutoEQ·개인화 단계)은 건드리지 않음 — 폰 값은 단계가 합쳐진 최종 필터라 되돌려 나눌 수 없어서.
 
 - 서버는 창이 열려 있을 때만 켜지고, 묶음은 창을 연 시점의 보정값 (PC 에서 고치면 창을 다시 열기)

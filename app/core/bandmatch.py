@@ -380,3 +380,13 @@ class PairedBandStaircase:
     def result(self) -> float:
         v = (self.tracks[0].result + self.tracks[1].result) / 2
         return round(v * 2) / 2
+
+    SHAKY_DB = 2.0        # 위·아래에서 출발한 두 계단 결과가 이만큼 넘게 다르면 '흔들림' (한 바퀴 안에서 대답이 오락가락)
+
+    @property
+    def shaky(self) -> bool:
+        """한 바퀴 안에서 대답이 흔들렸는지: 두 계단이 각자 끝났는데 결과가 SHAKY_DB 넘게 다름.
+        '여기서 확정'으로 끝냈으면 사용자가 확신한 거라 아님."""
+        if self._forced_done or any(i < 0 for i in self.order) or not all(t.done for t in self.tracks):
+            return False
+        return abs(self.tracks[0].result - self.tracks[1].result) > self.SHAKY_DB + 1e-9

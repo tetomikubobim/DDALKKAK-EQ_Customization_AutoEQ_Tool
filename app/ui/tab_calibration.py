@@ -2,15 +2,17 @@
 2단계: 개인화 — 내 귀가 더미(5128)와 다른 부분만 (취향은 3단계 탭)
 
 - 착용 주의 + 씰 확인: 60Hz 노이즈 좌우 쏠림(한쪽 누설) + 60Hz vs 500Hz 거친 크기 비교(양쪽 누설). 경고만, EQ 에는 안 넣음
-- 공진 위치 찾기 (선택): 4k → 13k 사인 스윕 3번(core/sweep.py, 한 번 약 15.5초, 3번 중 2번 이상 같은 곳만) → 6k·8k·10k 단계 중심을 내 공진 위치로 옮김 (단계 수는 그대로)
+- 공진 위치 찾기 (선택): 톤 제너레이터(core/sweep.py, 4k~13k 사인) — 슬라이더로 직접 움직이며 튀는 곳·꺼지는 곳을 표시
+  → 6k·8k·10k 단계 중심을 내 공진 위치로 옮김 (단계 수는 그대로)
   · 옮겨 간 뒤 원래 측정 피크 자리에 AutoEQ 컷이 남으면(내 귀엔 피크가 없는데 깎음 → 딥) 'AutoEQ 컷 되돌리기' 단계가 생김:
     같은 크기 비교로, 올리기만·최대 컷 크기까지 (calibration.fill_candidate). 해당 없으면 목록에서 건너뜀
 - 이어 게인 3.5k · 6k·8k·10k 피크 · 초고역(러프): 대역 노이즈 크기 비교 (bandmatch.py) — 타겟대로 내 귀에 들리게 맞춤
-  · 여러 바퀴 (기본 3바퀴, 1~5 설정 — 다음 실행 때도 기억): 한 바퀴 돈 뒤 다시 착용하고 한 번 더, 두 번째부터는 앞 바퀴 결과 근처(위·아래 2dB)에서 출발 → 비교가 적게 듦. 결과 = 평균.
+  · 기본 1바퀴 (1~5 설정 — 다음 실행 때도 기억). 한 바퀴 안에서 위·아래 두 계단 결과가 2dB 넘게 다르면(흔들림) 그 단계만
+    다시 착용하고 한 번 더 (갈리면 3바퀴까지). 바퀴를 늘리면 모든 단계를 다시 하고, 두 번째부터는 앞 바퀴 결과 근처(위·아래 2dB)에서 출발. 결과 = 평균.
     3바퀴면 혼자 튀는 한 번(중앙값에서 가장 먼 것)을 빼고 나머지 둘이 2dB 안이면 그 둘의 평균.
     그래도 2dB 넘게 다르면 '불확실': 방향이 다르면 0, 같은 방향이면 작은 쪽. 초고역은 러프하게(2dB 간격, 1dB 단위)
   · 바퀴를 다 돌면 검수: 단계마다 값이 적용된 비교 소리(앞·뒤가 같은 크기면 잘 맞음)를 하나씩 들려주고
-    '비슷해요 — 유지' / '폐기'(이번에 맞추기 전 값으로) / '이 단계 다시 하기'(그 단계만 1바퀴부터 → 새 값으로 다시 검수)
+    −/+ 0.5dB 로 다듬기(맞춘 값 ±3dB 안, 바뀐 소리로 다시 들려줌) / '비슷해요 — 유지' / '폐기'(이번에 맞추기 전 값으로) / '이 단계 다시 하기'(그 단계만 1바퀴부터 → 새 값으로 다시 검수)
     / '이전 검수 다시 하기'(직전 단계의 유지·폐기 결정을 취소하고 그 단계 검수로)
   · 끝나면 결과 비교표: 바퀴별 값 · 바퀴 편차 · 검수 결과 · 이전 값 → 최종 적용 값 · 그 대역 실제 소리 변화(dB).
     기록은 프로필에 저장 (state.ear_log) — 불러오면 표를 다시 보여줌
@@ -50,8 +52,11 @@ PASS2_STARTS = (-3.0, -2.0, 2.0, 3.0)   # 2바퀴부터 앞 결과가 없을 때
 # 1바퀴 값을 그대로 들려주고 '비슷해요'로 넘기는 방식은 베끼기 쉬워서 안 씀 (두 계단이 양쪽에서 다시 찾음)
 PASS2_START_LIM = 7.0
 PASS_MIN, PASS_MAX = 1, 5      # 바퀴 수 설정 범위
-DEFAULT_PASSES = 3
-PASSES_PREF = "cal_passes"     # settings.json 에 기억
+DEFAULT_PASSES = 1             # 한 바퀴 + 흔들린 단계만 한 번 더 (바퀴를 늘리면 귀가 지쳐서 뒤 바퀴 값이 오히려 덜 믿을 만함)
+PASSES_PREF = "cal_passes_v2"  # settings.json 에 기억 (v2: 기본이 3 → 1 바퀴로 바뀌어서 예전 값은 안 씀)
+EXTRA_PASSES = 2               # 흔들리거나 갈린 단계만 더 하는 건 설정 바퀴 + 이만큼까지 (1바퀴면 3바퀴: 혼자 튄 한 번을 뺄 수 있음)
+REVIEW_STEP_DB = 0.5           # 검수에서 게인 조절 단위
+REVIEW_RANGE_DB = 3.0          # 검수에서 맞춘 값 ±이만큼까지만 (손으로 맞추다 한쪽으로 쏠리지 않게)
 SUMMARY_MIN_DB = 0.3           # 결과 요약에 넣는 최소 변화
 REVIEW_LABEL = {"keep": "✔ 유지", "drop": "✖ 폐기", "redo": "⟳ 다시 함", "auto": "✔ 자동 유지"}
 # 초고역(8k 기준 vs 12.5k): 5kHz 위는 음높이 구분이 잘 안 돼서 '낮은/높은 소리'로 묻기 어려움 → 순서 고정(기준이 앞)하고
@@ -60,13 +65,14 @@ FIXED_ORDER_KEYS = {"air"}
 LEVEL_UP_DB = {"air": 6.0}
 NEAR_NOTE_DB = 1.0             # 결과표: 이웃 단계가 이만큼 넘게 번졌으면 '(○○ 영향)' 표시
 ROUND_LEAD_S = 0.4             # 크기 비교가 바뀔 때 새 쌍 앞에 두는 쉼 (초) — 쌍 끝의 쉼(0.85초) 안에서 시작
+STEP_SHORT = {"air": "초고역", "fill": "컷 되돌리기"}   # 안내 글에 쓰는 짧은 이름 (나머지는 키 그대로: 6k·8k …)
 AUTO_KEEP_DB = 0.5             # 검수 생략: 이번에 바뀐 값이 이보다 작으면 들어도 구분이 어려워서 자동 유지
 SEAL_FC, SEAL_REF, SEAL_DBFS = 60.0, 500.0, -42.0   # 저음은 같은 크기로 들리려면 디지털 레벨이 커서 기준을 낮게
 
 SWEEP_SKIP_NOTE = "건너뛰어도 돼요 — 안 하면 6k·8k·10k 고정 위치로 그대로 맞춰요."
-SWEEP_INTRO = (f"{sweep.SWEEP_LO / 1000:g}k → {sweep.SWEEP_HI / 1000:g}k 사인파를 {sweep.PASSES}번 틀어요 "
-               f"(약 {sweep.total_s():.0f}초). 평균 귀라면 고르게 들리게 맞춰 둔 소리예요. 갑자기 커지거나 쏘는 순간 '튀어요'. "
-               f"{sweep.PASSES}번 중 {sweep.VOTE_MIN}번 이상 같은 곳을 누른 것만 써서, "
+SWEEP_INTRO = (f"'톤 켜기' 뒤 슬라이더를 {sweep.SWEEP_LO / 1000:g}k ~ {sweep.SWEEP_HI / 1000:g}k 로 천천히 움직여요. "
+               "평균 귀라면 어디서나 같은 크기로 들리게 맞춘 소리예요. 갑자기 커지거나 쏘는 곳에서 멈추고 ◀ ▶ 로 "
+               "가장 센 자리를 맞춘 뒤 '여기 튀어요'(Space), 확 작아지는 곳은 '여기 꺼져요'(N). 다 표시하면 '적용' → "
                "찾은 곳으로 6k·8k·10k 피크 단계가 옮겨가요 (단계 수는 그대로).")
 
 FIT_NOTE = {
@@ -105,6 +111,8 @@ class CalibrationTab(QWidget):
         self._review_hist: list[tuple] = []       # 검수 결정 기록 ('이전 검수 다시 하기'로 되돌림)
         self._last_before: dict[str, float] = {}  # 끝난 개인화의 '이전 값' (결과 비교표용, 프로필 기록에서도 옴)
         self._touched: set[str] = set()           # 이번 개인화에서 크기 비교를 끝낸 단계 (검수 대상)
+        self._shaky: set[str] = set()             # 마지막 바퀴에서 대답이 흔들린 단계 (한 번 더 할 후보)
+        self._review_center: dict[str, float] = {}   # 검수 조절 기준 (맞춘 값)
         self.idx = -1
         self.slots: tuple[int, int] | None = None
         self._warned = False
@@ -132,11 +140,11 @@ class CalibrationTab(QWidget):
                 "내 귀가 측정 더미와 다른 고역(이어 게인 3.5k·6k·8k·10k·초고역)과 좌우 밸런스만 맞춰요. "
                 "저음·고음 양 같은 취향은 '3. 취향' 탭에서 해요.\n"
                 "마음에 들면 언제든 '여기서 확정'. 단계마다 고정 범위(이어 게인 -6~+3, 피크 -6~+3, 초고역 -4~+4)와 "
-                "여러 바퀴 평균(기본 3바퀴)·고역 합계 제한·이웃 단계 차이 6dB 제한으로 지켜요.\n"
+                "흔들린 단계 한 번 더(기본 1바퀴, 검수에서 0.5dB 씩 다듬기)·고역 합계 제한·이웃 단계 차이 6dB 제한으로 지켜요.\n"
                 "정확도를 위해: 기준(낮은 소리)·테스트(높은 소리) 순서를 매번 섞고(먼저 들은 쪽이 달리 들리는 경향 상쇄), 위·아래 두 방향에서 "
                 "번갈아 좁혀 가요. 가끔 똑같은 소리 두 개를 내서 집중·착용 상태도 확인해요. "
-                "설정한 바퀴가 끝났는데 결과가 2dB 넘게 갈린 단계는 그 단계만 한 바퀴 더 해요 (최대 5바퀴).\n"
-                "스윕 중 Space = 튀어요 / N = 꺼져요")))
+                "한 바퀴 안에서 대답이 흔들렸거나 바퀴마다 2dB 넘게 갈린 단계는 그 단계만 한 바퀴 더 해요 (3바퀴까지).\n"
+                "톤 켜진 동안 ←/→ = 미세 조정 · Space = 여기 튀어요 / N = 여기 꺼져요")))
         self.fit_lb = callout("")                 # 착용 주의 — 꼭 읽어야 해서 화면에 그대로
         self.fit_lb.setVisible(False)
         lay.addWidget(self.fit_lb)
@@ -161,16 +169,45 @@ class CalibrationTab(QWidget):
         top.addWidget(seal, 2)
 
         sw = Card("② 피크 위치 찾기 (선택)", subtitle=SWEEP_SKIP_NOTE)
-        self.btn_sweep = QPushButton("스윕 시작")
-        self.btn_peak = QPushButton("튀어요 (Space)")
-        self.btn_notch = QPushButton("꺼져요 (N)")
+        self.btn_sweep = QPushButton("톤 켜기")
+        self.tone_lb = QLabel("")
+        self.tone_lb.setMinimumWidth(72)
+        self.btn_tone_down = QPushButton("◀")
+        self.btn_tone_up = QPushButton("▶")
+        for b, w in ((self.btn_tone_down, "낮게"), (self.btn_tone_up, "높게")):
+            b.setToolTip(f"주파수를 조금 {w} (←/→ 키)")
+            b.setFixedWidth(40)
+        self.tone_slider = QSlider(Qt.Orientation.Horizontal)
+        self.tone_slider.setRange(0, sweep.SLIDER_N)
+        self.tone_slider.setValue(sweep.freq_to_slider(6000.0))
+        self.tone_slider.setMinimumWidth(160)
+        self.tone_slider.setToolTip("천천히 움직이며 갑자기 커지거나 작아지는 곳을 찾아요")
+        tr = QHBoxLayout()
+        tr.setSpacing(theme.SP1 + 2)
+        for w_ in (self.btn_sweep, self.btn_tone_down):
+            tr.addWidget(w_)
+        tr.addWidget(self.tone_slider, 1)
+        tr.addWidget(self.btn_tone_up)
+        tr.addWidget(self.tone_lb)
+        sw.body.addLayout(tr)
+        self.btn_peak = QPushButton("여기 튀어요 (Space)")
+        self.btn_notch = QPushButton("여기 꺼져요 (N)")
+        self.btn_mark_undo = QPushButton("↶ 표시 지우기")
+        self.btn_mark_undo.setToolTip("마지막으로 표시한 곳을 지워요.")
+        self.btn_sweep_apply = QPushButton("적용")
+        self.btn_sweep_apply.setToolTip("표시한 튀는 곳으로 6k·8k·10k 단계를 옮겨요 (옮긴 단계는 값을 지우고 다시 맞춰요).")
         self.btn_sweep_reset = QPushButton("초기화")
         self.btn_sweep_reset.setToolTip("찾은 피크 위치를 지우고 6k·8k·10k 고정 위치로 돌아가요.")
         for b in (self.btn_peak, self.btn_notch):
             role(b, "soft")
-        role(self.btn_sweep_reset, "ghost")
-        sw.body.addLayout(button_row(self.btn_sweep, self.btn_peak, self.btn_notch, None, self.btn_sweep_reset,
-                                     spacing=theme.SP1 + 2))
+        role(self.btn_sweep_apply, "primary")
+        for b in (self.btn_mark_undo, self.btn_sweep_reset):
+            role(b, "ghost")
+        sw.body.addLayout(button_row(self.btn_peak, self.btn_notch, self.btn_mark_undo, None, self.btn_sweep_apply,
+                                     self.btn_sweep_reset, spacing=theme.SP1 + 2))
+        self.marks_lb = muted_label("")
+        self.marks_lb.setWordWrap(True)
+        sw.body.addWidget(self.marks_lb)
         self.sweep_lb = hint(SWEEP_INTRO)
         sw.body.addWidget(self.sweep_lb)
         sw.body.addStretch(1)
@@ -246,8 +283,9 @@ class CalibrationTab(QWidget):
             saved = DEFAULT_PASSES
         self.pass_sb.setValue(min(max(saved, PASS_MIN), PASS_MAX))
         self.pass_sb.valueChanged.connect(lambda v: ui_prefs.put(PASSES_PREF, int(v)))
-        self.pass_sb.setToolTip("기본 3바퀴. 크기 비교는 한 번만 하면 흔들려요. 바퀴마다 다시 착용하고 같은 단계를 또 해서 평균을 써요. "
-                                "3바퀴면 혼자 튀는 한 번은 빼고, 그래도 많이 다르면 방향이 다를 땐 안 건드리고 같을 땐 작은 쪽만 적용해요.")
+        self.pass_sb.setToolTip("기본 1바퀴. 한 바퀴 안에서 대답이 흔들린 단계(위·아래에서 찾은 값이 2dB 넘게 다름)만 "
+                                "다시 착용하고 한 번 더 해요. 마지막 검수에서 0.5dB 씩 직접 다듬을 수 있어요.\n"
+                                "바퀴를 늘리면 모든 단계를 여러 번 해서 평균을 써요 (3바퀴면 혼자 튀는 한 번은 빼요).")
         og.addWidget(self.pass_sb, 1, 1)
         og.setColumnStretch(1, 1)
         steps.body.addLayout(og)
@@ -341,11 +379,24 @@ class CalibrationTab(QWidget):
         self.btn_rev_back.setToolTip("바로 앞 단계에서 고른 '유지'·'폐기'를 취소하고 그 단계 검수로 돌아가요.\n"
                                      "폐기했던 값도 원래대로 돌아와요. 측정은 다시 하지 않아요 "
                                      "(측정부터 다시 하려면 '⟳ 이 단계 다시 하기').")
+        self.btn_rev_down = QPushButton(f"− {REVIEW_STEP_DB:g}dB")
+        self.btn_rev_up = QPushButton(f"+ {REVIEW_STEP_DB:g}dB")
+        for b, w in ((self.btn_rev_down, "낮추고"), (self.btn_rev_up, "올리고")):
+            b.setToolTip(f"이 단계 게인을 {REVIEW_STEP_DB:g}dB {w} 바뀐 소리로 다시 들려줘요 "
+                         f"(맞춘 값 ±{REVIEW_RANGE_DB:g}dB 안). 다 맞추면 '유지'.")
+        self.btn_rev_down.clicked.connect(lambda: self._review_adjust(-REVIEW_STEP_DB))
+        self.btn_rev_up.clicked.connect(lambda: self._review_adjust(REVIEW_STEP_DB))
         self.btn_rev_replay = QPushButton("▶ 다시 듣기")
         self.btn_rev_replay.setToolTip("지금 단계의 값이 들어간 비교 소리를 처음부터 다시 틀어요.")
         self.btn_restart = QPushButton("⟳ 이 단계 다시 하기")
         self.btn_restart.setToolTip("비교 중이면 이 단계를 처음부터, 끝난 단계면 1바퀴부터 다시 해요.")
-        self.review_btns = (self.btn_rev_ok, self.btn_rev_drop, self.btn_rev_redo, self.btn_rev_back, self.btn_rev_replay)
+        self.btn_adj_down = QPushButton(f"−{REVIEW_STEP_DB:g} dB")
+        self.btn_adj_up = QPushButton(f"+{REVIEW_STEP_DB:g} dB")
+        for b in (self.btn_adj_down, self.btn_adj_up):
+            b.setToolTip(f"끝난 단계 값을 {REVIEW_STEP_DB:g}dB 씩 직접 다듬어요 (단계 범위 안). 바뀐 소리로 바로 다시 들려줘요.")
+        self.adj_btns = (self.btn_adj_down, self.btn_adj_up)
+        self.review_btns = (self.btn_rev_down, self.btn_rev_up, self.btn_rev_ok, self.btn_rev_drop, self.btn_rev_redo,
+                            self.btn_rev_back, self.btn_rev_replay)
         self.round_btns = (self.btn_a, self.btn_b, self.btn_pick_a, self.btn_pick_b, self.btn_same, self.btn_confirm,
                            self.btn_skip, self.btn_undo)
         self.pass_btns = (self.btn_next_pass, self.btn_end_now)
@@ -353,8 +404,10 @@ class CalibrationTab(QWidget):
             role(b, "primary")
         for b in (self.btn_skip, self.btn_undo, self.btn_end_now, self.btn_rev_back, self.btn_rev_replay, self.btn_restart):
             role(b, "ghost")
+        for b in self.adj_btns:
+            role(b, "soft")
         role(self.btn_rev_drop, "danger")
-        for b in self.round_btns + self.pass_btns + self.review_btns + (self.btn_restart,):
+        for b in self.round_btns + self.pass_btns + self.review_btns + (self.btn_restart,) + self.adj_btns:
             b.setMinimumHeight(38)
             act.addWidget(b)
         act.addStretch(1)
@@ -387,12 +440,8 @@ class CalibrationTab(QWidget):
         self._flash_timer.setSingleShot(True)
         self._flash_timer.setInterval(1800)
         self._flash_timer.timeout.connect(lambda: self.flash_lb.setText(""))
-        self._sweep_timer = QTimer(self)
-        self._sweep_timer.setSingleShot(True)
-        self._sweep_timer.timeout.connect(self._sweep_done)
-        self._sweep_tick_timer = QTimer(self)               # 몇 회차인지 안내
-        self._sweep_tick_timer.timeout.connect(self._sweep_tick)
-        self._sweep_pass_shown = 0
+        self._tone = None                                   # 공진 찾기 톤 (켜져 있을 때만)
+        self._marks: list[tuple[str, float]] = []           # (peak|notch, 주파수)
 
         self.list.currentRowChanged.connect(self._on_list_row)
         self.level_cb.currentTextChanged.connect(self._on_level)
@@ -401,7 +450,12 @@ class CalibrationTab(QWidget):
         self.btn_sweep.clicked.connect(self._sweep_start)
         self.btn_peak.clicked.connect(lambda: self._sweep_mark("peak"))
         self.btn_notch.clicked.connect(lambda: self._sweep_mark("notch"))
+        self.btn_mark_undo.clicked.connect(self._mark_undo)
+        self.btn_sweep_apply.clicked.connect(self._sweep_apply)
         self.btn_sweep_reset.clicked.connect(self._sweep_reset)
+        self.tone_slider.valueChanged.connect(self._tone_slider_moved)
+        self.btn_tone_down.clicked.connect(lambda: self._tone_step(-1))
+        self.btn_tone_up.clicked.connect(lambda: self._tone_step(+1))
         self.btn_bal_reset.clicked.connect(self._bal_reset)
         self.btn_bal_prev.clicked.connect(lambda: self._bal_move(-1))
         self.btn_bal_next.clicked.connect(lambda: self._bal_move(+1))
@@ -410,6 +464,8 @@ class CalibrationTab(QWidget):
         self.bal_mode_cb.currentIndexChanged.connect(self._bal_mode_changed)
         self.btn_undo.clicked.connect(self._undo)
         self.btn_restart.clicked.connect(self._restart_selected)
+        self.btn_adj_down.clicked.connect(lambda: self._adjust_done(-REVIEW_STEP_DB))
+        self.btn_adj_up.clicked.connect(lambda: self._adjust_done(REVIEW_STEP_DB))
         self.btn_reset_all.clicked.connect(lambda: self._reset_all())
         self.btn_next_pass.clicked.connect(self._start_next_pass)
         self.btn_end_now.clicked.connect(self._end_now)
@@ -431,6 +487,8 @@ class CalibrationTab(QWidget):
         QShortcut(QKeySequence("Ctrl+Z"), self, activated=self._undo)
         self.sc_peak = QShortcut(QKeySequence("Space"), self, activated=lambda: self._sweep_mark("peak"))
         self.sc_notch = QShortcut(QKeySequence("N"), self, activated=lambda: self._sweep_mark("notch"))
+        self.sc_tone_down = QShortcut(QKeySequence("Left"), self, activated=lambda: self._tone_step(-1))
+        self.sc_tone_up = QShortcut(QKeySequence("Right"), self, activated=lambda: self._tone_step(+1))
 
         state.subscribe(self._on_state)
         self.pb.listeners.append(self._on_owner)
@@ -565,9 +623,7 @@ class CalibrationTab(QWidget):
             self._show_pass_buttons(False)
             self._select_row(-1)              # 같은 줄을 다시 눌러도 시작되게
             if self._sweep_on:
-                self._sweep_timer.stop()
-                self._sweep_on = False
-                self._set_sweep_ui(False)
+                self._tone_off()
             if busy:
                 if self.pb.owner is self:
                     self.pb.stop()
@@ -624,10 +680,8 @@ class CalibrationTab(QWidget):
             if self.sc is None:
                 self._set_round_ui(False)
             if self._sweep_on:
-                self._sweep_timer.stop()
-                self._sweep_on = False
-                self._set_sweep_ui(False)
-                self.sweep_lb.setText("스윕이 멈췄어요. 다시 하려면 '스윕 시작'.")
+                self._tone_off(stop=False)
+                self.sweep_lb.setText("톤이 멈췄어요. 표시한 곳은 그대로예요 — 이어서 하려면 '톤 켜기'.")
             self._bal_key = None
 
     def _on_level(self, text: str):
@@ -691,6 +745,7 @@ class CalibrationTab(QWidget):
             self._baseline = dict(self.state.ear.gains)
             self.review_result.clear()
             self._touched = set()
+            self._shaky = set()
         self.result_box.setVisible(False)
         if fresh or st.key not in self.stairs:
             lo, hi, by_bounds = self.state.step_range(st)
@@ -931,6 +986,8 @@ class CalibrationTab(QWidget):
         self._touched.add(st.key)
         if st.band:
             self.trials.setdefault(st.key, {})[self.pass_no] = sc.result
+            # 한 바퀴 안에서 대답이 흔들렸으면 기억 → 바퀴 끝에 이 단계만 한 번 더
+            (self._shaky.add if getattr(sc, "shaky", False) else self._shaky.discard)(st.key)
             value = self._gain_from_trials(st)
         else:
             value = sc.result
@@ -972,7 +1029,7 @@ class CalibrationTab(QWidget):
         self._select_row(-1)                  # 끝난 단계를 눌러 다시 들어 볼 수 있게
         did = [k for k in self._touched if self.pass_no in self.trials.get(k, {})]
         need_more = self.pass_no < self.passes and bool(did)
-        split = self._split_keys(did) if not need_more and self.pass_no < PASS_MAX else []
+        split = self._split_keys(did) if not need_more and self.pass_no < min(PASS_MAX, self.passes + EXTRA_PASSES) else []
         what = "팁을 뺐다가 다시 끼워" if self.state.kind == "IEM" else "헤드폰을 벗었다가 다시 써"
         if need_more:
             self.between = True
@@ -988,10 +1045,10 @@ class CalibrationTab(QWidget):
             # 설정한 바퀴는 다 했는데 결과가 갈린 단계 → 그 단계만 한 바퀴 더 (착용 차이가 큰 6k·8k 등)
             self.between = True
             self._extra_keys = set(split)
-            names = "·".join("초고역" if s_.key == "air" else s_.key for s_ in CAL_STEPS if s_.key in split)
+            names = "·".join(STEP_SHORT.get(s_.key, s_.key) for s_ in CAL_STEPS if s_.key in split)
             nxt = self.pass_no + 1
             self.title_lb.setText(f"{self.pass_no}바퀴 끝 — 결과가 갈린 단계가 있어요 ({names})")
-            self.hint_lb.setText(f"바퀴마다 2dB 넘게 달라서 이 단계만 한 바퀴 더 해요 (최대 {PASS_MAX}바퀴). {what} 주세요. "
+            self.hint_lb.setText(f"대답이 흔들렸거나 바퀴마다 2dB 넘게 달라서 이 단계만 한 바퀴 더 해요. {what} 주세요. "
                                  "끝내면 지금 결과로 정해요 (방향이 다르면 0, 같으면 작은 쪽).")
             self.btn_next_pass.setText(f"▶ {nxt}바퀴 — {names}만 (다시 착용했어요)")
             self.btn_end_now.setText("여기까지로 끝내기 (검수로)")
@@ -1001,8 +1058,9 @@ class CalibrationTab(QWidget):
         self._fill_list()
 
     def _split_keys(self, keys) -> list[str]:
-        """바퀴 결과가 갈린(불확실) 단계."""
-        return [k for k in keys if len(self.trials.get(k, {})) >= 2 and self.combine_detail(k)["unc"]]
+        """한 번 더 할 단계: 바퀴 결과가 갈렸거나(불확실), 한 바퀴만 했는데 그 안에서 대답이 흔들림."""
+        return [k for k in keys if (len(self.trials.get(k, {})) >= 2 and self.combine_detail(k)["unc"])
+                or (len(self.trials.get(k, {})) == 1 and k in self._shaky)]
 
     def _passes_done(self):
         """바퀴를 다 돎 (또는 '여기까지로 끝내기'): 검수로. 검수에서 다시 한 거면 그 단계 검수로 돌아감."""
@@ -1036,6 +1094,7 @@ class CalibrationTab(QWidget):
         self._show_results()
         self._baseline = None                       # 다음에 시작하면 그때 값이 새 '이전 값'
         self._touched = set()
+        self._shaky = set()
         self._only_key = None
         self.pass_no = 1
         self.done_keys = {st.key for st in CAL_STEPS}   # 끝난 뒤 새 단계를 누르면 그 단계만 (1바퀴부터)
@@ -1270,6 +1329,7 @@ class CalibrationTab(QWidget):
             return
         self.review, self.review_pos, self._review_redo = keys, 0, None
         self._review_hist = []
+        self._review_center = {k: self.state.ear.gains.get(k, 0.0) for k in keys}   # 검수에서 조절하는 기준 (맞춘 값)
         self._review_show()
         if auto:
             self._flash(f"바뀐 값이 {AUTO_KEEP_DB:g}dB 안 되는 {len(auto)}단계는 들어도 구분이 어려워 자동으로 유지했어요",
@@ -1286,7 +1346,8 @@ class CalibrationTab(QWidget):
         n = len(self.review)
         self.title_lb.setText(f"검수 {self.review_pos + 1}/{n}. {st.title} — 적용 {self._value_text(st)}")
         self.hint_lb.setText("지금 맞춘 값이 들어간 소리예요. 낮은 소리(기준)·높은 소리가 비슷한 크기로 들리면 '비슷해요 — 유지'. "
-                             "아직 한쪽이 확실히 크면 '다시 하기', 이상하거나 믿기 어려우면 '폐기'(이번에 맞추기 전 값으로).")
+                             f"높은 소리가 조금 크거나 작으면 −/+ 로 {REVIEW_STEP_DB:g}dB 씩 다듬고 '유지'. "
+                             "많이 다르면 '다시 하기', 이상하거나 믿기 어려우면 '폐기'(이번에 맞추기 전 값으로).")
         prev = self.review_result.get(key)
         self.range_lb.setText(f"이 단계 검수: {REVIEW_LABEL[prev]}" if prev else "")
         self._show_review_buttons(True)
@@ -1317,6 +1378,25 @@ class CalibrationTab(QWidget):
             self._flash(f"✔ {st.title}: 유지")
         self.review_result[key] = kind if not (kind == "keep" and self.review_result.get(key) == "redo") else "redo"
         self._review_next()
+
+    def _review_adjust(self, d: float):
+        """검수: 이 단계 게인을 0.5dB 씩 (맞춘 값 ±3dB 안) → 바뀐 소리로 다시 들려줌."""
+        if not self._review_idle():
+            return
+        key = self.review[self.review_pos]
+        row = next(i for i, s_ in enumerate(CAL_STEPS) if s_.key == key)
+        st = self._st(row)
+        c = self._review_center.setdefault(key, self.state.ear.gains.get(key, 0.0))
+        cur = self.state.ear.gains.get(key, 0.0)
+        new = round(min(max(cur + d, c - REVIEW_RANGE_DB), c + REVIEW_RANGE_DB) * 2) / 2
+        if abs(new - cur) < 1e-9:
+            self._flash(f"맞춘 값 ±{REVIEW_RANGE_DB:g}dB 까지만 바꿀 수 있어요", theme.ORANGE)
+            return
+        got = self.state.apply_step(st, new)
+        self.state.ear_uncertain.discard(key)         # 직접 들으며 맞춘 값
+        self._review_show()
+        lim = "" if abs(got - new) < 0.05 else f" (이웃 단계·합계 제한으로 {got:+.1f})"
+        self._flash(f"{st.title}: {new:+.1f} dB — 맞춘 값 대비 {new - c:+.1f}{lim}")
 
     def _review_back(self):
         """'이전 검수 다시 하기': 직전 유지·폐기 결정을 취소하고 그 단계 검수로."""
@@ -1414,6 +1494,31 @@ class CalibrationTab(QWidget):
         else:
             self._redo_step(row)                      # 끝난 단계: 1바퀴부터
 
+    def _adjustable(self, row: int) -> bool:
+        """끝난 개인화 단계 (값이 있음) → 단계 목록에서 0.5dB 씩 직접 다듬기."""
+        if not 0 <= row < len(CAL_STEPS) or self.sc is not None or self.between or self.review is not None:
+            return False
+        st = CAL_STEPS[row]
+        return st.dest == "ear" and st.key in self.state.ear.gains and self._active(row)
+
+    def _adjust_done(self, d: float):
+        """단계 목록에서 고른 끝난 단계의 게인을 0.5dB 씩 (단계 범위 안) → 바뀐 값으로 다시 들려줌."""
+        row = self.list.currentRow()
+        if not self._adjustable(row):
+            return
+        st = self._st(row)
+        cur = self.state.ear.gains.get(st.key, 0.0)
+        new = round(min(max(cur + d, st.lo), st.hi) * 2) / 2
+        if abs(new - cur) < 1e-9:
+            self._flash(f"{st.title}: 범위({st.lo:+g} ~ {st.hi:+g} dB) 끝이에요", theme.ORANGE)
+            return
+        got = self.state.apply_step(st, new)
+        self.state.ear_uncertain.discard(st.key)      # 직접 들으며 맞춘 값
+        self._show_done(row)
+        self._select_row(row)
+        lim = "" if abs(got - new) < 0.05 else f" (이웃 단계·합계 제한으로 {got:+.1f})"
+        self._flash(f"{st.title}: {cur:+.1f} → {new:+.1f} dB{lim}")
+
     def _redo_step(self, row: int):
         """한 단계만 1바퀴부터 다시 (바퀴 사이엔 다시 착용). 끝나면 검수."""
         key = CAL_STEPS[row].key
@@ -1503,6 +1608,9 @@ class CalibrationTab(QWidget):
         self.btn_rev_back.setEnabled(mode == "review" and bool(self._review_hist))
         row = self.list.currentRow()
         self.btn_restart.setVisible(mode == "round" or (mode == "idle" and 0 <= row < len(CAL_STEPS)))
+        adj = mode == "idle" and self._adjustable(row)
+        for b in self.adj_btns:
+            b.setVisible(adj)
         self._sync_begin(mode)
 
     # ---------- 시작 화면 ----------
@@ -1646,22 +1754,26 @@ class CalibrationTab(QWidget):
     # 예전 이름 (테스트·외부 호출 호환)
     _seal = _seal_start
 
-    # ================= 공진 위치 찾기 (스윕) =================
+    # ================= 공진 위치 찾기 (톤 제너레이터) =================
     def _set_sweep_ui(self, on: bool):
-        self.btn_peak.setEnabled(on)
-        self.btn_notch.setEnabled(on)
-        self.btn_sweep.setText("■ 스윕 멈춤" if on else "스윕 시작")
-        self.sc_peak.setEnabled(on)
-        self.sc_notch.setEnabled(on)
+        for w_ in (self.btn_peak, self.btn_notch, self.sc_peak, self.sc_notch, self.sc_tone_down, self.sc_tone_up):
+            w_.setEnabled(on)
+        self.btn_sweep.setText("■ 톤 끄기" if on else "톤 켜기")
+        self.btn_mark_undo.setEnabled(bool(self._marks))
+        self.btn_sweep_apply.setEnabled(bool(self._marks))
+        self._tone_label()
+
+    def _tone_freq(self) -> float:
+        return sweep.slider_to_freq(self.tone_slider.value())
+
+    def _tone_label(self):
+        self.tone_lb.setText(f"{self._tone_freq() / 1000:.2f} kHz")
 
     def _sweep_start(self):
-        if self._sweep_on:                          # 멈춤
-            self._sweep_timer.stop()
-            self._sweep_on = False
-            self._set_sweep_ui(False)
-            if self.pb.owner is self:
-                self.pb.stop()
-            self.sweep_lb.setText("스윕을 멈췄어요. 표시한 건 버렸어요.")
+        """'톤 켜기' / '■ 톤 끄기'."""
+        if self._sweep_on:
+            self._tone_off()
+            self.sweep_lb.setText("톤을 껐어요. 표시한 곳은 그대로예요 — '적용'을 누르면 단계가 옮겨가요.")
             return
         if not self._warn_no_fit():
             return
@@ -1675,56 +1787,79 @@ class CalibrationTab(QWidget):
             return [REF_DBFS + predicted_offset_db(fld, float(f), ref, 1000.0) for f in fs]
 
         self._sweep_n += 1
-        self.pb.set_source(f"sweep:{self._sweep_n}", sweep.sweep_signal(level), restart=True)
+        self._tone = sweep.Tone(level, self._tone_freq())
+        self.pb.set_tone(f"tone:{self._sweep_n}", self._tone)
         self.pb.play_chain(self, self.state.sos(ear=ear0), match=False)
-        self._marks = []
         self._sweep_on = True
         self._set_sweep_ui(True)
-        self._sweep_pass_shown = 0
-        self._sweep_tick()
-        self._sweep_tick_timer.start(500)
-        self._sweep_timer.start(int(sweep.total_s() * 1000))
+        self.sweep_lb.setText("슬라이더를 천천히 움직여요. 갑자기 커지거나 쏘는 곳에서 멈추고 ◀ ▶(←/→) 로 가장 센 자리를 맞춘 뒤 "
+                              "'여기 튀어요'(Space). 확 작아지는 곳은 '여기 꺼져요'(N). 다 표시하면 '적용'.")
 
-    def _sweep_tick(self):
-        """지금 몇 회차인지 안내 (회차가 바뀔 때만 글자를 바꿈)."""
+    def _tone_off(self, stop: bool = True):
+        self._sweep_on = False
+        self._tone = None
+        if stop and self.pb.owner is self:
+            self.pb.stop()
+        self._set_sweep_ui(False)
+
+    def _tone_slider_moved(self, _v: int):
+        if self._tone is not None:
+            self._tone.set_freq(self._tone_freq())
+        self._tone_label()
+
+    def _tone_step(self, n: int):
         if not self._sweep_on:
-            self._sweep_tick_timer.stop()
             return
-        p = sweep.pass_at(self.pb.engine.position_sec if self.pb.owner is self else 0.0)
-        if p != self._sweep_pass_shown:
-            self._sweep_pass_shown = p
-            self.sweep_lb.setText(
-                f"{p}/{sweep.PASSES}회차 — {sweep.SWEEP_LO / 1000:g}k 에서 {sweep.SWEEP_HI / 1000:g}k 로 올라가요. "
-                "소리가 갑자기 커지거나 쏘면 '튀어요'(Space), 갑자기 작아지면 '꺼져요'(N). "
-                f"{sweep.PASSES}번 모두 같은 곳에서 눌러 주세요 ({sweep.VOTE_MIN}번 이상 같은 곳만 써요).")
+        self.tone_slider.setValue(sweep.freq_to_slider(sweep.step_freq(self._tone_freq(), n)))
+
+    def _marks_text(self):
+        if not self._marks:
+            self.marks_lb.setText("")
+            return
+        pk = [f for k, f in self._marks if k == "peak"]
+        nt = [f for k, f in self._marks if k == "notch"]
+        parts = []
+        if pk:
+            parts.append("튐: " + ", ".join(f"{f / 1000:.2f}k" for f in pk))
+        if nt:
+            parts.append("골: " + ", ".join(f"{f / 1000:.2f}k" for f in nt))
+        self.marks_lb.setText("표시한 곳 — " + " · ".join(parts) + "  ('적용'을 누르면 단계가 옮겨가요)")
 
     def _sweep_mark(self, kind: str):
-        if not self._sweep_on or self.pb.owner is not self:
-            return
-        r = sweep.freq_at(self.pb.engine.position_sec)
-        if r is None:
-            return
-        self._marks.append((kind, r[0], r[1]))
-        self._flash(f"{'튐' if kind == 'peak' else '골'} {r[1] / 1000:.1f}kHz ({r[0]}/{sweep.PASSES}회차)", theme.BLUE)
-
-    def _sweep_done(self):
         if not self._sweep_on:
             return
-        self._sweep_on = False
-        self._sweep_tick_timer.stop()
-        self._set_sweep_ui(False)
-        if self.pb.owner is self:
-            self.pb.stop()
+        f = self._tone_freq()
+        self._marks.append((kind, f))
+        self._flash(f"{'튐' if kind == 'peak' else '골'} {f / 1000:.2f}kHz 표시", theme.BLUE)
+        self._marks_text()
+        self._set_sweep_ui(True)
+
+    def _mark_undo(self):
+        if self._marks:
+            self._marks.pop()
+        self._marks_text()
+        self._set_sweep_ui(self._sweep_on)
+
+    def _sweep_apply(self):
+        if self._sweep_on:
+            self._tone_off()
         self.apply_sweep(self._marks)
+        self._marks = []
+        self._marks_text()
+        self._set_sweep_ui(False)
 
     def _sweep_reset(self):
+        if self._sweep_on:
+            self._tone_off()
+        self._marks = []
+        self._marks_text()
         self.apply_sweep([])
         self.sweep_lb.setText("6k·8k·10k 단계를 원래 위치로 돌렸어요.")
 
-    def apply_sweep(self, marks: list[tuple[str, int, float]]):
-        """표시들(종류, 회차, 주파수) → 6k·8k·10k 단계 위치 옮기기 + 골 기록. 옮긴 단계는 값을 지움."""
-        peaks = sweep.estimate([(d, f) for k, d, f in marks if k == "peak"])
-        notches = sweep.estimate([(d, f) for k, d, f in marks if k == "notch"])
+    def apply_sweep(self, marks: list[tuple[str, float]]):
+        """표시들(종류, 주파수) → 6k·8k·10k 단계 위치 옮기기 + 골 기록. 옮긴 단계는 값을 지움."""
+        peaks = sweep.merge([f for k, f in marks if k == "peak"])
+        notches = sweep.merge([f for k, f in marks if k == "notch"])
         movable = [st for st in CAL_STEPS if st.movable]
         new = sweep.assign(peaks, [(st.key, st.fc) for st in movable])
         ear = self.state.ear

@@ -171,7 +171,7 @@ def test_wav_for_equalizer_apo(tmp=None):
 
 
 def test_bundle_has_no_spatial():
-    """폰으로 보내기: 크로스피드·리버브는 측정과 무관한 고정 필터라 폰 앱에 내장 → 묶음엔 넣지 않음."""
+    """폰으로 주고받기: 크로스피드·리버브는 측정과 무관한 고정 필터라 폰 앱에 내장 → 묶음엔 넣지 않음."""
     from app.core.mobile import build_bundle
     b, w = build_bundle("x", "IEM", "t", EQ, rates=(48000,))
     assert "spatial" not in b and set(w) == {48000}

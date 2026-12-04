@@ -365,6 +365,15 @@ def test_bandmatch():
                 d = sc.x - truth
                 sc.choose("same" if abs(d) < 0.4 else ("high" if d > 0 else "low")); n += 1
             assert sc.done and abs(sc.result - truth) <= 1.0 and n <= 14, (truth, seed, sc.result, n)
+            assert not sc.shaky, "한결같이 답하면 흔들림 아님"
+    # 흔들림: 위 계단엔 -1, 아래 계단엔 -5 처럼 답함 → 두 결과가 2dB 넘게 다름. '여기서 확정'으로 끝내면 아님
+    for seed in range(4):
+        sc = PairedBandStaircase(rng=_r.Random(seed))
+        while not sc.done:
+            d = sc.x - (-1.0 if sc.cur == 0 else -5.0)
+            sc.choose("same" if abs(d) < 0.4 else ("high" if d > 0 else "low"))
+        assert sc.shaky, [t.result for t in sc.tracks]
+        sc.undo(); sc.finish(); assert sc.done and not sc.shaky
     sc = PairedBandStaircase(rng=_r.Random(1))
     a = sc.cur; sc.choose("high"); assert sc.rounds == 1 and sc.tracks[a].rounds == 1
     sc.finish(); assert sc.done
@@ -559,29 +568,16 @@ def test_pref_range_names():
 
 def test_sweep_estimate_assign():
     from app.core import sweep as sw
-    # 시각 ↔ (회차, 주파수): 4k → 13k 를 3번, 사이에 쉼
-    assert sw.PASSES == 3 and sw.VOTE_MIN == 2
-    period = sw.SWEEP_S + sw.GAP_S
-    for k in range(3):
-        p, f = sw.freq_at(k * period)
-        assert p == k + 1 and abs(f - sw.SWEEP_LO) < 1e-6
-        p, f = sw.freq_at(k * period + sw.SWEEP_S - 1e-6)
-        assert p == k + 1 and abs(f / sw.SWEEP_HI - 1) < 1e-4, "늘 올라가는 쪽"
-        if k < 2:
-            assert sw.freq_at(k * period + sw.SWEEP_S + sw.GAP_S / 2) is None
-    assert sw.freq_at(3 * period) is None and sw.pass_at(0) == 1 and sw.pass_at(period + 1) == 2
-    assert sw.pass_at(sw.total_s() + 5) == 3
-    # 반응 지연 0.3초: 늦게 눌러 높게 찍힌 만큼 빼고, 3번 중 2번 이상 같은 곳(±0.15옥타브)만
-    lag = 2 ** (sw._RATE * sw.REACTION_S)
-    true_f = 7300.0
-    got = sw.estimate([(1, true_f * lag), (2, true_f * 1.02 * lag), (3, true_f * 0.99 * lag)])
-    assert len(got) == 1 and abs(got[0] / true_f - 1) < 0.005, got          # 중앙값
-    assert sw.estimate([(1, true_f * lag)]) == [], "한 번만 누른 곳은 버림"
-    assert sw.estimate([(1, true_f * lag), (1, true_f * 1.01 * lag)]) == [], "같은 회차에서 두 번은 한 표"
-    got = sw.estimate([(1, true_f * lag), (3, true_f * lag), (2, 11000 * lag)])
-    assert len(got) == 1 and abs(got[0] / true_f - 1) < 1e-6
-    got = sw.estimate([(1, 6200), (2, 6300), (1, 9000), (2, 9100), (3, 9050)])   # 두 곳 다 인정
-    assert len(got) == 2 and got[0] < got[1]
+    # 슬라이더 ↔ 주파수 (로그 간격, 4k ~ 13k), ◀ ▶ 한 칸
+    assert sw.slider_to_freq(0) == sw.SWEEP_LO and abs(sw.slider_to_freq(sw.SLIDER_N) - sw.SWEEP_HI) < 1e-6
+    for f in (4000.0, 6000.0, 8800.0, 13000.0):
+        assert abs(sw.slider_to_freq(sw.freq_to_slider(f)) / f - 1) < 0.002
+    assert abs(sw.step_freq(8000.0, 1) / 8000.0 - 2 ** sw.FINE_OCT) < 1e-12 and sw.step_freq(12990.0, 5) == sw.SWEEP_HI
+    # 표시 묶기: MERGE_OCT 안끼리 하나로 (기하 평균), 떨어진 곳은 따로
+    got = sw.merge([7300.0, 7450.0, 7200.0])
+    assert len(got) == 1 and abs(got[0] / 7316.0 - 1) < 0.01, got
+    got = sw.merge([9100.0, 6200.0, 6300.0, 9000.0])
+    assert len(got) == 2 and got[0] < got[1] and sw.merge([]) == []
     # 배정: 가까운 단계로, 너무 먼 곳은 무시, 붙으면 거리가 먼 쪽 취소
     steps = [("6k", 6000.0), ("8k", 8000.0), ("10k", 10000.0)]
     assert sw.assign([6800, 9300], steps) == {"6k": 6800, "10k": 9300}
@@ -590,14 +586,17 @@ def test_sweep_estimate_assign():
         a = sw.assign(marks, steps)
         fcs = [a.get(k, fc) for k, fc in steps]
         assert all(np.log2(hi / lo) >= sw.MIN_SPACING_OCT - 1e-9 for lo, hi in zip(fcs, fcs[1:])), (marks, a)
-    # 신호: 길이·음량 (평평한 레벨이면 사인 RMS = 그 dB), 3번 모두 같은 소리
-    x = sw.sweep_signal(lambda fs: [-30.0] * len(fs))
-    n1, ng = int(sw.SR * sw.SWEEP_S), int(sw.SR * sw.GAP_S)
-    assert x.shape == (n1 * 3 + ng * 2 + int(sw.SR * sw.TAIL_S), 2)
-    assert abs(len(x) / sw.SR - sw.total_s()) < 0.01
-    seg = x[int(sw.SR):int(sw.SR * 9), 0]
-    assert abs(20 * np.log10(np.sqrt(np.mean(seg ** 2))) + 30) < 0.1
-    assert np.allclose(x[:n1, 0], x[n1 + ng:2 * n1 + ng, 0]) and not x[n1 + 10:n1 + ng - 10, 0].any()
+    # 톤: 평평한 레벨이면 사인 RMS = 그 dB, 주파수를 바꿔도 끊김 없음(위상 이어짐), 켤 때 0 에서 시작
+    t = sw.Tone(lambda fs: [-30.0] * len(fs), 6000.0)
+    y = t.render(48000)
+    assert y.shape == (48000, 2) and abs(y[0, 0]) < 1e-3 and np.allclose(y[:, 0], y[:, 1])
+    assert abs(20 * np.log10(np.sqrt(np.mean(y[24000:, 0] ** 2))) + 30) < 0.1
+    t.set_freq(9000.0)
+    y2 = t.render(4800)
+    assert abs(float(y2[0, 0]) - float(y[-1, 0])) < 0.05, "블록 사이 끊김 없음"
+    zc = np.sum(np.diff(np.sign(t.render(48000)[:, 0])) != 0) / 2          # 0.1초 뒤면 새 주파수로 다 따라감
+    assert abs(zc - 9000) < 30, zc
+    assert t.freq == 9000.0 and sw.Tone(lambda fs: [-30.0] * len(fs), 20000.0).freq == sw.SWEEP_HI
 
 
 def test_moved_step_filters():

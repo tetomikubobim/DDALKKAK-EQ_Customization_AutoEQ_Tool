@@ -34,6 +34,7 @@ class AudioEngine:
         self.fade_len = max(1, int(sr * fade_ms / 1000))
         self._lock = threading.Lock()
         self._src: np.ndarray | None = None
+        self._tone = None             # 톤 제너레이터 (render(n) → (n,2)) — 있으면 _src 대신
         self._pos = 0
         self._loop: tuple[int, int] | None = None   # 구간 반복 (시작, 끝) 샘플
         # 소리를 바꿀 때 이전 소리는 짧게 줄이며 끝냄 (중간에 뚝 끊겨 새 소리와 붙어 들리지 않게)
@@ -76,9 +77,19 @@ class AudioEngine:
         with self._lock:
             self._begin_switch_fade()
             self._src = x
+            self._tone = None
             self._loop = None                           # 다른 소리면 구간 반복은 풀림
             if restart or x is None or self._pos >= len(x):
                 self._pos = min(max(int(start), 0), len(x) - 1) if x is not None and len(x) else 0
+
+    def set_tone(self, tone):
+        """톤 제너레이터를 소리로 (공진 찾기). 주파수는 tone.set_freq 로 바로 바뀜. 이전 소리는 짧게 줄이며 끝냄."""
+        with self._lock:
+            self._begin_switch_fade()
+            self._src = None
+            self._tone = tone
+            self._loop = None
+            self._pos = 0
 
     def rewind(self, start: int = 0):
         with self._lock:
@@ -195,19 +206,23 @@ class AudioEngine:
         out = np.zeros((frames, 2), np.float32)
         with self._lock:
             src = self._src
-            if src is None or len(src) == 0:
+            tone = self._tone
+            if tone is None and (src is None or len(src) == 0):
                 return out
             # 소스에서 frames 만큼 (반복 재생 · 구간 반복이면 그 구간만)
-            if self._loop is not None:
+            if tone is not None:
+                x = tone.render(frames).astype(np.float64)
+            elif self._loop is not None:
                 a, b = self._loop
                 if not a <= self._pos < b:
                     self._pos = a
                 idx = a + (self._pos - a + np.arange(frames)) % (b - a)
                 self._pos = int(a + (self._pos - a + frames) % (b - a))
+                x = src[idx].astype(np.float64)
             else:
                 idx = (self._pos + np.arange(frames)) % len(src)
                 self._pos = int((self._pos + frames) % len(src))
-            x = src[idx].astype(np.float64)
+                x = src[idx].astype(np.float64)
             if self._old is not None and self._old_left > 0:
                 old, k = self._old, min(frames, self._old_left)
                 oi = (self._old_pos + np.arange(k)) % len(old)

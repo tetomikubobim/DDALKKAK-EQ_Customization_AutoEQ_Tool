@@ -187,6 +187,11 @@ class MainWindow(QMainWindow):
         self._current_path: str | None = None    # 지금 프로필이 저장된(불러온) 파일
         self._dirty = False
         self._fill_devices()
+        try:                                     # 예전 버전이 따로 두던 폰 프리셋 폴더 → 프로필 폴더로 (한 번)
+            from ..core.phone_link import migrate_phone_presets
+            migrate_phone_presets()
+        except Exception:  # noqa: BLE001
+            pass
         self._fill_profiles()
         self.profile_cb.activated.connect(self._on_profile_picked)
         self.vol.valueChanged.connect(self._vol)

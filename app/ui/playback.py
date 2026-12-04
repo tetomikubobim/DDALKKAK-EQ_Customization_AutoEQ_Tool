@@ -45,6 +45,13 @@ class Playback:
         elif restart:
             self.engine.rewind(start)
 
+    def set_tone(self, key: str, tone):
+        """톤 제너레이터를 소리로 (공진 찾기). 음량 맞춤 없이 (play_chain(match=False))."""
+        self._src_id = key
+        self._src_ref = None
+        self._src_full = None
+        self.engine.set_tone(tone)
+
     def _gains(self, sos_list, match=True) -> list[float]:
         """
         match=False   : 음량 맞춤 없이 모두 같은 게인 (피크 A/B — 필터 차이가 그대로 들려야 함)

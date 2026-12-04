@@ -1,4 +1,4 @@
-"""폰으로 보내기 창: QR 로 페어링 → 같은 와이파이에서 폰 앱이 지금 보정값(PEQ·좌우·그래프·IR)을 받아 감."""
+"""폰으로 주고받기 창: QR 로 페어링 → 같은 와이파이에서 폰 앱이 지금 보정값(PEQ·좌우·그래프·IR)을 받아 감."""
 from __future__ import annotations
 
 import threading
@@ -48,14 +48,14 @@ class PhoneDialog(QDialog):
     def __init__(self, parent, state):
         super().__init__(parent)
         self.state = state
-        self.setWindowTitle("폰으로 보내기")
+        self.setWindowTitle("폰으로 주고받기")
         self.link: PhoneLink | None = None
         self._seen = 0
         self._err: str | None = None
         self._closed = False
 
         lay = QVBoxLayout(self)
-        lay.addWidget(heading("폰으로 보내기"))
+        lay.addWidget(heading("폰으로 주고받기"))
         lay.addWidget(hint("폰 앱에서 'PC에서 받기'를 누르고 이 QR 을 찍으세요. PC 와 폰이 같은 와이파이에 있어야 해요. "
                            "처음 한 번 찍으면 다음부터는 이 창을 열어 두고 폰에서 '다시 받기'만 누르면 돼요."))
         row = QHBoxLayout()
@@ -100,15 +100,10 @@ class PhoneDialog(QDialog):
         self.btn_grant.clicked.connect(self._grant)
 
         # ----- 폰 → PC -----
-        lay.addWidget(heading("폰에서 받은 프리셋"))
+        lay.addWidget(heading("폰 → PC"))
         lay.addWidget(hint("이 창이 열려 있는 동안 폰 앱의 프로필 화면 → 'PC로 보내기'로 폰에서 고친 프리셋을 받아요. "
-                           "EqualizerAPO / Peace 에서 바로 쓸 수 있는 txt 로 저장돼요."))
-        pr = QHBoxLayout()
-        self.btn_presets = QPushButton("받은 프리셋 폴더 열기")
-        self.btn_presets.clicked.connect(self._open_presets)
-        pr.addWidget(self.btn_presets)
-        pr.addStretch(1)
-        lay.addLayout(pr)
+                           "PC 프로필로 저장돼서 위 프로필 목록에 바로 나와요 (폰에서 개인화·취향까지 했으면 그대로 이어서 고칠 수 있어요). "
+                           "EqualizerAPO txt 는 내보내기 탭에서 만들어요."))
 
         bh = QHBoxLayout()
         self.btn_reset = QPushButton("페어링 초기화")
@@ -126,13 +121,6 @@ class PhoneDialog(QDialog):
         self.timer.timeout.connect(self._poll)
         self._start()
 
-    def _open_presets(self):
-        from PySide6.QtCore import QUrl
-        from PySide6.QtGui import QDesktopServices
-        from ..core.phone_link import phone_presets_dir
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(phone_presets_dir())))
-
-    # ----- 폰 권한 (adb) -----
     def _say(self, text: str, color: str | None = None):
         self.grant_lb.setText(text)
         self.grant_lb.setStyleSheet(f"color: {color};" if color else "")
@@ -240,8 +228,12 @@ class PhoneDialog(QDialog):
             t, ip, _ = new[-1]
             last = new[-1][2]
             when = time.strftime('%H:%M:%S', time.localtime(t))
+            if any(w.startswith("upload:") for _, _, w in new):    # 받은 게 있으면 PC 프로필 목록 새로 고침
+                win = self.parent().window() if self.parent() is not None else None
+                if hasattr(win, "_fill_profiles"):
+                    win._fill_profiles()
             if last.startswith("upload:"):
-                self.status_lb.setText(f"✔ {when} 폰({ip})에서 프리셋 '{last[7:]}'을 받았어요 → '받은 프리셋 폴더 열기'")
+                self.status_lb.setText(f"✔ {when} 폰({ip})에서 '{last[7:]}'을 받아 PC 프로필로 저장했어요 (프로필 목록에 있어요)")
             else:
                 got = sorted({_what(w) for _, i, w in ev if i == ip and not w.startswith("upload:")})
                 self.status_lb.setText(f"✔ {when} 폰({ip})이 받아 갔어요: " + ", ".join(got))
