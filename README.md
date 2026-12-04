@@ -3,7 +3,7 @@
 [한국어](#한국어) · [English](#english) · [Releases](https://github.com/tetomikubobim/DDALKKAK-EQ_Customization_AutoEQ_Tool/releases) · [안드로이드 앱 (연관 프로젝트)](https://github.com/tetomikubobim/DDALKKAK-EQ-Mobile)
 
 
-<img width="1919" height="1029" alt="스크린샷 2026-12-01 115617" src="https://github.com/user-attachments/assets/3836ba56-6202-46ac-be71-a4b636e9bd87" />
+<img width="331" height="389" alt="스크린샷 2026-12-03 210944" src="https://github.com/user-attachments/assets/fac4ded1-6fc2-40e4-bd88-738c3f6d8926" />
 
 
 ## 한국어
