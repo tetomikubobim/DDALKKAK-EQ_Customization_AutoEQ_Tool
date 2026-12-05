@@ -135,8 +135,9 @@ def _weights():
     return ((GRID >= lo) & (GRID <= hi)).astype(float)
 
 
-def fit_iir(target: np.ndarray, label: str) -> tuple[float, list[Biquad], float]:
-    """target(dB on GRID) ≈ gain + 바이쿼드 체인. → (gain_db, filters, rms)."""
+def fit_iir(target: np.ndarray, label: str, max_pk: int | None = None) -> tuple[float, list[Biquad], float]:
+    """target(dB on GRID) ≈ gain + 바이쿼드 체인. → (gain_db, filters, rms). max_pk: 더하는 PK 개수 상한 (기본 MAX_PK)."""
+    max_pk = MAX_PK if max_pk is None else max_pk
     w = _weights()
     gain0 = float(np.average(target, weights=w * (GRID < 300) + 1e-9))
     flts: list[Biquad] = [Biquad("HSC", 8000.0, float(np.average(target[GRID > 10000]) - gain0), 0.7)]
@@ -192,7 +193,7 @@ def fit_iir(target: np.ndarray, label: str) -> tuple[float, list[Biquad], float]
 
     g, flts = refine(gain0, flts)
     # 평균 오차만 보면 좁은 곳(예: 10~12kHz)에서 ±2dB 어긋난 채 끝남 → 최대 오차도 봄
-    while (rms(g, flts) > TOL_DB or worst(g, flts) > MAX_ERR_DB) and len(flts) < MAX_PK + 1:
+    while (rms(g, flts) > TOL_DB or worst(g, flts) > MAX_ERR_DB) and len(flts) < max_pk + 1:
         e = smooth_oct(target - g - chain_response_db(flts, GRID), 1 / 6) * w
         i = int(np.argmax(np.abs(e)))
         flts.append(Biquad("PK", float(GRID[i]), float(e[i]), 2.0))
@@ -203,6 +204,39 @@ def fit_iir(target: np.ndarray, label: str) -> tuple[float, list[Biquad], float]
     r = rms(g, flts)
     print(f"  {label}: 필터 {len(flts)}개, 게인 {g:+.1f} dB, 오차 {r:.2f} dB")
     return g, flts, r
+
+
+def center_now_db(m) -> np.ndarray:
+    """가운데 소리(L=R)가 귀에 오는 크기 (center 보정 전): 500Hz 아래 실제 합, 1kHz 위 파워 합 (그 사이는 섞음)."""
+    t = np.clip((np.log10(GRID) - np.log10(500)) / (np.log10(1000) - np.log10(500)), 0, 1)
+    return (1 - t) * m.center_sum_db(GRID) + t * m.power_sum_db(GRID)
+
+
+# ---------- 머리 크기 맞춤 (크로스피드 개인화) ----------
+HEAD_STEPS = (-2, -1, 0, 1, 2)
+WIDTH_STEP_US = 1e6 / 48000       # 너비 한 단계 = 48kHz 한 샘플 (EqualizerAPO 도 지연을 정수 샘플로 씀)
+SHADOW_STEP_DB = 1.5              # 그림자 한 단계 = 반대쪽 귀 경로 크기 (+ = 반대쪽 귀에 더 크게 = 덜 가려짐)
+CORR_MAX_PK = 4                   # center 보정에 덧붙이는 PK 상한
+
+
+def head_variant(base: dict, width: int, shadow: int) -> dict:
+    """
+    기본 모델에서 너비(반대쪽 귀 지연)·그림자(반대쪽 귀 크기)만 바꾼 모델.
+    center 는 기본 것 뒤에 보정 필터를 덧붙여 가운데 소리가 그대로 오게 (main 과 같은 기준).
+    처음부터 다시 맞추면 필터가 15개로 늘고 단계마다 모양이 달라져서, 바뀐 만큼만 고침.
+    """
+    from app.core.spatial import SpatialModel
+    d = json.loads(json.dumps(base))
+    if width == 0 and shadow == 0:
+        return d
+    d["delay_us"] = round(base["delay_us"] + width * WIDTH_STEP_US, 1)
+    d["contra"]["gain_db"] = round(base["contra"]["gain_db"] + shadow * SHADOW_STEP_DB, 2)
+    m = SpatialModel.from_dict(d)
+    g, flts, _ = fit_iir(-smooth_oct(center_now_db(m) + m.center_db(GRID), 1 / 3), f"center 보정 {width:+d},{shadow:+d}",
+                         max_pk=CORR_MAX_PK)
+    d["center"]["gain_db"] = round(base["center"]["gain_db"] + g, 1)
+    d["center"]["filters"] = list(base["center"]["filters"]) + [[f.kind, f.fc, f.gain, f.q] for f in flts]
+    return d
 
 
 def main():
@@ -237,13 +271,12 @@ def main():
     m = SpatialModel.from_dict(model)
     # 500Hz 아래 = 실제 합(같은 위상으로 더해져 +6dB) · 1kHz 위 = 파워 합. 실제 합을 1~3kHz 까지 그대로 맞추면
     # 콤필터 첫 골(1/(2·ITD) ≈ 1.7kHz)을 +15dB 로 메워서 한쪽으로 쏠린 소리가 거칠어짐 (실제 스피커에서도 생기는 골)
-    t = np.clip((np.log10(GRID) - np.log10(500)) / (np.log10(1000) - np.log10(500)), 0, 1)
-    center_now = (1 - t) * m.center_sum_db(GRID) + t * m.power_sum_db(GRID)
+    center_now = center_now_db(m)
     target = -smooth_oct(center_now, 1 / 3)
     g, flts, _ = fit_iir(target, "center")
     model["center"] = {"gain_db": g, "filters": [[f.kind, f.fc, f.gain, f.q] for f in flts]}
     m = SpatialModel.from_dict(model)
-    left = (1 - t) * m.center_sum_db(GRID) + t * m.power_sum_db(GRID) + m.center_db(GRID)
+    left = center_now_db(m) + m.center_db(GRID)
     print(f"가운데 소리 (보정 후, 귀): 100Hz {np.interp(100, GRID, left):+.2f} · 1k {np.interp(1000, GRID, left):+.2f} · "
           f"3k {np.interp(3000, GRID, left):+.2f} · 10k {np.interp(10000, GRID, left):+.2f} dB")
     out.parent.mkdir(parents=True, exist_ok=True)

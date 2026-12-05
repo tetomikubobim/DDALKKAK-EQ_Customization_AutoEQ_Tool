@@ -1014,7 +1014,16 @@ def main():
     # 좌우 대칭 (좌우 밸런스 없을 때): 왼쪽 입력→왼쪽 귀 = 오른쪽 입력→오른쪽 귀 (예전엔 R 에 반대쪽 경로가 걸려 임밸)
     if st.channel_eq() is None:
         assert np.allclose(l[:, 0], r[:, 1], atol=1e-6) and np.allclose(l[:, 1], r[:, 0], atol=1e-6)
-    assert st.to_profile().spatial == {"on": True, "room": True, "amount": 50}
+    assert st.to_profile().spatial == {"on": True, "room": True, "amount": 50, "width": 0, "shadow": 0}
+    # 머리 크기 맞춤: 콤보 → 모델(반대쪽 귀 지연 +1 샘플) · 프로필에 저장 · 다시 읽어도 그대로
+    from app.core.spatial import default_model as _dm
+    ex.cb_width.setCurrentIndex(ex.cb_width.findData(1)); ex.cb_shadow.setCurrentIndex(ex.cb_shadow.findData(-1))
+    assert st.spatial_model().delay_samples(48000) == _dm().delay_samples(48000) + 1
+    from app.core.profile import Profile as _PH
+    _sp = _PH.from_dict(st.to_profile().to_dict()).spatial
+    assert _sp["width"] == 1 and _sp["shadow"] == -1, _sp
+    ex.cb_width.setCurrentIndex(ex.cb_width.findData(0)); ex.cb_shadow.setCurrentIndex(ex.cb_shadow.findData(0))
+    assert st.spatial_model() is _dm()
     # 리버브 양: 슬라이더(%) → 멈추면 한 번 다시 만듦 · 프로필에 저장
     assert ex.room_sl.isVisible() and ex.room_lb.text() == "50%"
     ex.room_sl.setValue(20); ex._apply_room_amount()

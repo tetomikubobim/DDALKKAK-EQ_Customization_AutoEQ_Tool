@@ -40,7 +40,7 @@ class Profile:
     ear_log: dict = field(default_factory=dict)
     target_points: list[tuple[float, float]] = field(default_factory=list)          # 적용된 점 편집 (Hz, dB)
     target_points_pending: list[tuple[float, float]] = field(default_factory=list)  # 편집 중 (AutoEQ 전)
-    spatial: dict = field(default_factory=dict)            # HRTF 크로스피드 {"on": bool, "room": bool, "amount": 리버브 양 %}
+    spatial: dict = field(default_factory=dict)            # HRTF 크로스피드 {"on", "room", "amount": 리버브 양 %, "width"·"shadow": 머리 크기 -2~2}
     version: int = PROFILE_VERSION          # 읽어 온 파일의 형식 버전 (예전 프로필 호환 처리에 씀)
 
     def to_dict(self) -> dict:
@@ -101,7 +101,9 @@ class Profile:
             target_points_pending=_points(d.get("target_points_pending", d.get("target_points", []))),
             spatial={"on": bool((d.get("spatial") or {}).get("on", False)),
                      "room": bool((d.get("spatial") or {}).get("room", False)),
-                     "amount": int(min(100, max(0, float((d.get("spatial") or {}).get("amount", 50)))))},
+                     "amount": int(min(100, max(0, float((d.get("spatial") or {}).get("amount", 50))))),
+                     "width": int(min(2, max(-2, int((d.get("spatial") or {}).get("width", 0))))),
+                     "shadow": int(min(2, max(-2, int((d.get("spatial") or {}).get("shadow", 0)))))},
         )
 
 

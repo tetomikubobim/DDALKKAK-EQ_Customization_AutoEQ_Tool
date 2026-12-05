@@ -87,7 +87,11 @@ PC 프로필(측정·AutoEQ·개인화 단계)은 건드리지 않음 — 폰 �
 - 크로스피드·리버브는 묶음에 **없음** (PC v1.3.1+): 측정과 무관한 고정 필터라 폰 앱에 같은 모델을 내장하고 앱에서 따로 켜고 양을 조절
   - 내장 파일: `docs/mobile/spatial_builtin.json` + `golden_room_L/R.wav` → 폰 `app/src/main/assets/spatial/` (`tools/make_mobile_golden.py` 가 만듦)
   - 크로스피드 IIR: 채널마다 `c = center(x)` (게인 + 바이쿼드), `왼쪽 = ipsi(c_L) + contra(c_R 를 round(delay_us·fs/1e6) 샘플 지연)`,
-    오른쪽은 거꾸로. 폰에선 컨볼루션(재생 캡처) 경로에서 IR(PEQ·좌우·프리앰프) 앞에. 프리앰프는 headroom 만큼 더 내림
+    오른쪽은 거꾸로. 폰에선 컨볼루션(Shizuku) 경로에서 IR(PEQ·좌우·프리앰프) 앞에. 프리앰프는 더 내리지 않고
+    맨 끝 리미터(2ms 미리 보기, -1 dBFS, 넘칠 때만)가 맡음 — PC(EqualizerAPO 엔 리미터가 없음)는 그대로 headroom 만큼 내림
+  - 머리 크기 맞춤: `spatial_builtin.json` 의 `heads.variants["너비,좌우"]` (-2~2, 0,0 = `model`) = PC `head_model(width, shadow)`
+    (`assets/spatial/virtual_speakers_heads.json`, `tools/make_spatial_heads.py`). 기준값: `golden.json` 의 `spatial.head`.
+    폰은 앱 설정, PC 는 프로필 `spatial.width` · `spatial.shadow` — 묶음으로 주고받지 않음
   - 리버브 = PC `reverb_paths` 와 같은 식: 100% 방 IR × 10^(−(drr−9)/20), 1/3 옥타브 파워로 음색 맞춤 최소 위상 FIR,
     `fix*(D+R) − D` 를 크로스피드 출력에 더함. 기준값: `golden.json` 의 `reverb` (양 30%) → `golden_reverb30_*.wav`
   - v1.3.0 PC 는 크로스피드를 켜면 `spatial` 키를 보냈음 — 폰 앱은 무시
@@ -160,9 +164,10 @@ PC 프로필(측정·AutoEQ·개인화 단계)은 건드리지 않음 — 폰 �
 - 처리 단위 기본 20ms (N=1024, 46.9Hz 간격). 재현 계산 결과 (저음 셸프 +8dB 최대 오차): 10ms 1.1 / 20ms 0.3 / 40ms 0.1 dB.
   예전 배치(96대역 로그, 가운데 주파수)는 10ms 에서 3.3dB 였음. 날카로운 저음 피크(Q2 이상)는 85ms 가 돼야 0.5dB 안
 - 앱의 'EQ 정확도'는 이 엔진 동작을 그대로 계산해서 보여 줌 (폰에서 EQ 뒤 출력을 직접 잴 방법이 없음:
-  Visualizer 는 효과 앞 소리, 재생 캡처도 효과 앞 소리)
-- 정확히 같아야 하면 컨볼루션 모드: 재생 캡처 → 폰에서 만든 IR(PEQ+좌우+프리앰프, PC impulse_response 와 같은 방식)로
-  균일 분할 FFT 컨볼루션 → 다시 재생. 원래 소리는 그 세션에 DynamicsProcessing 입력 게인 -100dB 로 음소거
+  Visualizer 는 효과 앞 소리, 컨볼루션 입력도 효과 앞 소리)
+- 정확히 같아야 하면 컨볼루션 모드: Shizuku 셸 권한 도우미가 동적 AudioPolicy(LOOP_BACK 만)로 재생 소리를 받음 →
+  폰에서 만든 IR(PEQ+좌우+프리앰프, PC impulse_response 와 같은 방식)로 균일 분할 FFT 컨볼루션 → 다시 재생.
+  원래 소리는 출력으로 안 나가서 음소거가 필요 없음
 
 ## 5. 보안
 - 같은 망 안에서만, 창이 열려 있을 때만, 읽기 전용 GET, 토큰 비교는 상수 시간

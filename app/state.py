@@ -63,6 +63,8 @@ class AppState:
         self.spatial_room = False
         from .core.spatial import ROOM_AMOUNT_DEFAULT
         self.spatial_room_amount = ROOM_AMOUNT_DEFAULT        # 리버브 양 % (0~100)
+        self.spatial_width = 0                                # 머리 크기 맞춤: 너비 -2~2 (반대쪽 귀 지연)
+        self.spatial_shadow = 0                               # 머리 크기 맞춤: 좌우 분리 -2~2 (반대쪽 귀 크기)
         self.fill_version = 0                    # 'AutoEQ 컷 되돌리기' 후보가 바뀔 때마다 +1 (화면이 진행 중이던 비교를 버림)
         self._listeners = []
         self.select_rig(self.rig, self.kind)
@@ -832,7 +834,8 @@ class AppState:
             meas_pick=self.meas_pick, balance=dict(self.balance),
             ear_uncertain=sorted(self.ear_uncertain), ear_notches=list(self.ear_notches), ear_log=dict(self.ear_log),
             target_points=list(self.applied_points), target_points_pending=list(self.target_points),
-            spatial={"on": self.spatial_on, "room": self.spatial_room, "amount": self.spatial_room_amount},
+            spatial={"on": self.spatial_on, "room": self.spatial_room, "amount": self.spatial_room_amount,
+                     "width": self.spatial_width, "shadow": self.spatial_shadow},
         )
 
     def spatial_room_arg(self):
@@ -843,8 +846,8 @@ class AppState:
         """켜져 있으면 가상 스피커 모델, 아니면 None."""
         if not self.spatial_on:
             return None
-        from .core.spatial import default_model
-        return default_model()
+        from .core.spatial import head_model
+        return head_model(self.spatial_width, self.spatial_shadow)
 
     def apply_profile(self, p: Profile):
         self.profile_name = p.name
@@ -852,6 +855,8 @@ class AppState:
         self.spatial_room = bool(p.spatial.get("room", False))
         from .core.spatial import ROOM_AMOUNT_DEFAULT
         self.spatial_room_amount = int(p.spatial.get("amount", ROOM_AMOUNT_DEFAULT))
+        self.spatial_width = int(np.clip(int(p.spatial.get("width", 0)), -2, 2))
+        self.spatial_shadow = int(np.clip(int(p.spatial.get("shadow", 0)), -2, 2))
         self.autoeq = AutoEQSettings.from_dict(p.autoeq)
         from .core.targets import OLD_TARGET_NAMES
         p.target_name = OLD_TARGET_NAMES.get(p.target_name, p.target_name)     # C1~C4 예전 이름
