@@ -16,6 +16,9 @@
   (헤드폰 EQ 타겟이 DF 기준이라 귀 응답이 두 번 들어가지 않음. 남는 건 방향에 따른 차이뿐)
 - 1/3 옥타브로 부드럽게 (남의 귀라 날카로운 귓바퀴 노치는 오히려 앞뒤를 헷갈리게 함)
 - 200Hz 아래는 측정 신뢰도가 낮고 머리가 소리를 거의 안 가림 → 100Hz 에서 0dB(크기 차이 없음)로 이어 붙임
+- 극저역 살리기 (BASS_KEEP): 그대로면 저역에서 좌우가 반씩 섞여 좌우가 다른 저음(넓은 베이스·신스·잔향)은 -3dB,
+  위상이 반대인 저음은 -27dB 로 사라짐 → 반대쪽 귀 경로에 80Hz 로우셸프 -20dB(저역은 거의 안 섞음) + center 로
+  가운데 소리 크기를 되돌림. 160Hz 위는 원래와 같음 (좌우 무상관 소리 기준 ±0.4dB)
 - 바이쿼드는 EqualizerAPO 파일에 적히는 정밀도(주파수·게인 0.1·Q 0.01)로 반올림해서 저장 → 미리 듣기 = 내보낸 소리
 """
 from __future__ import annotations
@@ -212,6 +215,31 @@ def center_now_db(m) -> np.ndarray:
     return (1 - t) * m.center_sum_db(GRID) + t * m.power_sum_db(GRID)
 
 
+# ---------- 극저역 살리기 ----------
+BASS_KEEP = ["LSC", 80.0, -20.0, 1.0]      # 반대쪽 귀 경로에 (Q 1.0: 160Hz 위는 거의 안 건드림)
+
+
+def add_bass_keep(d: dict) -> dict:
+    """반대쪽 귀 경로 저역을 줄이고 center 에 보정 필터를 덧붙여 가운데 소리는 그대로. 이미 있으면 그대로 (bass_keep 표시)."""
+    from app.core.spatial import SpatialModel
+    d = json.loads(json.dumps(d))
+    if d.get("bass_keep"):
+        return d
+    d["contra"]["filters"] = list(d["contra"]["filters"]) + [list(BASS_KEEP)]
+    m = SpatialModel.from_dict(d)
+    # 1kHz 아래만 다시 맞춤 (셸프가 닿는 곳) — 고역까지 맞추면 상관없는 고역 필터가 붙음. 1~2kHz 에서 0 으로 이어짐
+    w = np.clip((np.log10(2000) - np.log10(GRID)) / (np.log10(2000) - np.log10(1000)), 0, 1)
+    target = -smooth_oct(center_now_db(m) + m.center_db(GRID), 1 / 3) * w
+    g, flts, _ = fit_iir(target, "center 극저역 보정", max_pk=CORR_MAX_PK)
+    # 셸프가 반올림돼서 고역에 남는 작은 차이(~0.2dB)를 게인으로 없앰 (고역은 예전과 똑같게)
+    hf = (GRID >= 2000) & (GRID <= 16000)
+    g = round(g - float(np.mean((g + chain_response_db(flts, GRID) - target)[hf])), 1)
+    d["center"]["gain_db"] = round(d["center"]["gain_db"] + g, 1)
+    d["center"]["filters"] = list(d["center"]["filters"]) + [[f.kind, f.fc, f.gain, f.q] for f in flts]
+    d["bass_keep"] = list(BASS_KEEP)
+    return d
+
+
 # ---------- 머리 크기 맞춤 (크로스피드 개인화) ----------
 HEAD_STEPS = (-2, -1, 0, 1, 2)
 WIDTH_STEP_US = 1e6 / 48000       # 너비 한 단계 = 48kHz 한 샘플 (EqualizerAPO 도 지연을 정수 샘플로 씀)
@@ -279,6 +307,8 @@ def main():
     left = center_now_db(m) + m.center_db(GRID)
     print(f"가운데 소리 (보정 후, 귀): 100Hz {np.interp(100, GRID, left):+.2f} · 1k {np.interp(1000, GRID, left):+.2f} · "
           f"3k {np.interp(3000, GRID, left):+.2f} · 10k {np.interp(10000, GRID, left):+.2f} dB")
+    model = add_bass_keep(model)
+    m = SpatialModel.from_dict(model)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(model, ensure_ascii=False, indent=1), encoding="utf-8")
     print(f"최악 헤드룸(같은 위상으로 더해질 때, 44.1k·48k·96k): +{m.headroom_all_db():.1f} dB")

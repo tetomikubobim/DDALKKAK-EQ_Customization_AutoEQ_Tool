@@ -29,11 +29,14 @@ def test_model_shape():
     assert M is not None, "assets/spatial/virtual_speakers.json"
     assert 250 < M.delay_us < 340, M.delay_us                       # ±30° ITD
     for p in (M.ipsi, M.contra, M.center):
-        assert len(p.filters) <= 15
-        assert all(abs(f.gain) <= 15.05 and 0.39 <= f.q <= 6.01 for f in p.filters)
+        assert len(p.filters) <= 16                                  # 맞춘 15개 + 반대쪽 경로 극저역 셸프
+        assert all((f.kind, f.fc, f.gain, f.q) == ("LSC", 80.0, -20.0, 1.0)          # 극저역 살리기 셸프
+                   or (abs(f.gain) <= 15.05 and 0.39 <= f.q <= 6.01) for f in p.filters)
     # 크기 차이(ILD): 저역은 거의 없고 고역으로 갈수록 커짐
     ild = lambda f: float(20 * np.log10(np.abs(M.ipsi.response(np.array([f]))[0]) / np.abs(M.contra.response(np.array([f]))[0])))  # noqa: E731
-    assert abs(ild(100)) < 1.5 and 3 < ild(1000) < 10 and ild(5000) > 8, (ild(100), ild(1000), ild(5000))
+    # 200~300Hz 는 크기 차이 거의 없음 (그 아래는 극저역 살리기로 반대쪽 경로를 일부러 줄임)
+    assert abs(ild(250)) < 1.5 and 3 < ild(1000) < 10 and ild(5000) > 8, (ild(250), ild(1000), ild(5000))
+    assert ild(40) > 15                                              # 극저역은 거의 안 섞음
     assert 0 <= M.headroom_db() < 6
 
 
@@ -210,6 +213,22 @@ def test_head_variants():
             sm, raw = _center_flat(v)
             assert sm < 1.0 and raw < 2.0, (w, s, sm, raw)
             assert 0 <= v.headroom_db() < 6
+
+
+def test_bass_kept():
+    """극저역: 좌우가 다른 저음(무상관)·반대 위상 저음이 크로스피드로 사라지지 않음 (예전: -3dB · -27dB).
+    160Hz 위 무상관 소리는 예전 모델과 같게 (반대쪽 경로 로우셸프가 위로 번지지 않게)."""
+    from app.core.spatial import HEAD_STEPS, head_model
+    f = np.array([20.0, 30.0, 40.0, 60.0])
+    for w in HEAD_STEPS:
+        for s in HEAD_STEPS:
+            m = head_model(w, s)
+            unc = np.interp(f, GRID, m.power_sum_db(GRID) + m.center_db(GRID))
+            assert np.all(unc > -1.5), (w, s, unc)
+            d = m.delay_samples(48000) / 48000
+            side = np.abs(m.ipsi.response(f, 48000) - m.contra.response(f, 48000) * np.exp(-2j * np.pi * f * d))
+            side_db = 20 * np.log10(side) + m.center.response_db(f, 48000) if hasattr(m.center, "response_db") else                 20 * np.log10(side * np.abs(m.center.response(f, 48000)))
+            assert np.all(side_db > -3.0), (w, s, side_db)
 
 
 if __name__ == "__main__":

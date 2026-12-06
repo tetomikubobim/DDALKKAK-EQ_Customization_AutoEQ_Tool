@@ -22,6 +22,10 @@ import make_spatial as ms  # noqa: E402
 def main():
     src = ROOT / "assets" / "spatial" / "virtual_speakers.json"
     base = json.loads(src.read_text(encoding="utf-8"))
+    if not base.get("bass_keep"):           # 예전 기본 모델: 극저역 살리기를 덧붙여 저장
+        base = ms.add_bass_keep(base)
+        src.write_text(json.dumps(base, ensure_ascii=False, indent=1), encoding="utf-8")
+        print("기본 모델에 극저역 살리기를 덧붙임:", src)
     out = {"note": "크로스피드 머리 크기 맞춤 (tools/make_spatial_heads.py). 키 = '너비,그림자', 0,0 = 기본 모델이라 없음",
            "base_delay_us": base["delay_us"], "base_contra_db": base["contra"]["gain_db"],
            "width_step_us": round(ms.WIDTH_STEP_US, 4), "shadow_step_db": ms.SHADOW_STEP_DB,
