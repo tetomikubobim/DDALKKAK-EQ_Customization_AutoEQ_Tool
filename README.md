@@ -5,6 +5,7 @@
 
 <img width="331" height="389" alt="스크린샷 2026-12-03 210944" src="https://github.com/user-attachments/assets/fac4ded1-6fc2-40e4-bd88-738c3f6d8926" />
 
+[![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/tetomikubobim)<br>
 
 ## 한국어
 
