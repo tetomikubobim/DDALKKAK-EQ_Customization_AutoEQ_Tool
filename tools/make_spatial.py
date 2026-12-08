@@ -240,31 +240,7 @@ def add_bass_keep(d: dict) -> dict:
     return d
 
 
-# ---------- 머리 크기 맞춤 (크로스피드 개인화) ----------
-HEAD_STEPS = (-2, -1, 0, 1, 2)
-WIDTH_STEP_US = 1e6 / 48000       # 너비 한 단계 = 48kHz 한 샘플 (EqualizerAPO 도 지연을 정수 샘플로 씀)
-SHADOW_STEP_DB = 1.5              # 그림자 한 단계 = 반대쪽 귀 경로 크기 (+ = 반대쪽 귀에 더 크게 = 덜 가려짐)
 CORR_MAX_PK = 4                   # center 보정에 덧붙이는 PK 상한
-
-
-def head_variant(base: dict, width: int, shadow: int) -> dict:
-    """
-    기본 모델에서 너비(반대쪽 귀 지연)·그림자(반대쪽 귀 크기)만 바꾼 모델.
-    center 는 기본 것 뒤에 보정 필터를 덧붙여 가운데 소리가 그대로 오게 (main 과 같은 기준).
-    처음부터 다시 맞추면 필터가 15개로 늘고 단계마다 모양이 달라져서, 바뀐 만큼만 고침.
-    """
-    from app.core.spatial import SpatialModel
-    d = json.loads(json.dumps(base))
-    if width == 0 and shadow == 0:
-        return d
-    d["delay_us"] = round(base["delay_us"] + width * WIDTH_STEP_US, 1)
-    d["contra"]["gain_db"] = round(base["contra"]["gain_db"] + shadow * SHADOW_STEP_DB, 2)
-    m = SpatialModel.from_dict(d)
-    g, flts, _ = fit_iir(-smooth_oct(center_now_db(m) + m.center_db(GRID), 1 / 3), f"center 보정 {width:+d},{shadow:+d}",
-                         max_pk=CORR_MAX_PK)
-    d["center"]["gain_db"] = round(base["center"]["gain_db"] + g, 1)
-    d["center"]["filters"] = list(base["center"]["filters"]) + [[f.kind, f.fc, f.gain, f.q] for f in flts]
-    return d
 
 
 def main():

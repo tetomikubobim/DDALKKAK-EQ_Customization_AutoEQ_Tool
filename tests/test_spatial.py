@@ -188,41 +188,11 @@ def test_room_ir_scales_with_amount():
         assert np.allclose(room_ir(48000, 7, drr), r100 * 10 ** (-(drr - ROOM_DRR_DB) / 20), atol=1e-12)
 
 
-# ---------- 머리 크기 맞춤 ----------
-def _center_flat(m):
-    t = np.clip((np.log10(GRID) - np.log10(500)) / (np.log10(1000) - np.log10(500)), 0, 1)
-    tot = (1 - t) * m.center_sum_db(GRID) + t * m.power_sum_db(GRID) + m.center_db(GRID)
-    lg = np.log2(GRID)
-    sm = np.array([tot[np.abs(lg - x) <= 1 / 6].mean() for x in lg])
-    sel = (GRID >= 30) & (GRID <= 16000)
-    return float(np.max(np.abs(sm[sel]))), float(np.max(np.abs(tot[sel])))
-
-
-def test_head_variants():
-    """24개 모두: 너비 = 48kHz 한 샘플씩 · 그림자 = 1.5dB 씩, 같은 쪽 경로는 그대로, 가운데 소리 투명 (기본과 같은 기준)."""
-    from app.core.spatial import HEAD_STEPS, head_model
-    assert head_model(0, 0) is M
-    for w in HEAD_STEPS:
-        for s in HEAD_STEPS:
-            v = head_model(w, s)
-            assert v is not None
-            assert v.delay_samples(48000) == M.delay_samples(48000) + w, (w, s)
-            assert abs(v.contra.gain_db - (M.contra.gain_db + 1.5 * s)) < 0.011, (w, s)
-            assert v.ipsi.to_dict() == M.ipsi.to_dict()
-            assert len(v.center.filters) <= 15
-            sm, raw = _center_flat(v)
-            assert sm < 1.0 and raw < 2.0, (w, s, sm, raw)
-            assert 0 <= v.headroom_db() < 6
-
-
 def test_bass_kept():
     """극저역: 좌우가 다른 저음(무상관)·반대 위상 저음이 크로스피드로 사라지지 않음 (예전: -3dB · -27dB).
     160Hz 위 무상관 소리는 예전 모델과 같게 (반대쪽 경로 로우셸프가 위로 번지지 않게)."""
-    from app.core.spatial import HEAD_STEPS, head_model
     f = np.array([20.0, 30.0, 40.0, 60.0])
-    for w in HEAD_STEPS:
-        for s in HEAD_STEPS:
-            m = head_model(w, s)
+    for w, s, m in [(0, 0, M)]:
             unc = np.interp(f, GRID, m.power_sum_db(GRID) + m.center_db(GRID))
             assert np.all(unc > -1.5), (w, s, unc)
             d = m.delay_samples(48000) / 48000

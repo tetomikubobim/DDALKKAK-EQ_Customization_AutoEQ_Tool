@@ -190,31 +190,6 @@ def default_model() -> SpatialModel | None:
     return SpatialModel.from_dict(json.loads(p.read_text(encoding="utf-8")))
 
 
-# ---------- 머리 크기 맞춤 (tools/make_spatial_heads.py 가 만든 24개) ----------
-HEAD_STEPS = (-2, -1, 0, 1, 2)
-HEAD_WIDTH_NAMES = {-2: "작게 2", -1: "작게 1", 0: "보통", 1: "크게 1", 2: "크게 2"}            # 머리 너비
-HEAD_SHADOW_NAMES = {-2: "또렷하게 2", -1: "또렷하게 1", 0: "보통", 1: "섞이게 1", 2: "섞이게 2"}   # 좌우 분리
-
-
-@lru_cache(maxsize=1)
-def _head_variants() -> dict:
-    p = paths.assets_dir() / "spatial" / "virtual_speakers_heads.json"
-    return json.loads(p.read_text(encoding="utf-8")).get("variants", {}) if p.is_file() else {}
-
-
-@lru_cache(maxsize=32)
-def head_model(width: int = 0, shadow: int = 0) -> SpatialModel | None:
-    """
-    머리 크기에 맞춘 모델. width = 너비(반대쪽 귀 지연, 단계마다 48kHz 한 샘플), shadow = 그림자(반대쪽 귀 크기, 1.5dB 씩).
-    0,0 이나 없는 값이면 기본 모델. center 는 가운데 소리가 그대로 오게 다시 맞춘 것.
-    """
-    w, s = int(width), int(shadow)
-    if (w, s) == (0, 0):
-        return default_model()
-    d = _head_variants().get(f"{w},{s}")
-    return SpatialModel.from_dict(d) if d else default_model()
-
-
 # ---------- 리버브 (합성 방 울림, FIR — 컨볼루션 WAV·미리 듣기·폰 컨볼루션) ----------
 ROOM_S = 0.4                       # IR 길이
 # (대역 위 경계, 잔향 시간) — 고역이 조금 더 빨리 줄어듦 (너무 차이 나면 리버브가 어두워져 먹먹하게 들림)

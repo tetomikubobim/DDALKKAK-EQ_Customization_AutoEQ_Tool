@@ -47,18 +47,9 @@ def spatial_golden() -> dict:
     x[0, 0] = 1.0
     x[3, 1] = 0.5
     y = m.process(x, 48000)
-    # 머리 크기 맞춤 모델 하나 (폰이 내장 heads 에서 같은 모델을 골라 같은 소리를 내는지)
-    from app.core.spatial import head_model
-    hm = head_model(*HEAD_GOLDEN)
-    yh = hm.process(x, 48000)
     return {"model": m.to_dict(), "fs": 48000, "delay_samples": m.delay_samples(48000),
             "input": {"L": [[0, 1.0]], "R": [[3, 0.5]]}, "n": 64,
-            "out_L": [round(float(v), 7) for v in y[:, 0]], "out_R": [round(float(v), 7) for v in y[:, 1]],
-            "head": {"width": HEAD_GOLDEN[0], "shadow": HEAD_GOLDEN[1], "delay_samples": hm.delay_samples(48000),
-                     "out_L": [round(float(v), 7) for v in yh[:, 0]], "out_R": [round(float(v), 7) for v in yh[:, 1]]}}
-
-
-HEAD_GOLDEN = (2, -1)
+            "out_L": [round(float(v), 7) for v in y[:, 0]], "out_R": [round(float(v), 7) for v in y[:, 1]]}
 
 
 REVERB_AMOUNT = 30
@@ -80,7 +71,6 @@ def reverb_golden() -> dict:
     # 폰 앱 내장용 (크로스피드·리버브는 측정과 무관한 고정 필터 → 프로필이 아니라 앱 설정. app/src/main/assets/spatial/ 로 복사)
     builtin = {"note": "DDALKKAK EQ 크로스피드·리버브 내장 모델 (tools/make_mobile_golden.py 가 만듦). 방 IR = golden_room_L/R.wav",
                "model": m.to_dict(),
-               "heads": heads_builtin(),
                "reverb": {"rate": 48000, "taps": int(room.shape[0]), "drr_db": ROOM_DRR_DB, "drr_span_db": ROOM_DRR_SPAN_DB,
                           "amount": ROOM_AMOUNT_DEFAULT,
                           "headroom_table": [[a, round(headroom_db(m, a if a else False), 2)] for a in range(0, 101, 10)]}}
@@ -89,15 +79,6 @@ def reverb_golden() -> dict:
             "room": ["golden_room_L.wav", "golden_room_R.wav"],
             "result": [f"golden_reverb{REVERB_AMOUNT}_L.wav", f"golden_reverb{REVERB_AMOUNT}_R.wav"],
             "peak": round(float(np.max(np.abs(rv))), 7)}
-
-
-def heads_builtin() -> dict:
-    """머리 크기 맞춤 24개 (키 '너비,그림자', 0,0 = model). PC assets/spatial/virtual_speakers_heads.json 과 같은 모델."""
-    from app.core.spatial import HEAD_STEPS, head_model
-    sys.path.insert(0, str(ROOT / "tools"))
-    import make_spatial as ms
-    return {"width_step_us": round(ms.WIDTH_STEP_US, 4), "shadow_step_db": ms.SHADOW_STEP_DB, "steps": list(HEAD_STEPS),
-            "variants": {f"{w},{s}": head_model(w, s).to_dict() for w in HEAD_STEPS for s in HEAD_STEPS if (w, s) != (0, 0)}}
 
 
 def main():

@@ -5,7 +5,7 @@ from pathlib import Path
 
 from PySide6.QtGui import QGuiApplication
 import numpy as np
-from PySide6.QtWidgets import (QComboBox, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QLineEdit,
+from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QLineEdit,
                                QPlainTextEdit, QFileDialog, QMessageBox, QSplitter, QCheckBox, QGridLayout, QSlider)
 from PySide6.QtCore import Qt, QTimer
 
@@ -94,21 +94,6 @@ class ExportTab(QWidget):
         self.chk_room = QCheckBox("리버브 추가")
         self.chk_room.setToolTip("작은 방의 짧은 울림 — 컨볼루션 WAV·폰·미리 듣기에 (EqualizerAPO txt 엔 못 넣음)")
         pv2.addWidget(self.chk_spatial)
-        # 머리 크기 맞춤 (크로스피드): 너비 = 반대쪽 귀까지 지연, 좌우 = 반대쪽 귀로 새는 크기
-        from ..core.spatial import HEAD_SHADOW_NAMES, HEAD_STEPS, HEAD_WIDTH_NAMES
-        self.cb_width, self.cb_shadow = QComboBox(), QComboBox()
-        for cb, names, tip in ((self.cb_width, HEAD_WIDTH_NAMES,
-                                "머리 크기 — 반대쪽 귀에 소리가 닿는 시간. 한쪽 소리가 귀에 붙어 들리면 바꿔 보세요"),
-                               (self.cb_shadow, HEAD_SHADOW_NAMES,
-                                "좌우 분리 — 반대쪽 귀로 새는 소리 크기. 가운데 소리가 가장 앞에 맺히는 쪽으로")):
-            for k in HEAD_STEPS:
-                cb.addItem(names[k], k)
-            cb.setToolTip(tip)
-            cb.currentIndexChanged.connect(self._on_head)
-        pv2.addWidget(muted_label("머리"))
-        pv2.addWidget(self.cb_width)
-        pv2.addWidget(muted_label("좌우"))
-        pv2.addWidget(self.cb_shadow)
         pv2.addWidget(self.chk_room)
         self.room_sl = QSlider(Qt.Orientation.Horizontal)
         self.room_sl.setRange(0, 100)
@@ -224,15 +209,7 @@ class ExportTab(QWidget):
         st.spatial_on = self.chk_spatial.isChecked()
         st.spatial_room = self.chk_room.isChecked()
         self.chk_room.setEnabled(st.spatial_on)
-        self.cb_width.setEnabled(st.spatial_on)
-        self.cb_shadow.setEnabled(st.spatial_on)
         self._room_ui()
-        st.notify("spatial")
-
-    def _on_head(self, *_):
-        st = self.state
-        st.spatial_width = int(self.cb_width.currentData())
-        st.spatial_shadow = int(self.cb_shadow.currentData())
         st.notify("spatial")
 
     def _room_ui(self):
@@ -260,13 +237,6 @@ class ExportTab(QWidget):
                 c.setChecked(v)
                 c.blockSignals(False)
         self.chk_room.setEnabled(st.spatial_on)
-        for cb, v in ((self.cb_width, st.spatial_width), (self.cb_shadow, st.spatial_shadow)):
-            cb.setEnabled(st.spatial_on)
-            i = cb.findData(int(v))
-            if i >= 0 and cb.currentIndex() != i:
-                cb.blockSignals(True)
-                cb.setCurrentIndex(i)
-                cb.blockSignals(False)
         if self.room_sl.value() != st.spatial_room_amount:
             self.room_sl.blockSignals(True)
             self.room_sl.setValue(int(st.spatial_room_amount))
