@@ -87,8 +87,8 @@ PC 프로필(측정·AutoEQ·개인화 단계)은 건드리지 않음 — 폰 �
 - 크로스피드·리버브는 묶음에 **없음** (PC v1.3.1+): 측정과 무관한 고정 필터라 폰 앱에 같은 모델을 내장하고 앱에서 따로 켜고 양을 조절
   - 내장 파일: `docs/mobile/spatial_builtin.json` + `golden_room_L/R.wav` → 폰 `app/src/main/assets/spatial/` (`tools/make_mobile_golden.py` 가 만듦)
   - 크로스피드 IIR: 채널마다 `c = center(x)` (게인 + 바이쿼드), `왼쪽 = ipsi(c_L) + contra(c_R 를 round(delay_us·fs/1e6) 샘플 지연)`,
-    오른쪽은 거꾸로. 폰에선 컨볼루션(재생 캡처) 경로에서 IR(PEQ·좌우·프리앰프) 앞에. 프리앰프는 더 내리지 않고
-    맨 끝 리미터(2ms 미리 보기, -1 dBFS, 넘칠 때만)가 맡음 — PC(EqualizerAPO 엔 리미터가 없음)는 그대로 headroom 만큼 내림
+    오른쪽은 거꾸로. 폰에선 컨볼루션(재생 캡처) 경로에서 IR(PEQ·좌우·프리앰프) 앞에. 프리앰프는 headroom 만큼 더 내림 (PC 와 같음).
+    맨 끝 리미터(-1 dBFS)는 안전장치로만
   - 리버브 = PC `reverb_paths` 와 같은 식: 100% 방 IR × 10^(−(drr−9)/20), 1/3 옥타브 파워로 음색 맞춤 최소 위상 FIR,
     `fix*(D+R) − D` 를 크로스피드 출력에 더함. 기준값: `golden.json` 의 `reverb` (양 30%) → `golden_reverb30_*.wav`
   - v1.3.0 PC 는 크로스피드를 켜면 `spatial` 키를 보냈음 — 폰 앱은 무시
