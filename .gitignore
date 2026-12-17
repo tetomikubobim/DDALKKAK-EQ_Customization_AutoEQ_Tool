@@ -14,3 +14,10 @@ dist/
 .vscode/
 .idea/
 *.log
+
+# 엔진 빌드 결과
+engine/**/out/
+# 스템 분리 DLL (engine/third_party/onnxruntime/get.py 가 받음)
+engine/third_party/onnxruntime/bin/
+# 받을 메일 주소가 든 로그 접수 스크립트 (공개 저장소에 안 올림)
+tools/feedback/Code.local.gs

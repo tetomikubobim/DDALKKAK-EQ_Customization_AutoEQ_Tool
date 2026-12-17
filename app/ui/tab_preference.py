@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton, Q
 
 from ..audio.sources import load_signal
 from ..core.targets import Pref, preset_levels, level_at, MOA_AVG, MOA_FAMILY
-from .common import heading, hint, page_header, callout, Card, button_row, muted_label
+from .common import hint, page_header, callout, Card, button_row, muted_label, confirm_refit
 from . import theme
 from .theme import role
 from .music import MusicPicker, SeekBar
@@ -350,8 +350,9 @@ class PreferenceTab(QWidget):
         avg = cands[0]
         if not st.pref_ready():
             # 프리셋들은 DF + 틸트 0 기준이라 그 기준으로 기기 보정을 맞춰 둠
+            refit = confirm_refit(self, st)
             st.apply_candidate(avg[1], avg[2])
-            if st.measurement is not None:
+            if st.measurement is not None and refit:
                 try:
                     st.run_fit()
                 except Exception:  # noqa: BLE001

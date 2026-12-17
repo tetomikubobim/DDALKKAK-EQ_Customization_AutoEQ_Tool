@@ -339,7 +339,9 @@ def main():
     cal._seal(); cal._seal_answer(1); cal._seal_answer(0)
     assert "정상" in cal.seal_lb.text()
     row = {c.key: i for i, c in enumerate(CAL_STEPS)}
-    assert w.nav.item(0).text().startswith("✓") and not w.nav.item(1).text().startswith("✓"), "사이드바 완료 표시"
+    assert w.steps_done()[0] and w.nav.count() == 4 and w.nav.item(0).text().startswith("✓") \
+        and not w.nav.item(1).text().startswith("✓"), "사이드바 완료 표시"
+    assert "기기 보정" in w.nav.item(0).text() and "개인화" in w.nav.item(1).text(), "개인화 창에서도 측정 · AutoEQ 부터"
     assert cal.btn_begin.isEnabled() and cal.btn_begin.text() == "▶ 개인화 시작", cal.btn_begin.text()
     assert cal.passes == 1, "기본 1바퀴 (흔들린 단계만 한 번 더)"
     cal.pass_sb.setValue(3)                                        # 여러 바퀴 흐름 확인 (설정으로 늘릴 수 있음)
@@ -1016,7 +1018,8 @@ def main():
         assert np.allclose(l[:, 0], r[:, 1], atol=1e-6) and np.allclose(l[:, 1], r[:, 0], atol=1e-6)
     assert st.to_profile().spatial == {"on": True, "room": True, "amount": 50}
     # 리버브 양: 슬라이더(%) → 멈추면 한 번 다시 만듦 · 프로필에 저장
-    assert ex.room_sl.isVisible() and ex.room_lb.text() == "50%"
+    assert ex.room_sl.hide_forever and ex.room_lb.text() == "50%", "크로스피드·리버브는 메인 창 블록에서 켬 (여기선 숨김)"
+    assert "리버브 50%" in ex.spatial_lb.text() and "크로스피드" in ex.spatial_lb.text()
     ex.room_sl.setValue(20); ex._apply_room_amount()
     assert st.spatial_room_amount == 20 and st.spatial_room_arg() == 20 and ex.room_lb.text() == "20%"
     from app.core.profile import Profile as _P0
@@ -1028,9 +1031,7 @@ def main():
     ex._save_apo()
     assert any(k == "question" and "리버브" in a[0] for k, a in QMB.log), QMB.log
     assert "Copy: XL=R XR=L" in (TMP / "rv.txt").read_text(encoding="utf-8")
-    QMB.log.clear()
-    ex._copy_apo()
-    assert any(k == "question" for k, _ in QMB.log)
+    assert ex.btn_apo.text().startswith("txt 파일로")
     from app.core.profile import Profile as _P
     assert _P.from_dict(st.to_profile().to_dict()).spatial["on"]
     ex.chk_spatial.setChecked(False); ex.chk_room.setChecked(False)
@@ -1078,23 +1079,26 @@ def main():
     assert dt.q_hi.value() == 1.7
     assert st.fit is not None
 
-    # 닫기: 프로필 파일이 있으면 저장 안 한 변경을 물어보고, 없으면(새 프로필) 묻지 않고 닫음
+    # 닫기: 개인화 창은 그냥 닫힘 (프로그램은 계속). 종료할 때만 저장 안 한 변경을 물어봄
     class _CloseEv:
         ignored = False
 
         def ignore(self):
             self.ignored = True
+
+        def isAccepted(self):
+            return not self.ignored
     st.set_tilt(st.tilt); st.notify("ear"); assert w._dirty and w._current_path
-    QMB.question = staticmethod(lambda *a: (QMB.log.append(("question", a[1:])), QMB.StandardButton.No)[1])
     n_q, ev = len(QMB.log), _CloseEv()
     w.closeEvent(ev)
-    assert len(QMB.log) == n_q + 1 and ev.ignored, "파일 있는 프로필: 물어보고, 아니요면 안 닫음"
+    assert len(QMB.log) == n_q and not ev.ignored, "창 닫기는 묻지 않음"
+    QMB.question = staticmethod(lambda *a: (QMB.log.append(("question", a[1:])), QMB.StandardButton.No)[1])
+    assert not w.confirm_quit() and len(QMB.log) == n_q + 1, "파일 있는 프로필: 종료할 때 물어보고, 아니요면 안 끝냄"
     QMB.question = staticmethod(lambda *a: (QMB.log.append(("question", a[1:])), QMB.StandardButton.Yes)[1])
     w._new_profile()
     st.set_tilt(st.tilt); st.notify("ear"); assert w._dirty and w._current_path is None
-    n_q, ev = len(QMB.log), _CloseEv()
-    w.closeEvent(ev)
-    assert len(QMB.log) == n_q and not ev.ignored, "새 프로필: 묻지 않고 닫음"
+    n_q = len(QMB.log)
+    assert w.confirm_quit() and len(QMB.log) == n_q, "새 프로필: 묻지 않음"
 
     warns = [x for x in QMB.log if x[0] == "warning"]
     assert not warns, warns

@@ -1,8 +1,8 @@
-"""업데이트: 버전 비교 · 릴리스 고르기 · zip 검사 · 폴더 교체(되돌리기 포함) · 버튼 흐름 (네트워크 없이)."""
+"""업데이트: 버전 비교 · 릴리스 고르기 · 받은 설치 파일 검사 · 설치 명령 · 버튼 흐름 (네트워크 없이)."""
+import hashlib
 import os
 import sys
 import tempfile
-import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -10,8 +10,6 @@ sys.path.insert(0, str(ROOT))
 os.environ["APPDATA"] = tempfile.mkdtemp(prefix="ddalkkak_test_appdata_")   # 사용자 설정을 건드리지 않게
 
 from app.core import update as upd, paths  # noqa: E402
-
-EXE = upd.EXE_NAME
 
 
 def test_versions():
@@ -24,17 +22,18 @@ def test_versions():
 def _rel(**k):
     d = {"tag_name": "v9.1.0", "html_url": f"https://github.com/{upd.REPO}/releases/tag/v9.1.0", "body": "고친 것",
          "assets": [{"name": "notes.txt", "browser_download_url": upd.ASSET_PREFIX + "v9.1.0/notes.txt"},
-                    {"name": "DDALKKAK_EQ_v9.1.0.zip", "size": 123,
-                     "browser_download_url": upd.ASSET_PREFIX + "v9.1.0/DDALKKAK_EQ_v9.1.0.zip"}]}
+                    {"name": "DDALKKAK_EQ_v9.1.0.zip", "size": 5, "browser_download_url": upd.ASSET_PREFIX + "v9.1.0/DDALKKAK_EQ_v9.1.0.zip"},
+                    {"name": "DDALKKAK_EQ_setup_v9.1.0.exe", "size": 123, "digest": "sha256:ABcd",
+                     "browser_download_url": upd.ASSET_PREFIX + "v9.1.0/DDALKKAK_EQ_setup_v9.1.0.exe"}]}
     d.update(k)
     return lambda url: d
 
 
 def test_latest_release():
     r = upd.latest_release(_rel())
-    assert r.version == "9.1.0" and r.newer and r.asset_url.endswith(".zip") and r.asset_size == 123 and r.notes == "고친 것"
+    assert r.version == "9.1.0" and r.newer and r.asset_url.endswith("_setup_v9.1.0.exe") and r.asset_size == 123 and r.notes == "고친 것" and r.sha256 == "abcd"
     # 다른 곳의 파일·페이지는 안 씀
-    r = upd.latest_release(_rel(assets=[{"name": "x.zip", "browser_download_url": "https://evil.example/x.zip"}],
+    r = upd.latest_release(_rel(assets=[{"name": "DDALKKAK_EQ_setup_v9.1.0.exe", "browser_download_url": "https://evil.example/x.exe"}],
                                 html_url="https://evil.example/"))
     assert r.asset_url is None and r.page_url == upd.RELEASES_PAGE
     assert upd.latest_release(_rel(prerelease=True)) is None and upd.latest_release(_rel(tag_name="nightly")) is None
@@ -50,72 +49,41 @@ def test_latest_release():
         pass
 
 
-def _make_zip(path: Path, files: dict):
-    with zipfile.ZipFile(path, "w") as z:
-        for name, data in files.items():
-            z.writestr(name, data)
-    return path
-
-
-def test_extract():
+def test_check_setup():
     t = Path(tempfile.mkdtemp())
-    z = _make_zip(t / "a.zip", {f"DDALKKAK_EQ/{EXE}": "new", "DDALKKAK_EQ/_internal/a.dll": "x",
-                                "DDALKKAK_EQ/읽어주세요.txt": "한글"})
-    root = upd.extract(z, t / "out")
-    assert root.name == "DDALKKAK_EQ" and (root / EXE).read_text() == "new" and (root / "읽어주세요.txt").exists()
-    for bad in ({"../evil.txt": "x", f"D/{EXE}": "", "D/_internal/a": ""}, {"D/readme.txt": "no exe"}):
+    data = b"MZ" + bytes(1000)
+    ok = dict(asset_size=len(data), sha256=hashlib.sha256(data).hexdigest())
+    f = t / "s.exe"
+
+    def check(blob, **k):
+        f.write_bytes(blob)
+        return upd.check_setup(f, upd.Release("9.0.0", "v9.0.0", "", "", "s.exe", notes="", **{**ok, **k}))
+    assert check(data) == f and check(data, sha256="", asset_size=0) == f
+    for blob, k in ((data[:-1], {}), (b"MZ" + bytes([1]) * 1000, {}), (b"PK" + bytes(1000), dict(sha256=""))):
         try:
-            upd.extract(_make_zip(t / "b.zip", bad), t / "out2")
-            raise AssertionError(bad)
+            check(blob, **k)
+            raise AssertionError("거부해야 함")
         except IOError:
-            pass
+            assert not f.exists(), "이상한 파일은 지움"
 
 
-def _install(d: Path, ver: str, extra=()):
-    (d / "_internal").mkdir(parents=True)
-    (d / EXE).write_text(ver)
-    (d / "_internal" / f"{ver}.dll").write_text(ver)
-    for f in extra:
-        (d / f).write_text("user")
-    return d
-
-
-def test_apply_update():
-    t = Path(tempfile.mkdtemp())
-    dst = _install(t / "app", "old", extra=("내 메모.txt",))
-    src = _install(t / "new" / "DDALKKAK_EQ", "new")
-    (src / "LICENSE.txt").write_text("mit")
-    upd.apply_update(src, dst)
-    assert (dst / EXE).read_text() == "new" and (dst / "LICENSE.txt").exists()
-    assert sorted(p.name for p in (dst / "_internal").iterdir()) == ["new.dll"], "_internal 은 통째로 바뀜"
-    assert (dst / "내 메모.txt").read_text() == "user", "사용자 파일은 그대로"
-    assert not list(dst.glob("*.old"))
-    # 중간에 실패하면 원래대로
-    dst2 = _install(t / "app2", "old")
-    real = upd.shutil.copy2
-    calls = {"n": 0}
-
-    def flaky(a, b, *k, **kw):
-        calls["n"] += 1
-        raise OSError("디스크 꽉 참")
-    upd.shutil.copy2 = flaky
-    real_retry = upd._retry
-    upd._retry = lambda fn, tries=1, delay=0: fn()
+def test_launch_setup():
+    got = []
+    real = upd.subprocess.Popen
+    upd.subprocess.Popen = lambda args, **k: got.append((args, k))
+    os.environ["_PYI_APPLICATION_HOME_DIR"] = "x"
     try:
-        upd.apply_update(src, dst2)
-        raise AssertionError("실패해야 함")
-    except OSError:
-        pass
+        upd.launch_setup(Path("C:/t/s.exe"), Path("C:/내 폴더/app"))
     finally:
-        upd.shutil.copy2 = real
-        upd._retry = real_retry
-    assert (dst2 / EXE).read_text() == "old" and (dst2 / "_internal" / "old.dll").exists(), "되돌림"
-    assert not list(dst2.glob("*.old")) and not (dst2 / "LICENSE.txt").exists()
-    try:
-        upd.apply_update(src, t / "empty")
-        raise AssertionError("exe 없는 폴더는 거부")
-    except IOError:
-        pass
+        upd.subprocess.Popen = real
+        del os.environ["_PYI_APPLICATION_HOME_DIR"]
+    args, k = got[0]
+    assert "/SILENT" in args and "/UPDATE=1" in args and args[-1].startswith("/DIR=") and "내 폴더" in args[-1]
+    assert "_PYI_APPLICATION_HOME_DIR" not in k["env"] and k["env"].get("PATH")
+    iss = (ROOT / "installer" / "DDALKKAK_EQ.iss").read_text("utf-8-sig")
+    main = (ROOT / "main.py").read_text("utf-8")
+    assert "{param:UPDATE|0}" in iss and "DDALKKAK_EQ_instance_lock" in iss and "DDALKKAK_EQ_instance_lock" in main
+    assert upd.SETUP_NAME.match("DDALKKAK_EQ_setup_v2.0.0.exe") and not upd.SETUP_NAME.match("DDALKKAK_EQ_TEST_setup_v2.0.0.exe")
 
 
 def test_button_flow():
@@ -134,7 +102,7 @@ def test_button_flow():
         n = len(QMB.log)
         btn.click()
         assert QMB.log[n][0] == "info" and "최신" in QMB.log[n][1][1], QMB.log[n:]
-        rel = upd.Release("99.0.0", "v99.0.0", upd.RELEASES_PAGE, upd.ASSET_PREFIX + "v99.0.0/x.zip", "x.zip", 0, "새 기능")
+        rel = upd.Release("99.0.0", "v99.0.0", upd.RELEASES_PAGE, upd.ASSET_PREFIX + "v99.0.0/x.exe", "x.exe", 0, "새 기능")
         upd.latest_release = lambda: rel
         opened = []
         c._open_page = lambda url: opened.append(url)
@@ -160,6 +128,20 @@ def test_button_flow():
         assert len(QMB.log) == n and btn.text() != "확인 중…"
         c.check(manual=True)
         assert QMB.log[n][0] == "warning"
+        # 받기 → 검사 → 다시 시작 → 설치 파일 실행
+        QMB.question = staticmethod(lambda *a: (QMB.log.append(("question", a[1:])), QMB.StandardButton.Yes)[1])
+        upd.latest_release = lambda: rel
+        keep = upd.can_self_update, upd.download, upd.launch_setup
+        ran = []
+        upd.can_self_update = lambda: (True, "")
+        upd.download = lambda url, dest, **k: (dest.write_bytes(b"MZ123"), dest)[1]
+        upd.launch_setup = lambda f: ran.append(f.read_bytes())
+        w.close = lambda: c.apply_on_close()
+        try:
+            c.check(manual=True)
+        finally:
+            upd.can_self_update, upd.download, upd.launch_setup = keep
+        assert ran == [b"MZ123"], QMB.log[-2:]
     finally:
         upd.latest_release = real
         QMB.question = staticmethod(lambda *a: (QMB.log.append(("question", a[1:])), QMB.StandardButton.Yes)[1])

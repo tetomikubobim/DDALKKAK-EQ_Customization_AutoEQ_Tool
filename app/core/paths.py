@@ -8,7 +8,7 @@ from pathlib import Path
 
 APP_NAME = "DDALKKAK EQ"          # 영문 이름
 APP_NAME_KO = "딸깍EQ"             # 한글 이름
-APP_VERSION = "1.4.1"             # 릴리스 태그(v1.0.0)와 같게 — 업데이트 확인이 이 값과 비교함
+APP_VERSION = "2.0.0"                 # 릴리스 태그(v1.0.0)와 같게 — 업데이트 확인이 이 값과 비교함
 APP_TITLE = f"{APP_NAME} - {APP_NAME_KO}"
 DATA_DIR_NAME = "DDALKKAK_EQ"     # %APPDATA% 폴더 · exe 이름 (공백 없이)
 OLD_DATA_DIR_NAME = "PersonalEQ"  # 예전 이름 — 처음 실행 때 프로필 등을 새 폴더로 복사
@@ -44,6 +44,17 @@ def user_dir() -> Path:
                 pass
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def fault_log() -> Path:
+    """파이썬 밖에서 죽은 자리를 적을 파일. 지난번에 적힌 것이 있으면 fault.prev.log 로 남겨 둠 (문제 보고서에 넣게)."""
+    p = user_dir() / "fault.log"
+    try:
+        if p.stat().st_size:
+            os.replace(p, p.with_name("fault.prev.log"))
+    except OSError:                      # 처음이거나, 먼저 켜진 프로그램이 쓰는 중
+        pass
+    return p
 
 
 def user_targets_dir() -> Path:

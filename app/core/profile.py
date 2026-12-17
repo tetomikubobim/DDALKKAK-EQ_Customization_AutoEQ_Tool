@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import os
 import re
 from pathlib import Path
 
@@ -41,6 +42,9 @@ class Profile:
     target_points: list[tuple[float, float]] = field(default_factory=list)          # 적용된 점 편집 (Hz, dB)
     target_points_pending: list[tuple[float, float]] = field(default_factory=list)  # 편집 중 (AutoEQ 전)
     spatial: dict = field(default_factory=dict)            # HRTF 크로스피드 {"on": bool, "room": bool, "amount": 리버브 양 %}
+    # 메인 창 · 필터 표에서 손으로 고친 것: {"device": 기기 보정을 고쳤는지, "rest": 취향·개인화 필터를 대신하는 목록 | None,
+    #  "base": 고칠 때 계산으로 나온 취향·개인화 필터 (나중에 값이 바뀌었는지 비교용)}
+    hand: dict = field(default_factory=dict)
     version: int = PROFILE_VERSION          # 읽어 온 파일의 형식 버전 (예전 프로필 호환 처리에 씀)
 
     def to_dict(self) -> dict:
@@ -70,6 +74,7 @@ class Profile:
             "moa_trials": self.moa_trials,
             "group_result": self.group_result,
             "spatial": dict(self.spatial),
+            **({"hand": self.hand} if self.hand else {}),
         }
 
     @staticmethod
@@ -99,6 +104,7 @@ class Profile:
             target_points=_points(d.get("target_points", [])),
             # 예전(v3) 프로필엔 없음. 편집 중 값이 없으면 적용된 값과 같게
             target_points_pending=_points(d.get("target_points_pending", d.get("target_points", []))),
+            hand=dict(d.get("hand") or {}),
             spatial={"on": bool((d.get("spatial") or {}).get("on", False)),
                      "room": bool((d.get("spatial") or {}).get("room", False)),
                      "amount": int(min(100, max(0, float((d.get("spatial") or {}).get("amount", 50)))))},
@@ -118,20 +124,22 @@ def _points(raw) -> list[tuple[float, float]]:
 
 
 def safe_filename(name: str) -> str:
-    s = re.sub(r'[\\/:*?"<>|]+', "_", name).strip().strip(".")
+    s = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", name).strip().strip(".")
+    if re.fullmatch(r"(?i)(con|prn|aux|nul|com\d|lpt\d)(\..*)?", s):      # Windows 가 장치로 읽는 이름
+        s = "_" + s
     return s or "profile"
 
 
 def save_profile(p: Profile, folder: Path | None = None) -> Path:
-    path = profile_path(p.name, folder)
-    path.write_text(json.dumps(p.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
-    return path
+    return save_profile_to(p, profile_path(p.name, folder))
 
 
 def save_profile_to(p: Profile, path) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(p.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp = path.with_name(path.name + ".tmp")                 # 쓰다가 꺼져도 원래 파일이 남게
+    tmp.write_text(json.dumps(p.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
     return path
 
 

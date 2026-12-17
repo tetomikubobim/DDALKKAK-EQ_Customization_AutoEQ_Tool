@@ -202,6 +202,83 @@ def test_pairing_persist_and_reset():
     assert c["id"] != a["id"] and c["token"] != a["token"]
 
 
+def test_scope_classify_and_convert():
+    from app.core import engine_ctl, phone_scope as ps
+    peq = "Preamp: -3 dB\nFilter 1: ON PK Fc 1000 Hz Gain -2.5 dB Q 1.4\nFilter 2: ON LSC Fc 105 Hz Gain 4 dB Q 0.7\n" \
+          "Filter 3: OFF HP Fc 20 Hz\nChannel: all\n"
+    assert ps.classify_preset_text(peq)[0] == ps.CONVERTIBLE
+    w, why = ps.classify_preset_text("Convolution: brir.wav\nCopy: L=R\nFilter: ON HP Fc 30 Hz\nChannel: C\n")
+    assert w == ps.PC_ONLY and "컨볼루션" in why and "채널 섞기" in why and "PK" in why and "L/R" in why, why
+    assert ps.apo_peq_filters(peq) == [{"type": "PK", "fc": 1000.0, "gain": -2.5, "q": 1.4},
+                                       {"type": "LSC", "fc": 105.0, "gain": 4.0, "q": 0.7}]
+    name = ps.preset_to_profile("HD600 AutoEQ", peq)
+    name2 = ps.preset_to_profile("HD600 AutoEQ", peq)
+    assert name == "HD600 AutoEQ" and name2 == "HD600 AutoEQ (2)"
+    from app.core.profile import load_profile, profile_path
+    p = load_profile(profile_path(name))
+    assert [(f.kind, f.fc, f.gain) for f in p.device_fit] == [("PK", 1000.0, -2.5), ("LSC", 105.0, 4.0)]
+    try:
+        ps.preset_to_profile("x", "VSTPlugin: Library a.vst3\n")
+        raise AssertionError("VST 프리셋은 거부해야 함")
+    except ValueError:
+        pass
+    # 엔진 설정 폴더 (예전 형식 → 체인으로 옮겨짐): 프리셋 2개(하나는 PEQ) · VST · 방 보정 (업믹스는 이제 없어서 빠짐)
+    info = engine_ctl.EngineInfo(True, "C:\\x", str(TMP / "eng" / "config" / "config.txt"), 1)
+    engine_ctl.write_profile("Preamp: -1 dB\n", True, info)
+    for n, text in (("peq", peq), ("brir", "Convolution: brir.wav\n")):
+        src = TMP / f"{n}.txt"
+        src.write_text(text, "utf-8")
+        r = engine_ctl.import_and_mark(src, info)
+        engine_ctl.set_imported_enabled(r.folder.name, True, info)
+    engine_ctl.save_plugins([engine_ctl.PluginEntry("XTC Plug", "C:\\x.vst3", "VST3"),
+                             engine_ctl.PluginEntry("꺼둔 것", "C:\\y.vst3", "VST3", enabled=False)], info)
+    (engine_ctl.config_path(info).parent / "speaker.json").write_text('{"enabled": true, "upmix": true, "correction": "single"}', "utf-8")
+    blocks = ps.engine_blocks(info)
+    got = {(b.kind, b.name): b.where for b in blocks}
+    assert got[("profile", "지금 프로필")] == ps.PHONE
+    assert got[("preset", "peq")] == ps.CONVERTIBLE and got[("preset", "brir")] == ps.PC_ONLY
+    assert got[("vst", "XTC Plug")] == ps.PC_ONLY and ("vst", "꺼둔 것") not in got
+    assert got[("room", "방 보정 · 유사 디락")] == ps.PC_ONLY and not any(k == "upmix" for k, _n in got)
+    txt = ps.summary_text(blocks)
+    assert "PC 에서만" in txt and "방 보정" in txt and "프로필로 옮기면" in txt
+    # v2 블록: 크로스피드 · 리버브 블록 → '폰 앱에 내장' 한 줄, PEQ 블록 → PC 에서만
+    from app.core import chains as _ch
+    setup = _ch.load(info)
+    setup.main_chain().blocks += [_ch.Block.new("crossfeed"), _ch.Block.new("reverb"),
+                                  _ch.Block.new("peq", filters=[_ch.new_filter()])]
+    _ch.save(setup, info)
+    got2 = {(b.kind, b.where) for b in ps.engine_blocks(info)}
+    assert ("crossfeed", ps.BUILTIN) in got2 and ("peq", ps.PC_ONLY) in got2 and ("reverb", ps.PC_ONLY) not in got2
+    # /v1/info 에 실림
+    b, w = _bundle()
+    link = pl.PhoneLink(lambda: (b, w), pc_name="PC")
+    link.scope = ps.info_payload(blocks)
+    link.start(host="127.0.0.1", port=0, discovery=False)
+    try:
+        code, body = _get(link.port, "/v1/info", link.token)
+        sc = json.loads(body)["scope"]
+        assert code == 200 and {"kind": "vst", "name": "XTC Plug", "where": "pc", "why": "VST3 플러그인"} in sc
+    finally:
+        link.stop()
+
+
+def test_upload_limits():
+    """폰이 보낸 값이 터무니없으면 범위 안으로, 숫자가 아니면 거절. 파일 이름도 안전하게."""
+    from app.core import profile, squig
+    from app.core.phone_link import profile_from_phone
+    r = {"version": 1, "target": {"rig": "5128"}, "device_fit": [{"type": "PK", "fc": 1000, "gain": 900, "q": 0.0001}]}
+    p = profile_from_phone({"name": "x", "recipe": r})
+    assert p.device_fit[0].gain == 30 and p.device_fit[0].q == 0.1
+    r["device_fit"][0]["gain"] = float("nan")
+    for bad in (lambda: profile_from_phone({"name": "x", "recipe": r}), lambda: squig.http_get("file:///C:/Windows/win.ini")):
+        try:
+            bad()
+            raise AssertionError("거부해야 함")
+        except ValueError:
+            pass
+    assert profile.safe_filename("CON") == "_CON" and profile.safe_filename("a\n..\\b") == "a_.._b"
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in list(globals().items()):

@@ -8,6 +8,7 @@ EQ 앱은 프리앰프 때문에 시스템 볼륨을 크게 올려 두는 경우
 """
 from __future__ import annotations
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QMessageBox, QStyle, QApplication
 
 _ICON = {
@@ -29,6 +30,7 @@ def quiet_box(kind: str, parent, title: str, text: str, buttons=None,
               defaultButton=QMessageBox.StandardButton.NoButton) -> QMessageBox.StandardButton:
     box = QMessageBox(parent)
     box.setWindowTitle(title)
+    box.setTextFormat(Qt.TextFormat.PlainText)      # 파일 · 곡 이름이 HTML 로 읽히지 않게
     box.setText(text)
     box.setStandardButtons(buttons if buttons is not None else _DEFAULT_BUTTONS[kind])
     if defaultButton != QMessageBox.StandardButton.NoButton:

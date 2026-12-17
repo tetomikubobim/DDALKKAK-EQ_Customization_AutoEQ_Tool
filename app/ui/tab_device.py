@@ -13,7 +13,7 @@ from PySide6.QtCore import Qt, QTimer, QEvent
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QComboBox, QPushButton, QLabel,
                                QFileDialog, QSpinBox, QDoubleSpinBox, QMessageBox, QApplication, QCheckBox,
-                               QScrollArea, QGroupBox, QButtonGroup, QSplitter)
+                               QScrollArea, QButtonGroup, QSplitter)
 
 from ..core import paths
 from ..core.export import equalizer_apo_text
@@ -22,7 +22,7 @@ from ..core.fr import GRID, align_to, load_on_grid, read_fr_file
 from ..core.profile import safe_filename
 from ..core.targets import RIGS, KINDS, KIND_LABELS, TILT_RANGE, measurement_target_text, is_measurement_target
 from ..core.fitting import AUTOEQ_SAFE_HI
-from .common import FRPlot, Y_SPANS, heading, hint, y_span, Card, button_row, muted_label, hline, status_label
+from .common import FRPlot, Y_SPANS, heading, hint, y_span, Card, button_row, muted_label, hline, status_label, confirm_refit
 from . import theme
 from .theme import role
 
@@ -64,9 +64,9 @@ def ask_meas_pick_dialog(parent, names: list[str], chans, target, mismatch: floa
     for i, (nm, c) in enumerate(zip(names, chans)):
         plot.set_curve(f"ch{i}", align_to(np.asarray(c), ref), MEAS_COLORS[i % len(MEAS_COLORS)], 1.6,
                        name=channel_label(nm, i))
-    plot.set_curve("avg", align_to(avg, ref), "#111111", 1.4, dash=True, name="평균")
+    plot.set_curve("avg", align_to(avg, ref), theme.INK, 1.4, dash=True, name="평균")
     if target is not None:
-        plot.set_curve("target", target, "#8E8E93", 1.2, dash=True, name="타겟")
+        plot.set_curve("target", target, theme.GRAY_CURVE, 1.2, dash=True, name="타겟")
     lay.addWidget(plot, 1)
     if mismatch is not None and mismatch > 1.5:
         txt = (f"⚠ 좌우 모양 차이가 커요 (100Hz~8kHz RMS {mismatch:.1f} dB). 한쪽이 잘못 측정됐을 수 있어요. "
@@ -87,10 +87,90 @@ def ask_meas_pick_dialog(parent, names: list[str], chans, target, mismatch: floa
     dlg.exec()
     return choice["v"]
 
+def default_target(state, kind: str | None, rig: str | None = None):
+    """측정을 불러왔을 때 처음 고를 타겟: 이어폰 = Harman 2025 MoA 평균, 헤드폰 · 모름 = DF. 5128 이 아닌 장비는 앱 기본."""
+    rig = rig or state.rig
+    specs = state.targets.get((rig, kind or state.kind), [])
+    df = next((s for s in specs if s.is_df and not s.is_moa), None)
+    if rig == "5128" and kind != "IEM":
+        want = df
+    elif rig == "5128":
+        want = next((s for s in specs if s.is_moa), None)
+    else:
+        want = next((s for s in specs if not s.is_df), None)
+    return want or df or (specs[0] if specs else None)
+
+
+def ask_target_dialog(parent, state, kind: str | None, spec):
+    """측정을 불러온 다음: 기기 종류와 타겟 고르기 (그래프로 미리 봄). 반환 (종류 | None = 모름, 타겟) 또는 None (닫음 = 추천대로)."""
+    from PySide6.QtWidgets import QDialog
+    from ..core.targets import personal_target
+    dlg = QDialog(parent)
+    dlg.setWindowTitle("타겟 고르기")
+    dlg.resize(820, 560)
+    lay = QVBoxLayout(dlg)
+    lay.addWidget(heading("어떤 소리에 맞출까요?"))
+    why = hint("")
+    lay.addWidget(why)
+    kind_cb, target_cb, rig_cb = QComboBox(), QComboBox(), QComboBox()
+    rig_cb.addItems(RIGS)
+    rig_cb.setToolTip("측정을 잰 장비. 장비가 적힌 측정은 자동으로 맞춰져요. 타겟은 장비마다 달라요.")
+    for text, k in (("이어폰", "IEM"), ("헤드폰", "HP"), ("모름", None)):
+        kind_cb.addItem(text, k)
+    target_cb.setMinimumWidth(320)
+    lay.addLayout(button_row(muted_label("기기 종류"), kind_cb, theme.SP3, muted_label("타겟"), target_cb,
+                             theme.SP3, muted_label("측정 장비"), rig_cb))
+    plot = FRPlot(y_range=(-20, 20))
+    lay.addWidget(plot, 1)
+    ok = QPushButton("적용")
+    role(ok, "primary")
+    ok.setDefault(True)
+    ok.clicked.connect(dlg.accept)
+    lay.addLayout(button_row(None, ok))
+    shown: list = []
+
+    def draw(*_):
+        i = target_cb.currentIndex()
+        if not 0 <= i < len(shown):
+            return
+        s = shown[i]
+        t = personal_target(s.curve(), s.default_pref(), s.default_tilt)
+        plot.set_curve("target", t, theme.ACCENT, 1.8, dash=True, name=s.name)
+        if state.measurement is not None:
+            plot.set_curve("meas", align_to(np.asarray(state.measurement), t), theme.INK, 1.4, name="불러온 측정")
+
+    def fill(select=None):
+        k, rig = kind_cb.currentData(), rig_cb.currentText()
+        why.setText(("이어폰은 Harman 2025 MoA 평균, 헤드폰은 5128 DF 가 기본이에요. " if rig == "5128" else
+                     f"{rig} 장비로 잰 측정은 Harman 타겟이 기본이에요 (이어폰 IE 2019, 헤드폰 OE 2018). ")
+                    + "잘 모르겠으면 그대로 '적용'을 누르세요. 나중에 '자세히'에서 바꿀 수 있어요.")
+        shown[:] = state.targets.get((rig, k or state.kind), [])
+        base = default_target(state, k, rig)
+        sel = select if any(s is select for s in shown) else base
+        target_cb.blockSignals(True)
+        target_cb.clear()
+        for s in shown:
+            target_cb.addItem(s.name + ("  (기본)" if s is base else ""))
+        target_cb.setCurrentIndex(next((i for i, s in enumerate(shown) if s is sel), -1))
+        target_cb.blockSignals(False)
+        draw()
+
+    kind_cb.setCurrentIndex({"IEM": 0, "HP": 1}.get(kind, 2))
+    rig_cb.setCurrentText(state.rig)
+    fill(spec)
+    kind_cb.currentIndexChanged.connect(lambda _i: fill())
+    rig_cb.currentIndexChanged.connect(lambda _i: fill())
+    target_cb.currentIndexChanged.connect(draw)
+    if not dlg.exec():
+        return None
+    i = target_cb.currentIndex()
+    return (kind_cb.currentData(), shown[i]) if 0 <= i < len(shown) else None
+
+
 def ask_ear_off_dialog(parent, name: str, from_meas: bool, current_off: bool | None) -> tuple[bool, bool] | None:
     """
     내 타겟을 고를 때: 이 타겟에 개인화를 쓸지. 반환 (개인화 뺌, 다음에도 물어봄) 또는 None (닫음 = 그대로).
-    from_meas: '타겟 업로드'로 다른 기기의 측정에서 만든 타겟 (이때는 빼기를 추천).
+    from_meas: '타겟 불러오기'로 다른 기기의 측정에서 만든 타겟 (이때는 빼기를 추천).
     """
     from PySide6.QtWidgets import QDialog
     dlg = QDialog(parent)
@@ -248,10 +328,12 @@ class AdjustBox(QWidget):
 
 
 class DeviceTab(QWidget):
-    def __init__(self, state, playback=None, parent=None):
+    def __init__(self, state, playback=None, parent=None, personal: bool = True):
+        """personal: 개인화 창의 기기 보정 단계. False = 메인 창 Auto EQ (개인화가 없어서 '개인화 빼기'를 안 물음)."""
         super().__init__(parent)
         self.state = state
         self.pb = playback
+        self.personal = personal
         self._updating = False
         self.rows: list[PeqRow] = []
         self._refit_timer = QTimer(self)
@@ -260,8 +342,10 @@ class DeviceTab(QWidget):
         self._refit_timer.timeout.connect(self._auto_refit)
         self.ask_meas_pick = ask_meas_pick_dialog      # 테스트에서 바꿔 끼울 수 있게
         self.ask_ear_off = ask_ear_off_dialog
+        self.ask_target = ask_target_dialog
         self._dragging = False                          # 그래프 점을 끄는 중
         from .squig_dialog import pick_squig_measurement
+        self._rig_before: str | None = None             # 측정에 맞춰 장비를 자동으로 바꾸기 전의 장비
         self.open_squig = pick_squig_measurement        # 테스트에서 바꿔 끼울 수 있게
 
         root = QHBoxLayout(self)
@@ -274,7 +358,7 @@ class DeviceTab(QWidget):
         ll.setSpacing(theme.SP3)
 
         # ---- 카드: 측정치 ----
-        c_meas = Card("측정치", help_text="Squiglink 에서 기기를 검색해 측정(L/R)을 바로 불러오거나, PC 의 측정 파일(txt/csv)·"
+        c_meas = Card("측정치", help_text="Squiglink · oratory1990 측정에서 기기를 검색해 측정(L/R)을 바로 불러오거나, PC 의 측정 파일(txt/csv)·"
                                        "그래프 캡처(png/jpg)를 넣어요. 타겟 파일도 여기서 올려요.")
         dev = QGridLayout()
         dev.setHorizontalSpacing(theme.SP2)
@@ -290,16 +374,22 @@ class DeviceTab(QWidget):
         dev.setColumnStretch(1, 1)
         dev.setColumnStretch(3, 1)
         c_meas.body.addLayout(dev)
-        self.btn_fr = QPushButton("FR 업로드")
+        self.btn_fr = QPushButton("측정 불러오기")
         role(self.btn_fr, "primary")
-        self.btn_fr.setToolTip("Squiglink 사이트에서 기기를 검색해 측정(L/R)을 바로 불러오거나, PC 의 측정 파일(txt/csv)이나 "
+        self.btn_fr.setToolTip("Squiglink · oratory1990 측정에서 기기를 검색해 측정(L/R)을 바로 불러오거나, PC 의 측정 파일(txt/csv)이나 "
                                "그래프 캡처(png/jpg)를 골라요. "
                                "지금 장비·종류와 같은 측정인지는 직접 확인해 주세요 (다르면 주황색).")
-        self.btn_target_up = QPushButton("타겟 업로드")
+        self.btn_target_up = QPushButton("타겟 불러오기")
         self.btn_target_up.setToolTip("PC 의 타겟 txt 를 넣거나, Squiglink 에서 다른 기기의 측정을 찾아 타겟으로 삼아요.")
         c_meas.body.addLayout(button_row(self.btn_fr, self.btn_target_up))
         self.files_lb = hint(NO_MEAS_TEXT)
-        c_meas.body.addWidget(self.files_lb)
+        self.btn_meas_clear = QPushButton("측정 지우기")
+        role(self.btn_meas_clear, "ghost")
+        self.btn_meas_clear.setToolTip("불러온 측정과 그걸로 만든 보정 필터를 지워요 (타겟은 그대로).")
+        fr = QHBoxLayout()
+        fr.addWidget(self.files_lb, 1)
+        fr.addWidget(self.btn_meas_clear)
+        c_meas.body.addLayout(fr)
         mp = QHBoxLayout()
         mp.addWidget(muted_label("보정에 쓸 측정"))
         self.meas_cb = QComboBox()
@@ -444,7 +534,7 @@ class DeviceTab(QWidget):
 
         # ---- 카드: 타겟 (뉴트럴 · 선호도 · 내 타겟 · 선호도 조정) ----
         c_tgt = Card("타겟", help_text="뉴트럴 = 5128 DF(평균 귀 기준). 선호도 = Harman 2025 연구의 평균(MoA)과 "
-                                     "청취자 그룹 C1~C4. 내 타겟 = '타겟 업로드'로 넣은 것.")
+                                     "청취자 그룹 C1~C4. 내 타겟 = '타겟 불러오기'로 넣은 것.")
         self.mode_lb = c_tgt.subtitle_lb                 # 지금 타겟 한 줄 요약 (제목 아래)
         # 타겟 버튼: 뉴트럴 한 줄 + 선호도는 3칸씩 여러 줄 (한 줄에 다 넣으면 창이 화면보다 넓어짐)
         # 업로드한 타겟은 '내 타겟' 드롭다운 하나에 (몇 개든 한 줄)
@@ -466,7 +556,7 @@ class DeviceTab(QWidget):
         tg.addWidget(muted_label("내 타겟"), 2, 0)
         mrow = QHBoxLayout()
         self.user_cb = QComboBox()
-        self.user_cb.setToolTip("'타겟 업로드'로 넣은 타겟 (지금 장비·종류용). 고르면 그 타겟으로 바뀌어요.")
+        self.user_cb.setToolTip("'타겟 불러오기'로 넣은 타겟 (지금 장비·종류용). 고르면 그 타겟으로 바뀌어요.")
         mrow.addWidget(self.user_cb, 1)
         self.btn_user_del = QPushButton("삭제")
         role(self.btn_user_del, "danger")
@@ -493,11 +583,11 @@ class DeviceTab(QWidget):
         adj = QGridLayout()
         adj.setHorizontalSpacing(theme.SP4)
         adj.setVerticalSpacing(theme.SP2)
-        adj.addWidget(muted_label("조정"), 0, 0)
-        self.adj_tilt = AdjustBox("틸트 (dB/Oct)", *TILT_RANGE, 0.1, 1, self._on_tilt)
-        self.adj_bass = AdjustBox("저음 (dB)", -10, 10, 0.5, 1, lambda v: self._on_pref(bass=v))
-        self.adj_treble = AdjustBox("고음 (dB)", -10, 10, 0.5, 1, lambda v: self._on_pref(treble=v))
-        self.adj_ear = AdjustBox("이어 게인 (dB)", -10, 10, 0.5, 1, lambda v: self._on_pref(mid=v))
+        adj.addWidget(muted_label("조정 (dB)"), 0, 0)
+        self.adj_tilt = AdjustBox("틸트", *TILT_RANGE, 0.1, 1, self._on_tilt)
+        self.adj_bass = AdjustBox("저음", -10, 10, 0.5, 1, lambda v: self._on_pref(bass=v))
+        self.adj_treble = AdjustBox("고음", -10, 10, 0.5, 1, lambda v: self._on_pref(treble=v))
+        self.adj_ear = AdjustBox("이어 게인", -10, 10, 0.5, 1, lambda v: self._on_pref(mid=v))
         for k, w in enumerate((self.adj_tilt, self.adj_bass, self.adj_treble, self.adj_ear)):
             adj.addWidget(w, k // 2, 1 + k % 2)
         self.btn_reset_adj = QPushButton("조정값 제거")
@@ -516,6 +606,7 @@ class DeviceTab(QWidget):
         self.kind_cb.currentIndexChanged.connect(self._on_kind)
         self.rig_cb.currentTextChanged.connect(self._on_rig)
         self.btn_fr.clicked.connect(self._load)
+        self.btn_meas_clear.clicked.connect(self._clear_meas)
         self.meas_cb.currentIndexChanged.connect(self._on_meas_pick)
         self.btn_target_up.clicked.connect(self._upload_target)
         self.btn_add.clicked.connect(lambda: self.state.add_device_filter())
@@ -558,13 +649,20 @@ class DeviceTab(QWidget):
         st = self.state
         n = len(st.target_points) or len(st.applied_points)
         if not n:
+            self._ask_edits()
             return True
         r = QMessageBox.question(self, "점 편집 지우기",
                                  f"타겟을 바꾸면 그래프에서 편집한 점 {n}개가 지워져요. 계속할까요?")
         if r != QMessageBox.StandardButton.Yes:
             self.refresh("target")              # 콤보·버튼을 원래 선택으로 되돌림
             return False
+        self._ask_edits()
         return True
+
+    def _ask_edits(self):
+        """타겟을 바꾸기 전: 손으로 고친 필터를 유지할지 (유지 = 타겟만 바뀌고 필터는 그대로)."""
+        if self.state.hand_edited and not self.state.edits_kept:
+            confirm_refit(self, self.state)
 
     def _on_kind(self, idx):
         if self._updating or idx < 0:
@@ -600,7 +698,7 @@ class DeviceTab(QWidget):
     def _check_ear_off(self):
         """내 타겟을 골랐으면 개인화를 쓸지 물어봄 ('다시 묻지 않기'를 골랐으면 저장된 결정 그대로)."""
         st = self.state
-        if not st.is_user_target():
+        if not self.personal or not st.is_user_target():
             return
         d = st.ear_off_decision()
         if d is not None and not d.get("ask", True):
@@ -767,14 +865,14 @@ class DeviceTab(QWidget):
         self.user_cb.blockSignals(True)
         self.user_cb.clear()
         self.user_cb.addItem(f"업로드한 타겟 {len(self._user_specs)}개 — 고르기…" if self._user_specs
-                             else "업로드한 타겟 없음 ('타겟 업로드'로 추가)")
+                             else "넣은 타겟 없음 ('타겟 불러오기'로 추가)")
         for s in self._user_specs:
             self.user_cb.addItem(s.name)
         self.user_cb.blockSignals(False)
         self.user_cb.setEnabled(bool(self._user_specs))
         n_moa = 0
         for i, spec in enumerate(self._btn_specs):
-            b = QPushButton(spec.name)
+            b = QPushButton(spec.name.replace("저음 조금 적게·고음 조금 어둡게", "저음·고음 조금 적게"))     # 좁은 칸에서 안 잘리게
             if spec.tooltip:
                 b.setToolTip(spec.tooltip)
             b.setCheckable(True)
@@ -796,7 +894,7 @@ class DeviceTab(QWidget):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(d)))
 
     def _upload_target(self):
-        """타겟 업로드 창: PC 의 타겟 txt, 또는 Squiglink 에서 고른 다른 기기의 측정(L/R 평균)을 타겟으로."""
+        """타겟 불러오기 창: PC 의 타겟 txt, 또는 Squiglink 에서 고른 다른 기기의 측정(L/R 평균)을 타겟으로."""
         got = self.open_squig(self, self.state.rig, self.state.kind, mode="target")
         if not got:
             return
@@ -809,7 +907,7 @@ class DeviceTab(QWidget):
                     read_fr_file(f)                     # 형식 확인
                     shutil.copy(f, dest / (Path(f).stem + ".txt"))   # 타겟 목록은 .txt 만 읽음 (csv 도 내용은 같이 읽힘)
                 except Exception as e:  # noqa: BLE001
-                    QMessageBox.warning(self, "타겟 업로드 실패", f"{Path(f).name}\n{e}")
+                    QMessageBox.warning(self, "타겟 불러오기 실패", f"{Path(f).name}\n{e}")
             self.state.rescan_targets()
             self.state.notify("target")
             return
@@ -822,13 +920,13 @@ class DeviceTab(QWidget):
             curves = [load_on_grid(f) for f in files]
             path.write_text(measurement_target_text(curves, self._squig_source(phone)), encoding="utf-8")
         except Exception as e:  # noqa: BLE001
-            QMessageBox.warning(self, "타겟 업로드 실패", f"{name}\n{e}")
+            QMessageBox.warning(self, "타겟 불러오기 실패", f"{name}\n{e}")
             return
         self.state.rescan_targets()
         self.state.notify("target")
         spec = next((s for s in self.state.target_list if Path(s.path) == path), None)
         if spec is None:
-            QMessageBox.warning(self, "타겟 업로드", f"'{path.stem}' 를 타겟 목록에 넣지 못했어요.\n{path}")
+            QMessageBox.warning(self, "타겟 불러오기", f"'{path.stem}' 를 타겟 목록에 넣지 못했어요.\n{path}")
             return
         if spec is not self.state.target and self._ok_to_drop_points():
             self.state.select_target(spec)              # 불러온 기기를 바로 타겟으로
@@ -838,24 +936,84 @@ class DeviceTab(QWidget):
     # ================= 측정치 / AutoEQ =================
     @staticmethod
     def _squig_source(phone) -> str:
+        site = phone.db.label if phone.db.ext else f"Squiglink {phone.db.label}"
         return (f"{phone.title}" + (f" ({phone.variant})" if phone.variant else "")
-                + f" · Squiglink {phone.db.label} [{phone.db.kind_label} · 장비 {phone.db.rig_label}]")
+                + f" · {site} [{phone.db.kind_label} · 장비 {phone.db.rig_label}]")
 
     def _load(self):
-        """FR 업로드 창: Squiglink 검색 또는 PC 의 측정 파일."""
-        got = self.open_squig(self, self.state.rig, self.state.kind, mode="meas")
+        """측정 불러오기 창: Squiglink · oratory1990 검색 또는 PC 의 측정 파일."""
+        got = self.open_squig(self, self._own_rig(), self.state.kind if self.personal else None, mode="meas")
         if not got:
             return
         files, phone = got
-        self._load_files([str(f) for f in files], source=self._squig_source(phone) if phone else None)
+        self._load_files([str(f) for f in files], source=self._squig_source(phone) if phone else None,
+                         kind=phone.db.known_kind if phone else None, rig=phone.db.rig if phone else None)
 
-    def _load_files(self, files: list[str], source: str | None = None):
+    def _own_rig(self) -> str:
+        """사용자가 쓰던 장비. 지금 장비가 앞서 불러온 측정 때문에 자동으로 바뀐 거면 바뀌기 전 것."""
+        st = self.state
+        if (st.measurement_source or "").endswith(f"장비 {st.rig}]"):
+            return self._rig_before or "5128"
+        return st.rig
+
+    def _follow_rig(self, rig: str | None, own: str):
+        """불러온 측정의 장비에 맞춤 (타겟도 그 장비 기본으로). 장비를 모르는 측정이면 쓰던 장비로."""
+        st = self.state
+        want = rig or own
+        self._rig_before = own
+        if want == st.rig or (self.personal and not self._ok_to_drop_points()):
+            return
+        st.select_rig(want)
+        st.notify("target")
+
+    def _clear_meas(self):
+        if self.state.measurement is None:
+            return
+        if QMessageBox.question(self, "측정 지우기", "불러온 측정과 그걸로 만든 보정 필터를 지울까요?") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        self.drop_measurement()
+
+    def drop_measurement(self):
+        """측정과 그걸로 만든 보정을 지움. 측정 때문에 자동으로 바뀐 장비도 되돌림 (타겟 · 범위 설정은 그대로)."""
+        self._refit_timer.stop()
+        st, own = self.state, self._own_rig()
+        st.clear_measurement()
+        if own != st.rig:
+            st.select_rig(own)
+            st.notify("target")
+
+    def _set_loaded_target(self, kind: str | None, had: bool):
+        """Auto EQ: 측정을 불러온 다음 종류 · 타겟 정하기. 같은 종류로 측정만 바꾼 거면 쓰던 타겟을 먼저 골라 둠."""
+        st = self.state
+        keep = had and st.target is not None and kind in (None, st.kind)
+        spec = st.target if keep else default_target(st, kind)
+        if keep and kind is None:
+            kind = st.kind
+        got = self.ask_target(self, st, kind, spec)
+        if got is not None:
+            kind, spec = got
+        if spec is None:
+            return
+        if (spec.rig, spec.kind) != (st.rig, st.kind):
+            st.select_rig(spec.rig, spec.kind, prefer=spec.name)
+            st.notify("target")
+        elif spec is not st.target:
+            st.select_target(spec)
+
+    def _load_files(self, files: list[str], source: str | None = None, kind: str | None = None,
+                    rig: str | None = None):
+        """kind: 측정의 기기 종류 (IEM / HP, 모르면 None) — 메인 창 Auto EQ 에서 타겟을 고를 때 씀. rig: 잰 장비 (모르면 None)."""
+        had, own = self.state.measurement is not None, self._own_rig()
+        if not confirm_refit(self, self.state):
+            return
         try:
             self.state.load_measurements(files, source=source)
         except Exception as e:  # noqa: BLE001
             QMessageBox.warning(self, "불러오기 실패", str(e))
             return
         st = self.state
+        self._follow_rig(rig, own)
         if len(st.measurement_channels) > 1:
             # 좌우 측정이 틀어진 경우가 많아서, 처음 불러올 때 그래프로 보고 고르게 함
             names = [Path(f).name for f in st.measurement_files]
@@ -863,6 +1021,8 @@ class DeviceTab(QWidget):
                                       st.channel_mismatch_db())
             if pick is not None and pick != st.meas_pick:
                 st.set_meas_pick(pick)
+        if not self.personal:                        # 개인화 창은 같은 화면의 타겟 칸에서 고름
+            self._set_loaded_target(kind, had)
         self._auto_refit()
 
     def _on_meas_pick(self, i):
@@ -870,6 +1030,9 @@ class DeviceTab(QWidget):
             return
         pick = self.meas_cb.itemData(i)
         if pick is None or pick == self.state.meas_pick:
+            return
+        if not confirm_refit(self, self.state):
+            self._sync_meas_pick()
             return
         self.state.set_meas_pick(pick)
         self._auto_refit()
@@ -981,11 +1144,18 @@ class DeviceTab(QWidget):
     def _fit(self, silent: bool = False):
         if self.state.measurement is None:
             if not silent:
-                QMessageBox.information(self, "측정치 필요", "먼저 'FR 업로드'로 측정치를 불러와 주세요.")
+                QMessageBox.information(self, "측정치 필요", "먼저 '측정 불러오기'로 측정치를 불러와 주세요.")
             return
         if self.state.base_curve is None:
             if not silent:
-                QMessageBox.information(self, "타겟 필요", "이 장비·종류에 타겟이 없어요. '타겟 업로드'로 넣어 주세요.")
+                QMessageBox.information(self, "타겟 필요", "이 장비·종류에 타겟이 없어요. '타겟 불러오기'로 넣어 주세요.")
+            return
+        if silent and self.state.hand_edited and self.state.edits_kept:
+            return
+        if silent and self.state.hand_edited and QApplication.mouseButtons() != Qt.MouseButton.NoButton:
+            self._refit_timer.start()                    # 슬라이더를 끄는 중엔 안 물어봄
+            return
+        if not confirm_refit(self, self.state):
             return
         self._autoeq_changed()
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
@@ -1096,7 +1266,7 @@ class DeviceTab(QWidget):
                 self.user_cb.blockSignals(False)
             self.btn_user_del.setEnabled(bool(self._user_specs))
             mine = st.is_user_target()
-            self.chk_ear_off.setVisible(mine)
+            self.chk_ear_off.setVisible(mine and self.personal)
             self.chk_ear_off.setChecked(mine and st.ear_off)
             if what == "all":
                 self._show_autoeq()
@@ -1120,13 +1290,14 @@ class DeviceTab(QWidget):
                             "서로 상쇄돼요 (한쪽만 쓰는 걸 추천)")
                 self.mode_lb.setText(txt)
             else:
-                self.mode_lb.setText("이 장비·종류에 타겟이 없어요. '타겟 업로드'로 넣어 주세요.")
+                self.mode_lb.setText("이 장비·종류에 타겟이 없어요. '타겟 불러오기'로 넣어 주세요.")
             self._sync_rows()
             self._sync_meas_pick()
             self._update_range_warn()
         finally:
             self._updating = False
 
+        self.btn_meas_clear.setEnabled(st.measurement is not None)
         if st.measurement_files and getattr(st, "measurement_source", None):
             self.files_lb.setText("측정치: " + st.measurement_source)
         elif st.measurement_files:
@@ -1152,7 +1323,7 @@ class DeviceTab(QWidget):
         else:
             meas_name = "측정치"
         if st.fit is not None:
-            self.plot.set_curve("meas", st.fit.measurement_aligned, "#111111", 1.4, name=meas_name)
+            self.plot.set_curve("meas", st.fit.measurement_aligned, theme.INK, 1.4, name=meas_name)
             self.plot.set_curve("result", st.corrected_curve(), "#1f6fd1", 2.2, name="보정 결과 (개인화 포함)" if st.ear_applied() else "보정 결과")
             self.fit_lb.setText(f"오차 {st.fit.error_before:.2f} → {st.fit.error_after:.2f} dB  ·  "
                                 f"필터 {len(st.device_fit)}개")
@@ -1160,7 +1331,7 @@ class DeviceTab(QWidget):
             m, tgt = st.measurement, st.device_target()
             if m is not None and tgt is not None:
                 m = align_to(m, tgt)
-            self.plot.set_curve("meas", m, "#111111", 1.4, name=meas_name)
+            self.plot.set_curve("meas", m, theme.INK, 1.4, name=meas_name)
             self.plot.set_curve("result", None, "#1f6fd1", name="보정 결과 (개인화 포함)" if st.ear_applied() else "보정 결과")
             self.fit_lb.setText("")
         # 좌우 측정이 여러 개면 고르지 않은 쪽을 옅은 회색으로 (보정 결과와 같은 높이에 맞춰)
@@ -1175,5 +1346,5 @@ class DeviceTab(QWidget):
             if y is not None:      # 한쪽만 고르면 '안 쓴 쪽', 평균이면 평균에 들어간 각 채널
                 name = ("안 쓴 쪽 · " if st.meas_pick >= 0 else "") + \
                     (channel_label(names[i], i) if i < len(names) else f"측정 {i + 1}")
-            self.plot.set_curve(f"meas_ch{i}", y, "#A1A1A8", 1.0, name=name)
+            self.plot.set_curve(f"meas_ch{i}", y, theme.TEXT_OFF, 1.0, name=name)
         self._draw_points()

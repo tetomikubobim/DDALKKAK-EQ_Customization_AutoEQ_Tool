@@ -3,9 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtGui import QGuiApplication
 import numpy as np
-from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QLineEdit,
+from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLineEdit,
                                QPlainTextEdit, QFileDialog, QMessageBox, QSplitter, QCheckBox, QGridLayout, QSlider)
 from PySide6.QtCore import Qt, QTimer
 
@@ -14,7 +13,7 @@ from ..core.export import (CONV_RATES, CONV_RECOMMENDED, conv_files, conv_warnin
 from ..core.filters import chain_response_db, preamp_for
 from ..core.fr import GRID, align_to
 from ..core.profile import save_profile, safe_filename
-from .common import FRPlot, FilterTable, heading, hint, page_header, help_icon, Card, button_row, muted_label, hline, toast
+from .common import FRPlot, FilterTable, hint, page_header, help_icon, Card, button_row, muted_label, hline, toast
 from . import theme
 from .theme import role
 from .music import MusicPicker, SeekBar
@@ -38,15 +37,10 @@ class ExportTab(QWidget):
         head = QHBoxLayout()
         head.setSpacing(theme.SP2)
         head.addWidget(page_header("결과와 내보내기", "최종 EQ 를 들어 보고 저장해요."), 1)
-        # 프로필 이름 · 저장 (머리 오른쪽)
-        head.addWidget(muted_label("프로필 이름"))
         self.name_ed = QLineEdit(state.profile_name)
         self.name_ed.setPlaceholderText("예: IE200 + 폼팁")
-        self.name_ed.setMinimumWidth(220)
-        head.addWidget(self.name_ed)
         self.btn_save = QPushButton("프로필 저장")
-        head.addWidget(self.btn_save)
-        head.addWidget(help_icon("프로필은 기기(이어폰·헤드폰 + 팁/패드 조합)마다 따로 저장하세요. "
+        self.name_help = (help_icon("프로필은 기기(이어폰·헤드폰 + 팁/패드 조합)마다 따로 저장하세요. "
                                  "고음은 기기마다 귀에서 다르게 들려요."))
         lay.addLayout(head)
 
@@ -106,6 +100,12 @@ class ExportTab(QWidget):
         self._room_timer.setSingleShot(True)
         self._room_timer.setInterval(250)                # 끄는 동안엔 안 바꾸고 멈추면 한 번 (리버브 다시 만드는 시간)
         self._room_timer.timeout.connect(self._apply_room_amount)
+        for w_ in (self.chk_spatial, self.chk_room, self.room_sl, self.room_lb):    # 이제 메인 창의 블록에서 켬
+            w_.setVisible(False)
+            w_.hide_forever = True
+        self.spatial_lb = muted_label("")
+        self.spatial_lb.setToolTip("크로스피드 · 리버브는 메인 창 'DSP' 탭에서 켜요 ('모든 장치'). 켜 두면 여기 미리 듣기 · 내보내기 · 폰에도 들어가요.")
+        pv2.addWidget(self.spatial_lb)
         pv2.addSpacing(theme.SP4)
         self.seek = None
         if playback is not None:
@@ -133,7 +133,7 @@ class ExportTab(QWidget):
         sc = Card("저장", help_text=(
             "EqualizerAPO: 저장한 txt를 EqualizerAPO\\config 폴더에 넣고 Configuration Editor에서 "
             "'Include'로 불러오거나, config.txt 내용을 이걸로 바꾸면 돼요. Peace에서도 'Load'로 불러올 수 있어요.\n\n"
-            "컨볼루션 WAV: PEQ 를 못 읽는 재생기용 (폰은 '📱 폰으로 주고받기'로 우리 앱이 컨볼루션까지 바로 받아요). "
+            "컨볼루션 WAV: PEQ 를 못 읽는 재생기용 (폰은 '📱 폰으로 내보내기'로 우리 앱이 컨볼루션까지 바로 받아요). "
             "HRTF 크로스피드를 켜면 폴더를 고르면 레이트마다 WAV 2개(입력 L 용 · R 용) + EqualizerAPO txt 가 생겨요 — "
             "EqualizerAPO 에선 WAV 를 직접 부르지 말고 그 txt 를 Include 하세요 (WAV 는 같은 폴더에). "
             "txt 와 같은 소리이고 좌우 밸런스·프리앰프까지 들어가요. 재생 샘플레이트와 같은 파일을 쓰세요 "
@@ -141,22 +141,29 @@ class ExportTab(QWidget):
         sc.setFixedWidth(430)
         self.pre_lb = hint("")
         sc.body.addWidget(self.pre_lb)
+        self.btn_unhand = QPushButton("손으로 고친 값 버리고 다시 계산")
+        role(self.btn_unhand, "ghost")
+        self.btn_unhand.setToolTip("메인 창에서 고친 취향 · 개인화 필터를 버리고, 지금 값으로 계산한 필터를 써요")
+        self.btn_unhand.clicked.connect(lambda: self.state.drop_rest_edits())
+        sc.body.addWidget(self.btn_unhand)
         self.text = QPlainTextEdit()
         self.text.setReadOnly(True)
         self.text.setStyleSheet("font-family: Consolas, monospace;")
         sc.body.addWidget(self.text, 1)
-        self.btn_apo = QPushButton("EqualizerAPO용 txt 저장…")
-        role(self.btn_apo, "primary")
-        self.btn_geq = QPushButton("GraphicEQ txt 저장…")
-        self.btn_copy = QPushButton("클립보드에 복사")
-        self.btn_phone = QPushButton("📱 폰으로 주고받기…")
+        # 프로필 저장이 먼저 (메인 창에서 가져다 씀), 내보내기는 그 아래
+        sc.body.addLayout(button_row(muted_label("프로필 이름"), self.name_ed, self.name_help, stretch=False))
+        role(self.btn_save, "primary")
+        self.btn_save.setToolTip("저장하면 메인 창의 '개인화 프로필 가져오기'로 걸 수 있어요")
+        sc.body.addWidget(self.btn_save)
+        self.btn_apo = QPushButton("txt 파일로 내보내기 (APO용)…")
+        self.btn_geq = QPushButton("GEQ로 내보내기…")
+        self.btn_phone = QPushButton("📱 폰으로 내보내기…")
         self.btn_phone.setToolTip("같은 와이파이의 폰 앱으로 지금 보정값(PEQ·좌우 밸런스·그래프·컨볼루션 IR)을 보내요. QR 로 처음 한 번 페어링.")
         bg = QGridLayout()
         bg.setSpacing(theme.SP2)
         bg.addWidget(self.btn_apo, 0, 0)
         bg.addWidget(self.btn_geq, 0, 1)
-        bg.addWidget(self.btn_copy, 1, 0)
-        bg.addWidget(self.btn_phone, 1, 1)
+        bg.addWidget(self.btn_phone, 1, 0, 1, 2)
         sc.body.addLayout(bg)
         sc.body.addWidget(hline())
         ch_row = QHBoxLayout()
@@ -184,7 +191,6 @@ class ExportTab(QWidget):
         self.btn_geq.clicked.connect(self._save_geq)
         self.btn_conv.clicked.connect(self._save_conv)
         self.btn_phone.clicked.connect(self._send_phone)
-        self.btn_copy.clicked.connect(self._copy_apo)
         if music is None:
             self.btn_music.clicked.connect(self._open_music)
         self.btn_preview.clicked.connect(self._toggle_preview)
@@ -216,9 +222,10 @@ class ExportTab(QWidget):
         st = self.state
         on = st.spatial_on and st.spatial_room
         self.room_sl.setEnabled(on)
-        self.room_sl.setVisible(on)
         self.room_lb.setText(f"{st.spatial_room_amount}%" if on else "")
-        self.room_lb.setVisible(on)
+        parts = (["크로스피드"] if st.spatial_on else []) + ([f"리버브 {st.spatial_room_amount}%"] if on else [])
+        if hasattr(self, "spatial_lb"):
+            self.spatial_lb.setText(("+ " + " · ".join(parts) + " (메인 창 블록)") if parts else "")
         self.room_sl.setToolTip("리버브 양 — 왼쪽 = 살짝, 오른쪽 = 많이 (기본 50%)")
 
     def _on_room_amount(self, v: int):
@@ -337,6 +344,8 @@ class ExportTab(QWidget):
             self.name_ed.blockSignals(True)
             self.name_ed.setText(st.profile_name)
             self.name_ed.blockSignals(False)
+        if what == "spatial":
+            self._sync_spatial_checks()
         if what == "all":
             self._sync_spatial_checks()
             # 새 프로필 등으로 상태가 초기화되면 듣기 레이어 체크도 맞춰 줌
@@ -366,17 +375,20 @@ class ExportTab(QWidget):
                 "기기 보정 탭에서 AutoEQ 를 다시 누르면 맞춰져요") if over else ""
         self.pre_lb.setText(f"필터 {len(flt)}개 (기기 보정 {n_dev} · 타겟 조정 · 고역 피크)  ·  프리앰프 {pre:.1f} dB  ·  "
                             f"{st.target_label()}{bal}{warn}")
+        self.btn_unhand.setVisible(st.rest_manual is not None)
+        if st.has_edits():
+            self.pre_lb.setText(self.pre_lb.text() + "\n손으로 고친 필터가 들어 있어요")
         self.text.setPlainText(self._apo_text())
         self.plot.set_band("range", st.pref_range_band(), name="취향 범위 (Harman 2025)")
         # EQ 곡선은 옅은 회색 점선 (취향 범위 띠와 구분), 측정치는 EQ 화면과 같은 회색 실선
-        self.plot.set_curve("eq", chain_response_db(flt, GRID) if flt else None, "#8E8E93", 1.5, dash=True, name="EQ 곡선")
+        self.plot.set_curve("eq", chain_response_db(flt, GRID) if flt else None, theme.GRAY_CURVE, 1.5, dash=True, name="EQ 곡선")
         if st.fit is not None:
             m = st.fit.measurement_aligned
         else:
             m, tgt = st.measurement, st.device_target()
             if m is not None and tgt is not None:
                 m = align_to(m, tgt)
-        self.plot.set_curve("meas", m, "#111111", 1.4, name="측정치")
+        self.plot.set_curve("meas", m, theme.INK, 1.4, name="측정치")
         self.plot.set_curve("target", st.personal_target_curve(), "#e0533d", 2, dash=True, name=st.target_label())
         self.plot.set_curve("result", st.corrected_curve(), "#1f6fd1", 2.2, name="보정 결과 (개인화 포함)" if st.ear_applied() else "보정 결과")
 
@@ -425,11 +437,6 @@ class ExportTab(QWidget):
             "리버브까지 쓰려면 아래 'WAV 저장…'으로 저장해서 같이 생기는 EqualizerAPO txt 를 Include 하세요.\n\n"
             "그래도 리버브 없이 txt 로 할까요?")
         return r == QMessageBox.StandardButton.Yes
-
-    def _copy_apo(self):
-        if self._reverb_ok_for_txt():
-            QGuiApplication.clipboard().setText(self._apo_text())
-            toast(self, "클립보드에 복사했어요")
 
     def _save_apo(self):
         if not self._reverb_ok_for_txt():

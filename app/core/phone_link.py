@@ -78,14 +78,14 @@ def _num(v, lo: float, hi: float) -> float:
     return min(max(x, lo), hi)
 
 
-def _filters(raw) -> list:
+def _filters(raw, tag: str = "폰") -> list:
     from .filters import Biquad
     out = []
     for f in (raw or [])[:64]:
         kind = str(f.get("type", "PK")).upper()
         if kind not in ("PK", "LSC", "HSC"):
             continue
-        out.append(Biquad(kind, _num(f["fc"], 20, 20000), _num(f["gain"], -30, 30), _num(f["q"], 0.1, 20), "폰",
+        out.append(Biquad(kind, _num(f["fc"], 20, 20000), _num(f["gain"], -30, 30), _num(f["q"], 0.1, 20), tag,
                           bool(f.get("enabled", True))))
     return out
 
@@ -96,7 +96,6 @@ def profile_from_phone(data: dict, keep=None):
     없으면 폰의 최종 필터를 기기 보정 필터로. keep: 같은 이름의 기존 PC 프로필 (크로스피드·측정 파일 이름은 그대로 둠).
     """
     from .calibration import EarOffsets
-    from .filters import Biquad
     from .profile import Profile
     from .targets import Pref
     name = str(data.get("name") or "폰 프리셋").strip()[:80] or "폰 프리셋"
@@ -104,17 +103,16 @@ def profile_from_phone(data: dict, keep=None):
     r = data.get("recipe") if isinstance(data.get("recipe"), dict) else None
     if r is not None and int(r.get("version", 0)) == 1:
         t, m = r["target"], r.get("measurement") or {}
-        chans = [[float(v) for v in c] for c in (m.get("channels") or [])]
+        chans = [[_num(v, -200, 200) for v in c] for c in (m.get("channels") or [])]
         pick = int(m.get("pick", -1))
         meas = chans[pick] if 0 <= pick < len(chans) else ([float(sum(v) / len(v)) for v in zip(*chans)] if chans else [])
         ear = r.get("ear") or {}
         p = Profile(
-            name=name, rig=str(t.get("rig", "5128")), kind=str(t.get("kind", "IEM")), tilt=float(r.get("tilt", 0.0)),
+            name=name, rig=str(t.get("rig", "5128")), kind=str(t.get("kind", "IEM")), tilt=_num(r.get("tilt", 0.0), -6, 6),
             autoeq=dict(r.get("autoeq") or {}), target_name=str(t.get("name", "")),
             measurement_source=str(m.get("source") or ""), measurement_db=meas,
             measurement_channels_db=chans if len(chans) > 1 else [], meas_pick=pick if len(chans) > 1 else -1,
-            device_fit=[Biquad(f.get("type", "PK"), float(f["fc"]), float(f["gain"]), float(f["q"]), "기기 보정",
-                               bool(f.get("enabled", True))) for f in (r.get("device_fit") or [])],
+            device_fit=_filters(r.get("device_fit"), "기기 보정"),
             pref=Pref.from_dict(r.get("pref") or {}), group_result=r.get("group_result"),
             ear=EarOffsets.from_dict(ear.get("gains") or {}, ear.get("fc") or {}),
             ear_uncertain=[str(k) for k in ear.get("uncertain") or []],
@@ -205,6 +203,7 @@ class PhoneLink:
         self._threads: list[threading.Thread] = []
         self.port = 0
         self.discovery_ok = False
+        self.scope: list[dict] = []        # 전역 적용 중 폰으로 가는 것 / PC 에서만 (phone_scope.info_payload)
 
     # ----- 묶음 -----
     def rebuild(self):
@@ -295,6 +294,8 @@ class PhoneLink:
 def _make_handler(link: PhoneLink):
     class H(BaseHTTPRequestHandler):
         server_version = "DDALKKAK-EQ"
+        sys_version = ""                      # 파이썬 버전을 알리지 않음
+        timeout = 20                          # 연결만 하고 아무것도 안 보내면 끊음
 
         def log_message(self, *a):            # 콘솔 출력 안 함
             pass
@@ -321,7 +322,8 @@ def _make_handler(link: PhoneLink):
                 b, wavs = link.bundle, link.wavs
             if u.path == "/v1/info":
                 self._json(200, {"format": "ddalkkak-link", "version": 1, "pc_id": link.pc_id, "pc_name": link.pc_name,
-                                 "profile": (b or {}).get("profile"), "created": (b or {}).get("created")})
+                                 "profile": (b or {}).get("profile"), "created": (b or {}).get("created"),
+                                 "scope": link.scope})
             elif u.path == "/v1/bundle":
                 self._json(200, b)
                 link._log(ip, "bundle")

@@ -4,11 +4,14 @@ Squiglink 연동: 모든 Squiglink 사이트의 측정 목록을 받아 검색�
 - 사이트 목록: https://squig.link/squigsites.json (사이트마다 DB 여러 개: 종류 "IEMs"/"Headphones"/"Earbuds"/"5128" + 폴더)
 - DB 하나 = <기본 주소>data/phone_book.json (브랜드 → 기기, file 은 문자열 또는 변형 목록) + data/<file> L.txt / R.txt
 - 측정 장비는 따로 적혀 있지 않음. 종류가 "5128" 이거나 폴더에 5128 이 있으면 5128, 나머지는 '표시 없음'(대부분 711 계열)
+- oratory1990 측정도 같이 검색됨: AutoEq 저장소(github.com/jaakkopasanen/AutoEq)의 목록 · csv 를 그때그때 받음 (앱에 넣어 배포하지 않음).
+  장비는 목록에 전부 GRAS(43AG · 45BC · 43AC)로 적혀 있음 → 타겟은 GRAS 폴더의 Harman IE 2019v2 / OE 2018
 - 어떤 사이트를 쓸지는 앱이 고르지 않음: 전부 검색되고, 지금 장비·종류와 다르면 화면에서 주의만 줌
 - 받은 목록·측정은 사용자 폴더에 캐시 (요청에 사용자 정보는 넣지 않음)
 """
 from __future__ import annotations
 
+import csv
 import json
 import re
 import ssl
@@ -24,6 +27,7 @@ from pathlib import Path
 SITES_URL = "https://squig.link/squigsites.json"
 USER_AGENT = "DDALKKAK-EQ"          # 일반 이름만 (사용자 정보 없음)
 TIMEOUT_S = 15
+MAX_BYTES = 30_000_000              # 측정 · 목록 하나의 최대 크기
 LIST_TTL_S = 24 * 3600              # 사이트 목록·phone_book 은 하루 동안 다시 안 받음
 CHANNELS = ("L", "R")
 
@@ -42,10 +46,18 @@ def http_get(url: str, timeout: float = TIMEOUT_S) -> bytes:
     인증서 검증은 항상 켬. OS 인증서 저장소로 먼저, 실패하면 certifi 묶음으로 한 번 더
     (Windows 파이썬은 OS 가 아직 안 받아 둔 새 루트 인증서를 몰라서 '만료'로 실패할 때가 있음 — 예: hangout.audio).
     """
+    if not url.lower().startswith(("https://", "http://")):        # 사이트 목록에 file:// 같은 주소가 섞여 와도 안 염
+        raise ValueError("인터넷 주소가 아니에요")
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+
+    def read(r) -> bytes:
+        data = r.read(MAX_BYTES + 1)
+        if len(data) > MAX_BYTES:
+            raise ValueError("받을 파일이 너무 커요")
+        return data
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:      # noqa: S310 (https 주소)
-            return r.read()
+        with urllib.request.urlopen(req, timeout=timeout) as r:      # noqa: S310 (위에서 확인)
+            return read(r)
     except urllib.error.URLError as e:
         if not isinstance(getattr(e, "reason", None), ssl.SSLCertVerificationError):
             raise
@@ -53,7 +65,7 @@ def http_get(url: str, timeout: float = TIMEOUT_S) -> bytes:
         if ctx is None:
             raise
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:   # noqa: S310
-            return r.read()
+            return read(r)
 
 
 def _safe_name(s: str) -> str:
@@ -95,6 +107,8 @@ class SquigDB:
     type: str           # "IEMs" / "Headphones" / "Earbuds" / "5128" …
     folder: str
     base_url: str       # 끝이 / (data/ 를 붙이면 됨)
+    rig_tag: str = ""   # 목록에 적힌 장비 ("GRAS"). Squiglink 는 빈 칸 → 이름으로 짐작
+    ext: str = ""       # 채널 없는 파일 하나뿐인 곳의 확장자 (".csv"). 빈 칸 = Squiglink 방식 (L/R txt)
 
     @property
     def kind(self) -> str:
@@ -105,8 +119,18 @@ class SquigDB:
         return "IEM"
 
     @property
+    def known_kind(self) -> str | None:
+        """사이트가 종류를 적어 둔 것만 IEM / HP. 모르면 None (kind 는 모르면 이어폰으로 봄)."""
+        s = f"{self.type} {self.folder}".lower()
+        if self.kind == "HP":
+            return "HP"
+        return "IEM" if any(w in s for w in ("iem", "earbud", "earphone", "in-ear")) else None
+
+    @property
     def rig(self) -> str | None:
-        """확실히 아는 측정 장비 (5128 만 표시돼 있음). 모르면 None."""
+        """확실히 아는 측정 장비 (Squiglink 는 5128 만 표시돼 있음). 모르면 None."""
+        if self.rig_tag:
+            return self.rig_tag
         return "5128" if "5128" in self.type or "5128" in self.folder else None
 
     @property
@@ -138,6 +162,29 @@ def base_url(site: dict, folder: str) -> str | None:
     if user:
         return f"https://{user}.squig.link" + folder
     return None
+
+
+AUTOEQ_ORATORY = "https://raw.githubusercontent.com/jaakkopasanen/AutoEq/master/measurements/oratory1990/"
+ORATORY_LIST_URL = AUTOEQ_ORATORY + "name_index.tsv"
+ORATORY_DBS = {form: SquigDB("oratory1990 (AutoEq)", "oratory1990", t, "", AUTOEQ_ORATORY, "GRAS", ".csv")
+               for form, t in (("over-ear", "Headphones"), ("in-ear", "IEMs"), ("earbud", "Earbuds"))}
+# 목록과 실제 파일 이름의 대소문자가 다른 것 (2026-12 확인)
+ORATORY_RENAMED = {"AKG K712 (Dekoni sheepskin earpads)": "AKG K712 (Dekoni sheepskin Earpads)"}
+
+
+def parse_oratory(text: str) -> list[SquigPhone]:
+    """AutoEq 의 oratory1990 목록 (tsv: url, source_name, name, form, rig) → 기기들. 같은 기기가 여러 줄이면 하나로."""
+    out, seen = [], set()
+    for r in csv.DictReader(text.splitlines(), delimiter="\t"):
+        form, name = (r.get("form") or "").strip(), (r.get("name") or "").strip()
+        db = ORATORY_DBS.get(form)
+        if db is None or not name or (form, name) in seen or not (r.get("rig") or "").strip().startswith("GRAS"):
+            continue
+        seen.add((form, name))
+        out.append(SquigPhone(db, "", name, f"{form}/{ORATORY_RENAMED.get(name, name)}", "", _norm(f"{name} oratory1990")))
+    if not out:
+        raise ValueError("목록 형식이 바뀌었어요")
+    return out
 
 
 def parse_sites(data) -> list[SquigDB]:
@@ -174,11 +221,13 @@ class SquigPhone:
         return f"{self.brand} {self.name}".strip()
 
     def urls(self) -> list[str]:
+        if self.db.ext:
+            return []
         q = lambda s: urllib.parse.quote(s)
         return [f"{self.db.base_url}data/{q(f'{self.file} {ch}.txt')}" for ch in CHANNELS]
 
     def mono_url(self) -> str:
-        return f"{self.db.base_url}data/{urllib.parse.quote(self.file + '.txt')}"
+        return f"{self.db.base_url}data/{urllib.parse.quote(self.file + (self.db.ext or '.txt'))}"
 
 
 def parse_phone_book(db: SquigDB, data) -> list[SquigPhone]:
@@ -232,7 +281,8 @@ def search(phones: list[SquigPhone], query: str, limit: int = 300,
             score = 0 if q in (t, n) else 1 if t.startswith(q) or n.startswith(q) else 2
             fit = 0
             if prefer:
-                fit = (p.db.rig != prefer[0]) * 2 + (p.db.kind != prefer[1])
+                r = 0 if p.db.rig == prefer[0] else 1 if p.db.rig else 2       # 같은 장비 → 장비를 아는 것 → 모르는 것
+                fit = r * 2 + (p.db.kind != prefer[1])
             hits.append((score, fit, len(n), p.title.lower(), p.variant.lower(), p.db.site, p))
     hits.sort(key=lambda h: h[:6])
     return [h[-1] for h in hits[:limit]]
@@ -302,14 +352,14 @@ class SquigIndex:
         threading.Thread(target=self._run, args=(ttl,), daemon=True).start()
 
     def _run(self, ttl):
+        sites = []
         try:
-            self.dbs = parse_sites(json.loads(self.cache.get(SITES_URL, ttl).decode("utf-8")))
+            sites = parse_sites(json.loads(self.cache.get(SITES_URL, ttl).decode("utf-8")))
         except Exception as e:  # noqa: BLE001
             with self._lock:
                 self.failed.append((None, f"사이트 목록: {e}"))
-                self.finished = True
-                self.version += 1
-            return
+        oratory = next(iter(ORATORY_DBS.values()))           # 목록 파일 하나에 세 종류가 다 있음 → 한 곳으로 셈
+        self.dbs = sites + [oratory]
         self._pool = ThreadPoolExecutor(self.workers)
         futs = [self._pool.submit(self._one, db, ttl) for db in self.dbs]
         for f in futs:
@@ -320,11 +370,12 @@ class SquigIndex:
             self.version += 1
 
     def _one(self, db: SquigDB, ttl):
-        url = db.base_url + "data/phone_book.json"
+        url = ORATORY_LIST_URL if db.ext else db.base_url + "data/phone_book.json"
         try:
             raw = self.cache.get(url, ttl)
             try:
-                phones = parse_phone_book(db, json.loads(raw.decode("utf-8-sig")))
+                text = raw.decode("utf-8-sig")
+                phones = parse_oratory(text) if db.ext else parse_phone_book(db, json.loads(text))
             except ValueError:
                 self.cache.path_for(url).unlink(missing_ok=True)      # 깨진 파일은 캐시에 남기지 않음
                 raise
@@ -374,11 +425,12 @@ def download(phone: SquigPhone, cache: Cache) -> list[Path]:
     return out
 
 
-def mismatch_notes(db: SquigDB, rig: str, kind: str) -> list[str]:
-    """지금 장비·종류와 이 DB 가 다르면 주의 문구들 (같으면 빈 목록)."""
+def mismatch_notes(db: SquigDB, rig: str, kind: str, follow_rig: bool = False) -> list[str]:
+    """지금 장비·종류와 이 DB 가 다르면 주의 문구들 (같으면 빈 목록).
+    follow_rig: 불러올 때 앱이 장비를 측정에 맞춰 바꿈 → 장비를 아는 측정은 달라도 괜찮음."""
     notes = []
     ira = lambda w: f"{w}라서" if w == "GRAS" else f"{w}이라서"      # 받침: 이어폰·헤드폰·5128(팔)·711(일) / GRAS(스)
-    if db.kind != kind:
+    if kind and db.kind != kind:                  # kind 가 없으면 (불러온 뒤 종류를 정함) 안 따짐
         want = "헤드폰" if kind == "HP" else "이어폰"
         notes.append(f"이 측정은 {db.kind_label} 측정이에요. 지금 종류는 {ira(want)} 타겟이 안 맞아요 — "
                      f"종류를 {'헤드폰' if db.kind == 'HP' else '이어폰'}으로 바꿔 쓰세요.")
@@ -387,6 +439,6 @@ def mismatch_notes(db: SquigDB, rig: str, kind: str) -> list[str]:
     if db.rig is None:
         notes.append(f"이 사이트는 측정 장비가 표시돼 있지 않아요 (대부분 711 계열). 지금 장비({rig}) 측정이 맞는지 "
                      "사이트 설명에서 확인하세요 — 장비가 다르면 고역이 크게 틀어져요.")
-    elif db.rig != rig:
+    elif db.rig != rig and not follow_rig:
         notes.append(f"이 측정은 {db.rig} 장비예요. 지금 장비는 {ira(rig)} 타겟이 안 맞아요 — 장비를 {db.rig}로 바꿔 쓰세요.")
     return notes

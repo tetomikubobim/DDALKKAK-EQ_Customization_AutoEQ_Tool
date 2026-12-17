@@ -1,0 +1,764 @@
+"""
+'가사' 탭: 지금 재생 중인 곡(core/now_playing.py)의 싱크 가사(core/lyrics.py)를 보여 줌.
+기본 화면 = lyrics_view.py, 키네틱 타이포그래피 = lyrics_stage.py (켜면 이 탭에서는 월페이퍼가 쉼 — wallpaper_page.tab_changed).
+탭이 보일 때만 곡을 보고 가사를 찾음. 설정은 앱 설정(ui_prefs)의 "lyrics" 하나에: pron · trans · size · art.
+"""
+from __future__ import annotations
+
+import threading
+import time
+
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QActionGroup, QColor, QFontMetrics, QImage, QKeySequence, QPainter, QPainterPath, QPixmap, QShortcut
+from PySide6.QtWidgets import (QCheckBox, QDialog, QFrame, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPushButton,
+                               QStackedWidget, QVBoxLayout, QWidget)
+
+from ..core import llm, lyrics as ly, lyrics_llm, now_playing, ui_prefs
+from . import theme
+from .common import ElideLabel, button_row, hint, muted_label, plain_tip, toast
+from .lyrics_motion import NAMES
+from .lyrics_stage import LyricsStage
+from .lyrics_view import SIZES, LyricsView, cover_palette
+from .theme import role
+
+DEFAULTS = {"pron": False, "trans": True, "size": 1, "art": False}
+SETTLE_S = 0.15                 # 곡이 바뀐 직후엔 제목 · 가수가 따로 오므로 잠깐 기다렸다 찾음
+OFFSET_STEP = 0.5
+SOURCES = {"alsong": "알송", "lrclib": "LRCLIB"}
+REASONS = {"none": "가사를 못 찾았어요. '가사 고르기'에서 직접 찾아볼 수 있어요.", "error": "가사 서버에 연결하지 못했어요.",
+           "not-music": "음악이 아닌 것 같아요."}
+
+
+def prefs() -> dict:
+    d = ui_prefs.get("lyrics", {})
+    return {**DEFAULTS, **(d if isinstance(d, dict) else {})}
+
+
+def put(**kv):
+    ui_prefs.put("lyrics", {**prefs(), **kv})
+
+
+def fmt_time(sec: float) -> str:
+    return f"{int(sec) // 60}:{int(sec) % 60:02d}" if sec > 0 else ""
+
+
+def clock_text(sec: float) -> str:
+    s = max(0, int(sec))
+    return f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
+
+
+class SongClock:
+    """재생 위치를 매끄럽게: 보고가 조금씩 어긋나면 천천히 따라가고, 크게 다르면(되감기 · 새 곡) 바로 옮김."""
+
+    def __init__(self):
+        self.id = ""
+        self.pos = 0.0
+        self.at = 0.0
+
+    def position(self, s, now: float | None = None) -> float:
+        if s is None:
+            self.id = ""
+            return 0.0
+        now = time.monotonic() if now is None else now
+        want = s.position(now)
+        dt = max(0.0, now - self.at)
+        est = self.pos + (dt * s.rate if s.playing else 0.0)
+        if s.id != self.id or not s.playing or abs(want - est) > 0.4:
+            est = want
+        else:
+            est += max(-0.2 * dt, min(0.2 * dt, want - est))      # 뒤로 가지 않게
+        self.id, self.pos, self.at = s.id, est, now
+        return est
+
+
+class Beat:
+    """레벨 미터 피크 → 튀는 정도 0~1: 평소 크기보다 갑자기 커진 만큼."""
+
+    def __init__(self):
+        self.fast = self.slow = 0.0
+
+    def push(self, peak: float | None) -> float:
+        if peak is None:
+            self.fast = self.slow = 0.0
+            return 0.0
+        self.fast = max(peak, self.fast * 0.80)
+        self.slow += (peak - self.slow) * 0.06
+        return max(0.0, min(1.0, (self.fast - self.slow) / (self.slow + 0.05) * 1.1))
+
+
+class TransportButton(QPushButton):
+    """이전 곡 · 재생/정지 · 다음 곡 (그림은 직접 그림)."""
+
+    def __init__(self, kind: str, tip: str):
+        super().__init__("")
+        self.kind, self.playing = kind, False
+        role(self, "ghost")
+        self.setFixedSize(34, 34)
+        self.setToolTip(tip)
+        self.setAccessibleName(tip)
+        self.setEnabled(False)
+
+    def set_playing(self, on: bool):
+        if on != self.playing:
+            self.playing = on
+            self.update()
+
+    def paintEvent(self, e):  # noqa: N802
+        super().paintEvent(e)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(theme.TEXT if self.isEnabled() else theme.TEXT3))
+        p.setOpacity(1.0 if self.isEnabled() else 0.45)
+        p.translate(self.width() / 2, self.height() / 2)
+        if self.kind == "toggle":
+            if self.playing:
+                p.drawRoundedRect(QRectF(-6, -7, 4.2, 14), 1.2, 1.2)
+                p.drawRoundedRect(QRectF(1.8, -7, 4.2, 14), 1.2, 1.2)
+            else:
+                p.drawPolygon([QPointF(-5, -7.5), QPointF(8, 0), QPointF(-5, 7.5)])
+            return
+        if self.kind == "prev":
+            p.scale(-1, 1)
+        p.drawPolygon([QPointF(-6, -6), QPointF(4, 0), QPointF(-6, 6)])
+        p.drawRoundedRect(QRectF(4, -6, 2.4, 12), 1, 1)
+
+
+class SeekBar(QWidget):
+    """재생바: 지금 시각 · 줄 · 곡 길이. 앱이 허용하면 누르거나 끌어서 옮김 (놓을 때 한 번)."""
+
+    seek = Signal(float)
+    HOLD_S = 1.5                                  # 옮긴 뒤 앱이 새 위치를 알려 줄 때까지 그 자리에 둠
+
+    def __init__(self):
+        super().__init__()
+        self.pos, self.duration, self.can_seek = 0.0, 0.0, False
+        self._drag: float | None = None
+        self._held: tuple[float, float] | None = None       # (옮긴 자리, 언제까지)
+        self._shown = None
+        f = self.font()
+        f.setPixelSize(11)
+        self.setFont(f)
+        self.setFixedHeight(22)
+        self.setMouseTracking(True)
+        self.setAccessibleName("재생 위치")
+
+    def set_state(self, pos: float, duration: float, can_seek: bool):
+        if duration != self.duration or not can_seek:        # 곡이 바뀜 · 막힘
+            self._drag = self._held = None
+        if self._held is not None:
+            to, until = self._held
+            if abs(pos - to) < 1.0 or time.monotonic() > until:
+                self._held = None
+            else:
+                pos = to
+        self.duration, self.can_seek = duration, can_seek and duration > 0
+        self.pos = max(0.0, min(pos, duration))
+        self.setCursor(Qt.CursorShape.PointingHandCursor if self.can_seek else Qt.CursorShape.ArrowCursor)
+        shown = (int(self.pos), round(self.pos / duration * self.width() * 2) if duration > 0 else 0, duration, self.can_seek)
+        if shown != self._shown:
+            self._shown = shown
+            self.update()
+
+    def _track(self) -> QRectF:
+        w = QFontMetrics(self.font()).horizontalAdvance(clock_text(max(self.duration, 600.0))) + theme.SP2
+        return QRectF(w, self.height() / 2 - 2, max(1.0, self.width() - 2 * w), 4)
+
+    def _time_at(self, x: float) -> float:
+        r = self._track()
+        return max(0.0, min(1.0, (x - r.x()) / r.width())) * self.duration
+
+    def mousePressEvent(self, e):  # noqa: N802
+        if e.button() == Qt.MouseButton.LeftButton and self.can_seek:
+            self._drag = self._time_at(e.position().x())
+            self.update()
+
+    def mouseMoveEvent(self, e):  # noqa: N802
+        if self._drag is not None:
+            self._drag = self._time_at(e.position().x())
+            self.update()
+
+    def mouseReleaseEvent(self, e):  # noqa: N802
+        if self._drag is not None and e.button() == Qt.MouseButton.LeftButton:
+            to, self._drag = self._drag, None
+            self.pos, self._held = to, (to, time.monotonic() + self.HOLD_S)
+            self.seek.emit(to)
+            self.update()
+
+    def enterEvent(self, _e):  # noqa: N802
+        self.update()
+
+    def leaveEvent(self, _e):  # noqa: N802
+        self.update()
+
+    def paintEvent(self, _e):  # noqa: N802
+        if self.duration <= 0:                               # 길이를 안 알려 주는 앱: 자리만 남김
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        t, r, hot = self.pos if self._drag is None else self._drag, self._track(), self.can_seek and (self.underMouse() or self._drag is not None)
+        p.setPen(QColor(theme.ACCENT if self._drag is not None else theme.TEXT2))
+        p.drawText(QRectF(0, 0, r.x() - theme.SP2, self.height()), int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), clock_text(t))
+        p.setPen(QColor(theme.TEXT2))
+        p.drawText(QRectF(r.right() + theme.SP2, 0, r.x(), self.height()), int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                   clock_text(self.duration))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(theme.FILL))
+        p.drawRoundedRect(r, 2, 2)
+        x = r.width() * t / self.duration
+        p.setBrush(QColor(theme.ACCENT if self.can_seek else theme.TEXT3))
+        p.drawRoundedRect(QRectF(r.x(), r.y(), x, r.height()), 2, 2)
+        if hot:
+            p.drawEllipse(QPointF(r.x() + x, r.center().y()), 6, 6)
+
+
+class LyricsPage(QWidget):
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        d = prefs()
+        self.watcher = now_playing.Watcher()
+        self.finder = ly.Finder()
+        self.song = SongClock()
+        self._beat = Beat()
+        self.track: ly.Track | None = None
+        self.result: ly.Result | None = None              # None = 찾는 중
+        self.offset = 0.0
+        self._pending = ("", 0.0)
+        self._look_asked = False
+        self._cover_of: tuple | None = None
+        self.picker: LyricsPicker | None = None
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(theme.SP3)
+        self.view = LyricsView(self.clock)
+        self.view.seek.connect(lambda t: self.seek(t))
+        self.stage = LyricsStage(self.clock)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.view)
+        self.stack.addWidget(self.stage)
+        lay.addWidget(self.stack, 1)
+
+        # ---- 하단바 ----
+        self.cover = QLabel()
+        self.cover.setFixedSize(QSize(38, 38))
+        self.title_lb = ElideLabel()
+        f = self.title_lb.font()
+        f.setBold(True)
+        self.title_lb.setFont(f)
+        self.sub_lb = ElideLabel()
+        role(self.sub_lb, "muted")
+        names = QWidget()
+        nl = QVBoxLayout(names)
+        nl.setContentsMargins(0, 0, 0, 0)
+        nl.setSpacing(0)
+        nl.addWidget(self.title_lb)
+        nl.addWidget(self.sub_lb)
+        self.keys = {k: TransportButton(k, t) for k, t in (("prev", "이전 곡"), ("toggle", "재생 / 일시정지"), ("next", "다음 곡"))}
+        for k, b in self.keys.items():
+            b.clicked.connect(lambda _c=False, k=k: self.press(k))
+        self.btn_early, self.btn_late = QPushButton("+"), QPushButton("−")
+        for b in (self.btn_early, self.btn_late):
+            b.setFixedWidth(34)
+            b.setStyleSheet("padding-left: 0; padding-right: 0;")
+        self.btn_late.setToolTip(f"{OFFSET_STEP}초 늦게 - 페이지다운")
+        self.btn_early.setToolTip(f"{OFFSET_STEP}초 일찍 - 페이지업")
+        self.offset_lb = QLabel("")
+        self.offset_lb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.offset_lb.setMinimumWidth(48)
+        self.offset_lb.setToolTip("이 곡의 싱크 보정 (곡마다 기억해요)")
+        self.btn_pick = QPushButton("가사 고르기…")
+        self.btn_pick.setToolTip("다른 가사로 바꾸거나 직접 검색해요")
+        self.btn_tr = QPushButton("번역")
+        self.btn_show = QPushButton("보기 ▾")
+        menu = self.show_menu = QMenu(self.btn_show)
+        self.act_pron = menu.addAction("발음 줄")
+        self.act_trans = menu.addAction("번역 줄")
+        for a, k in ((self.act_pron, "pron"), (self.act_trans, "trans")):
+            a.setCheckable(True)
+            a.setChecked(bool(d[k]))
+        menu.addSection("글자 크기")
+        group = QActionGroup(menu)
+        self.size_acts = []
+        size = max(0, min(len(SIZES) - 1, int(d["size"])))
+        for i, (n, _k) in enumerate(SIZES):
+            a = menu.addAction(n)
+            a.setCheckable(True)
+            a.setChecked(i == size)
+            group.addAction(a)
+            self.size_acts.append(a)
+        menu.addSeparator()
+        sub = self.theme_menu = menu.addMenu("키네틱 테마 (이 곡)")
+        group2 = QActionGroup(sub)
+        self.theme_acts = {}
+        for k, n in {"": "자동 (표지 색 · 빠르기)", **NAMES}.items():
+            a = self.theme_acts[k] = sub.addAction(n)
+            a.setCheckable(True)
+            group2.addAction(a)
+            a.triggered.connect(lambda _c=False, k=k: self.set_theme(k))
+        sub.addSeparator()
+        self.act_look = sub.addAction("AI 가 가사를 읽고 고르기")
+        self.act_look.triggered.connect(lambda: self.ask_look())
+        sub.aboutToShow.connect(lambda: self._show_theme())
+        self.chk_art = QCheckBox("키네틱 타이포그래피")
+        self.chk_art.setToolTip("지금 줄을 화면 가득 움직이는 글자와 그림으로 보여줘요. 색과 움직임은 곡마다 달라요 ('보기'에서 고를 수 있어요).\n"
+                                "가사가 없는 곡은 스펙트럼이 나와요. 켜면 이 탭에서는 월페이퍼가 쉬어요.")
+        self.chk_art.setChecked(bool(d["art"]))
+        bar = self.bar = QFrame()
+        bar.setObjectName("card")
+        bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        bl = button_row(self.cover, names, *self.keys.values(), theme.SP3, muted_label("싱크"), self.btn_late, self.offset_lb, self.btn_early, theme.SP2,
+                        self.btn_tr, self.btn_pick, self.btn_show, theme.SP2, self.chk_art, stretch=False)
+        bl.setStretch(1, 1)
+        self.seek_bar = SeekBar()
+        self.seek_bar.seek.connect(lambda t: self.watcher.seek(t + self.win.stems.delay_s()))
+        col = QVBoxLayout(bar)
+        col.setContentsMargins(theme.SP3, 3, theme.SP4, 7)
+        col.setSpacing(1)
+        col.addWidget(self.seek_bar)
+        col.addLayout(bl)
+        lay.addWidget(bar)
+
+        self.view.scale = SIZES[size][1]
+        self.stack.setCurrentIndex(1 if self.chk_art.isChecked() else 0)
+        self.btn_late.clicked.connect(lambda: self.nudge(-OFFSET_STEP))
+        self.btn_early.clicked.connect(lambda: self.nudge(OFFSET_STEP))
+        QShortcut(QKeySequence(Qt.Key.Key_PageUp), self, activated=lambda: self.nudge(OFFSET_STEP))         # 이 탭이 보일 때만
+        QShortcut(QKeySequence(Qt.Key.Key_PageDown), self, activated=lambda: self.nudge(-OFFSET_STEP))
+        self.btn_pick.clicked.connect(lambda: self.open_picker())
+        self.btn_tr.clicked.connect(lambda: self.translate())
+        self.btn_show.clicked.connect(lambda: self.show_menu.popup(
+            self.btn_show.mapToGlobal(QPoint(0, -self.show_menu.sizeHint().height() - 4))))
+        self.act_pron.toggled.connect(lambda on: (put(pron=on), self._show_lines()))
+        self.act_trans.toggled.connect(lambda on: (put(trans=on), self._show_lines()))
+        for i, a in enumerate(self.size_acts):
+            a.triggered.connect(lambda _c=False, i=i: (put(size=i), self.view.set_scale(SIZES[i][1])))
+        self.chk_art.toggled.connect(lambda on: self.set_art(on))
+        self._poll = QTimer(self)
+        self._poll.setInterval(100)
+        self._poll.timeout.connect(lambda: self.poll())
+        self._show_song()
+        self._show_lines()
+
+    # ---------- 탭이 보일 때만 ----------
+    def showEvent(self, e):  # noqa: N802
+        super().showEvent(e)
+        self.watcher.start()
+        self._poll.start()
+
+    def hideEvent(self, e):  # noqa: N802
+        super().hideEvent(e)
+        self._poll.stop()
+        self.watcher.stop()
+
+    def shutdown(self):
+        self._poll.stop()
+        self.finder.cancel()
+        self.watcher.stop(2.0)
+
+    def art_here(self) -> bool:
+        """지금 이 탭에서 키네틱 타이포그래피를 보여 주는 중인지 (그동안 월페이퍼는 쉼)."""
+        return self.chk_art.isChecked() and self.win.tabs.currentIndex() == self.win._lyrics_tab
+
+    def set_art(self, on: bool):
+        put(art=on)
+        self.stack.setCurrentIndex(1 if on else 0)
+        self._auto_look()
+        self.win.wall_page.tab_changed()
+
+    def set_glass(self, on: bool):
+        """월페이퍼가 비치는 중인지."""
+        if on != self.view.glass:
+            self.view.glass = on
+            self.view.update()
+
+    def set_levels(self, peaks, bands=None):
+        """엔진의 레벨 미터 · 대역별 크기 (None = 소리 없음 · 엔진 없음)."""
+        if self.stage.isVisible():
+            self.stage.beat = self._beat.push(max(peaks) if peaks else None)
+            self.stage.spec.push(bands)
+
+    # ---------- 시간 ----------
+    def clock(self) -> float:
+        return self.song.position(self.watcher.state) + self.offset - self.win.stems.delay_s()   # 스템을 나누면 소리가 그만큼 늦음
+
+    def seek(self, t: float):
+        self.watcher.seek(t - self.offset + self.win.stems.delay_s())
+
+    def press(self, what: str):
+        self.watcher.press(what)
+
+    def _show_keys(self, s):
+        for k, b in self.keys.items():
+            ok = s is not None and getattr(s, "can_" + k)
+            if b.isEnabled() != ok:
+                b.setEnabled(ok)
+        self.keys["toggle"].set_playing(s is not None and s.playing)
+
+    def nudge(self, d: float):
+        if self.track is None or self.result is None or not self.result.ok:
+            return
+        self.offset = max(-ly.MAX_OFFSET, min(ly.MAX_OFFSET, round(self.offset + d, 1)))
+        self.finder.store.set_offset(self.track, self.offset)
+        self._show_offset()
+
+    # ---------- 곡 · 가사 ----------
+    def poll(self):
+        s = self.watcher.state
+        if s is None:
+            if self.track is not None and self.watcher.running and not self.watcher.error:
+                self._set_track(None)
+            elif self.track is None:
+                self._show_lines_if_message()
+            self._pending = ("", 0.0)
+        elif self.track is None or s.id != self.track.id:
+            if self._pending[0] != s.id:
+                self._pending = (s.id, time.monotonic())
+            elif time.monotonic() - self._pending[1] >= SETTLE_S:
+                self._set_track(ly.Track(s.title, s.artist, s.album, s.app, s.duration))
+        self.stage.playing = s is not None and s.playing
+        self.view.can_seek = s is not None and s.can_seek
+        self._show_keys(s)
+        self.seek_bar.set_state(self.song.position(s) - self.win.stems.delay_s() if s else 0.0, s.duration if s else 0.0, self.view.can_seek)
+        got = self.finder.poll()
+        if got is not None and self.track is not None and got[0].id == self.track.id:
+            self.set_result(got[1])
+        tr = self.finder.poll_translation()
+        if tr is not None:
+            self._translated(*tr)
+        self._show_tr()
+        look = self.finder.poll_look()
+        if look is not None and self.track is not None and look[0].key == self.track.key:
+            if look[1] is None:
+                if self._look_asked:                          # 직접 시킨 것만 알림
+                    toast(self.win, "테마를 고르지 못했어요: " + look[2])
+            else:
+                self._use_look(look[1])
+            self._look_asked = False
+        c = self.watcher.cover
+        if c is not None and self.track is not None and c[0] == self.track.id and c is not self._cover_of:
+            self._cover_of = c
+            self._show_song(QImage.fromData(c[1]))
+
+    def _set_track(self, track: ly.Track | None):
+        self.track, self.result, self.offset, self._cover_of = track, None, 0.0, None
+        self.finder.cancel()
+        self._look_asked = False
+        self._use_look({})
+        if track is not None:
+            self._find()
+        self._show_song()
+        self._show_lines()
+
+    def _find(self, force: bool = False):
+        d = llm.prefs()
+        self.finder.use_fix = bool(d["fix_query"])
+        self.finder.start(self.track, force=force, translate=bool(d["auto_tr"]))
+
+    # ---------- AI 번역 ----------
+    def ai_changed(self):
+        """AI 설정을 바꾼 뒤."""
+        r = self.result
+        if self.isVisible() and r is not None and r.ok and llm.prefs()["auto_tr"] and lyrics_llm.available() and lyrics_llm.needs_translation(r.lines):
+            self.finder.translate(self.track, r)
+        self._auto_look()
+        self._show_tr()
+
+    def translate(self):
+        r = self.result
+        if r is None or not r.ok or self.track is None or self.finder.translating(self.track):
+            return
+        if not lyrics_llm.available():
+            self.win.open_ai_settings()
+            if not lyrics_llm.available() or self.result is not r or self.finder.translating(self.track):
+                return
+        self.act_trans.setChecked(True)
+        self.finder.translate(self.track, r)
+        self._show_tr()
+
+    def _translated(self, track: ly.Track, r: ly.Result | None, err: str):
+        cur = self.result
+        if self.track is None or track.key != self.track.key or cur is None or not cur.ok:
+            return
+        if r is None:
+            toast(self.win, "번역하지 못했어요: " + err)
+        elif [x.text for x in r.lines] == [x.text for x in cur.lines]:
+            self.result = r
+            self._show_lines()
+
+    def _show_tr(self):
+        r = self.result
+        ok = r is not None and r.ok
+        busy = self.finder.translating(self.track)
+        why = lyrics_llm.can_translate(r.lines) if ok else "가사가 나오면 번역할 수 있어요"
+        done = ok and any(x.tr for x in r.lines)
+        text = "번역 중…" if busy else "다시 번역" if done else "번역"
+        if self.btn_tr.text() != text:
+            self.btn_tr.setText(text)
+        self.btn_tr.setEnabled(not busy and not why)
+        self.btn_tr.setToolTip(why or ("AI 로 한국어 번역 줄을 붙여요" + ("" if lyrics_llm.available() else " (먼저 AI 를 연결해요)")
+                                       + ("\n이 가사에는 이미 번역이나 발음 줄이 있어요" if not done and lyrics_llm.has_subs(r.lines) else "")
+                                       + "\n한 번 번역하면 저장돼요"))
+
+    # ---------- 키네틱 테마 ----------
+    def _use_look(self, look: dict):
+        self.stage.set_theme(look.get("theme", ""), look.get("words", ()))
+
+    def _show_theme(self):
+        ok, any_, busy = self.result is not None and self.result.ok, self.track is not None and self.result is not None, self.track is not None and self.track.key in self.finder._look_busy
+        self.theme_acts[self.stage.want if self.stage.want in NAMES else ""].setChecked(True)
+        for a in self.theme_acts.values():
+            a.setEnabled(any_)                               # 가사가 없어도 스펙트럼 모양에 씀
+        self.theme_acts[""].setText("자동 (표지 색 · 빠르기)" + ("" if self.stage.want in NAMES else f" — {NAMES[self.stage.look.name]}"))
+        self.act_look.setEnabled(ok and not busy)
+        self.act_look.setText("AI 가 고르는 중…" if busy else "AI 가 가사를 읽고 고르기")
+
+    def set_theme(self, name: str):
+        """이 곡의 테마를 직접 고름 ('' = 자동). AI 가 고른 강조할 낱말은 그대로 씀."""
+        if self.track is None or self.result is None:
+            return
+        look = {"theme": name, "words": list(self.stage.hot), "ai": False} if name else {}
+        if self.result.ok:                                   # 가사가 없는 곡은 지금만
+            self.finder.store.set_look(self.track, look)
+        self._use_look(look)
+        self.chk_art.setChecked(True)
+
+    def ask_look(self):
+        r = self.result
+        if r is None or not r.ok or self.track is None:
+            return
+        if not lyrics_llm.available():
+            self.win.open_ai_settings()
+            if not lyrics_llm.available() or self.result is not r:
+                return
+        self._look_asked = True
+        self.finder.ask_look(self.track, r)
+        self.chk_art.setChecked(True)
+
+    def _auto_look(self):
+        """설정에서 켰으면, 키네틱 화면을 볼 때 곡마다 한 번 AI 에 물음."""
+        r = self.result
+        if r is not None and r.ok and self.track is not None and self.chk_art.isChecked() and self.isVisible() \
+                and llm.prefs()["auto_look"] and lyrics_llm.available() and not self.finder.store.look(self.track):
+            self.finder.ask_look(self.track, r, auto=True)
+
+    def set_result(self, r: ly.Result):
+        self.result = r
+        self.offset = r.offset
+        if r.ok:
+            self.watcher.clock.last_line = r.lines[-1].t
+            self._use_look(self.finder.store.look(self.track))
+        self._show_lines()
+        self._auto_look()
+
+    def research(self):
+        """저장된 것 · 직접 고른 것을 버리고 알아서 다시 찾음."""
+        if self.track is not None:
+            self.finder.forget(self.track)
+            self.result, self.offset = None, 0.0
+            self._find(force=True)
+            self._show_lines()
+
+    def _message(self) -> str:
+        if self.track is None:
+            if not now_playing.supported():
+                return "이 Windows 에서는 재생 중인 곡을 읽을 수 없어요."
+            return "음악을 틀면 여기에 가사가 나와요\n(스포티파이 · 유튜브 등. 곡 제목과 가수로 알송 · LRCLIB 에서 찾아요)"
+        if self.result is None:
+            return "가사를 찾는 중…"
+        return "" if self.result.ok else REASONS.get(self.result.reason, REASONS["none"])
+
+    def _show_lines_if_message(self):
+        if self.view.message != self._message():
+            self._show_lines()
+
+    def _show_lines(self):
+        ok = self.result is not None and self.result.ok
+        lines = self.result.lines if ok else []
+        dur = self.track.duration if self.track else 0.0
+        self.stage.waiting = self.track is not None and self.result is None
+        for v in (self.view, self.stage):
+            v.set_lines(lines, self.act_pron.isChecked(), self.act_trans.isChecked(), dur, self._message())
+        t = self.track
+        sub = [t.artist] if t and t.artist else []
+        if ok:
+            sub.append(SOURCES.get(self.result.provider, self.result.provider) + (" (직접 고름)" if self.result.chosen else ""))
+            if any(x.tr for x in lines):
+                sub.append("AI 번역")
+        self.sub_lb.set_full(" · ".join(sub))
+        self.sub_lb.setToolTip(plain_tip(f"가사: {self.result.artist} - {self.result.title}") if ok else "")
+        self._show_offset()
+        self.btn_pick.setEnabled(t is not None)
+        self._show_tr()
+
+    def _show_offset(self):
+        ok = self.result is not None and self.result.ok
+        self.offset_lb.setText(f"{self.offset:+.1f}초" if self.offset else "0초")
+        self.btn_early.setEnabled(ok)
+        self.btn_late.setEnabled(ok)
+
+    def _show_song(self, img: QImage | None = None):
+        t = self.track
+        self.title_lb.set_full(t.title if t else "재생 중인 곡이 없어요")
+        self.title_lb.setToolTip(plain_tip(t.title) if t else "")
+        dpr = self.devicePixelRatioF()
+        n = round(38 * dpr)
+        pm = QPixmap(n, n)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(0, 0, n, n), 7 * dpr, 7 * dpr)
+        p.setClipPath(path)
+        if img is not None and not img.isNull():
+            s = img.scaled(n, n, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+            p.drawImage((n - s.width()) // 2, (n - s.height()) // 2, s)
+        else:
+            p.fillRect(pm.rect(), QColor(theme.FILL))
+        p.end()
+        pm.setDevicePixelRatio(dpr)
+        self.cover.setPixmap(pm)
+        self.view.pal = cover_palette(img)
+        self.view.update()
+        self.stage.set_song(t.title if t else "", t.artist if t else "", self.view.pal)
+
+    # ---------- 직접 고르기 ----------
+    def open_picker(self):
+        if self.track is None:
+            return
+        self.picker = LyricsPicker(self, self.track)
+        self.picker.exec()
+        self.picker.deleteLater()
+        self.picker = None
+
+
+class LyricsPicker(QDialog):
+    """다른 가사 고르기: 후보 목록 + 첫 줄들 미리 보기."""
+
+    def __init__(self, page: LyricsPage, track: ly.Track):
+        super().__init__(page.window())
+        self.page, self.track, self.finder = page, track, page.finder
+        self.setWindowTitle("가사 고르기")
+        self.resize(820, 520)
+        lay = QVBoxLayout(self)
+        lay.setSpacing(theme.SP2)
+        lay.addWidget(hint(f"{track.artist + ' - ' if track.artist else ''}{track.title}"
+                           + (f"  ({fmt_time(track.duration)})" if track.duration else "")))
+        self.ed = QLineEdit()
+        self.ed.setPlaceholderText("직접 검색: 가수 - 제목")
+        self.ed.setClearButtonEnabled(True)
+        self.btn_search = QPushButton("검색")
+        row = button_row(self.ed, self.btn_search, stretch=False)
+        row.setStretch(0, 1)
+        lay.addLayout(row)
+        self.list = QListWidget()
+        self.preview = QLabel("")
+        self.preview.setWordWrap(True)
+        self.preview.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self.preview.setTextFormat(Qt.TextFormat.PlainText)
+        mid = button_row(self.list, self.preview, stretch=False, spacing=theme.SP3)
+        mid.setStretch(0, 3)
+        mid.setStretch(1, 2)
+        lay.addLayout(mid, 1)
+        self.status_lb = hint("")
+        lay.addWidget(self.status_lb)
+        self.btn_auto = QPushButton("자동으로 다시 찾기")
+        self.btn_auto.setToolTip("저장해 둔 가사를 지우고 앱이 다시 골라요")
+        role(self.btn_auto, "ghost")
+        self.btn_use = QPushButton("이 가사로")
+        role(self.btn_use, "primary")
+        self.btn_close = QPushButton("닫기")
+        lay.addLayout(button_row(self.btn_auto, None, self.btn_close, self.btn_use))
+
+        self.items: list[tuple] = []
+        self.picked: ly.Result | None = None
+        self._box: dict | None = None                     # 검색 중
+        self._pbox: dict | None = None                    # 미리 보기 받는 중
+        self._poll = QTimer(self)
+        self._poll.setInterval(60)
+        self._poll.timeout.connect(lambda: self.poll())
+        self._poll.start()
+        self.btn_search.clicked.connect(lambda: self.search())
+        self.ed.returnPressed.connect(lambda: self.search())
+        self.list.currentRowChanged.connect(lambda i: self.show_preview(i))
+        self.list.itemDoubleClicked.connect(lambda _i: self.use())
+        self.btn_use.clicked.connect(lambda: self.use())
+        self.btn_auto.clicked.connect(lambda: (self.page.research(), self.accept()))
+        self.btn_close.clicked.connect(lambda: self.reject())
+        for b in (self.btn_auto, self.btn_close, self.btn_search, self.btn_use):
+            b.setAutoDefault(False)
+        self.search()
+
+    @staticmethod
+    def _run(fn, *a) -> dict:
+        """fn(*a) 를 스레드에서 (Qt 객체를 붙들지 않음 — main_gc.py). 결과는 상자에."""
+        box: dict = {}
+
+        def work():
+            try:
+                box["value"] = fn(*a)
+            except Exception as e:  # noqa: BLE001
+                box["error"] = str(e) or type(e).__name__
+            box["done"] = True
+        threading.Thread(target=work, daemon=True).start()
+        return box
+
+    def search(self):
+        self.status_lb.setText("찾는 중…")
+        self.btn_search.setEnabled(False)
+        self._box = self._run(self.finder.candidates, self.track, self.ed.text())
+
+    def poll(self):
+        if self._box is not None and self._box.get("done"):
+            box, self._box = self._box, None
+            self.btn_search.setEnabled(True)
+            items, errors = box.get("value") or ([], [box.get("error", "")])
+            self._fill(items, errors)
+        if self._pbox is not None and self._pbox.get("done"):
+            box, self._pbox = self._pbox, None
+            r = box.get("value")
+            self.picked = r if r is not None and r.ok else None
+            if self.picked is None:
+                self.preview.setText("가사를 받지 못했어요." if "error" in box else "싱크가 없는 가사예요.")
+            else:
+                last = r.lines[-1].t
+                warn = "\n⚠ 곡보다 긴 가사예요. 다른 버전일 수 있어요." if self.track.duration and last > self.track.duration + 5 else ""
+                body = "\n".join(x.text + ("".join(f"\n   {s}" for s in x.subs)) for x in [x for x in r.lines if x.text][:7])
+                self.preview.setText(f"{len(r.lines)}줄 · 마지막 줄 {fmt_time(last)}{warn}\n\n{body}\n…")
+            self.btn_use.setEnabled(self.picked is not None)
+
+    def _fill(self, items, errors):
+        self.items = items
+        self.list.clear()
+        for it, likely in items:
+            extra = " · ".join(x for x in (it.album, fmt_time(it.playtime)) if x)
+            w = QListWidgetItem(f"{it.title} — {it.artist}\n{SOURCES.get(it.provider, it.provider)}{' · ' + extra if extra else ''}")
+            if not likely:
+                w.setForeground(QColor(theme.TEXT3))
+            self.list.addItem(w)
+        self.btn_use.setEnabled(False)
+        self.preview.setText("")
+        text = f"{len(items)}개" if items else "결과가 없어요."
+        self.status_lb.setText(text + ("  ·  응답이 없는 곳: " + ", ".join(e.split(":")[0] for e in errors) if errors else ""))
+        if items:
+            self.list.setCurrentRow(0)
+
+    def show_preview(self, i: int):
+        self.picked = None
+        self.btn_use.setEnabled(False)
+        if 0 <= i < len(self.items):
+            self.preview.setText("불러오는 중…")
+            self._pbox = self._run(self.finder.fetch, self.items[i][0])
+
+    def use(self):
+        if self.picked is None:
+            return
+        self.finder.choose(self.track, self.picked)
+        if self.page.track is not None and self.page.track.id == self.track.id:      # 고르는 사이 곡이 바뀌면 저장만
+            self.page.set_result(self.picked)
+        self.accept()
+
+    def done(self, code):  # noqa: A003
+        self._poll.stop()
+        super().done(code)

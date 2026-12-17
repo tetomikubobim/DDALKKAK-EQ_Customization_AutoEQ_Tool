@@ -8,6 +8,7 @@
 |---------------------------|----------------------------------|------------------------------
 | Python 3.10 런타임          | PSF License                      | Python-LICENSE.txt
 | Qt 6 / PySide6 / Shiboken6 | LGPL-3.0 (GPL-3.0 포함 조건)      | LGPL-3.0.txt, GPL-3.0.txt
+| FFmpeg (Qt Multimedia 에 포함) | LGPL-2.1 이상                  | libsndfile-COPYING.txt (같은 LGPL-2.1 원문)
 | NumPy                     | BSD-3-Clause (+ 포함된 라이브러리) | numpy-LICENSE.txt
 | SciPy                     | BSD-3-Clause (+ 포함된 라이브러리) | scipy-LICENSE.txt
 | pyqtgraph                 | MIT                              | pyqtgraph-LICENSE.txt
@@ -18,23 +19,51 @@
 | cffi                      | MIT                              | cffi-LICENSE.txt
 | pycparser                 | BSD-3-Clause                     | pycparser-LICENSE.txt
 | certifi                   | MPL-2.0                          | MPL-2.0.txt (소스: https://github.com/certifi/python-certifi)
+| PyYAML                    | MIT                              | PyYAML-LICENSE.txt
+| PyWinRT (winrt-*)         | MIT                              | PyWinRT-LICENSE.txt
+| VST 3 SDK (pluginterfaces) | MIT                              | VST3-SDK-LICENSE.txt (VST is a trademark of Steinberg Media Technologies GmbH)
+| ONNX Runtime               | MIT                              | ONNXRuntime-LICENSE.txt, ONNXRuntime-ThirdPartyNotices.txt
+| DirectML                  | Microsoft 재배포 조건              | DirectML-LICENSE.txt
+| HTDemucs (스템 분리 모델)    | MIT (Meta Platforms)             | Demucs-LICENSE.txt
+| 글꼴 (검은고딕 · 주아 · 송명 · Dela Gothic One) | SIL OFL 1.1     | Fonts-OFL-LICENSE.txt (assets\fonts, 고치지 않은 원본)
+| DdkAsio.dll (ASIO 지원)     | GPL-3.0                          | GPL-3.0.txt (아래 설명)
+| Steinberg ASIO SDK        | GPL-3.0 (이중 라이선스 중 선택)      | ASIO-SDK-LICENSE.txt, GPL-3.0.txt
 | PyInstaller 부트로더        | GPL-2.0 + 부트로더 예외 조항       | (배포물 라이선스에 영향 없음)
 
 
-■ LGPL 구성 요소 (Qt / PySide6, libsndfile) 에 대해
+■ 가사 ('가사' 탭)
+- 가사는 프로그램에 들어 있지 않고, 재생 중인 곡의 제목 · 가수로 알송(lyrics.alsong.co.kr, 비공식 접근)과 LRCLIB(lrclib.net)에서
+  그때그때 받아요. 가사의 저작권은 각 권리자에게 있어요.
+- 알송 요청 형식은 medAndro/lyrs-eggsong (Apache-2.0) 과 BayernMuller/alsong-time-synced-lyrics 를 참고했어요.
+
+
+■ 스템 분리 모델 ('스템EQ' 탭)
+- 모델의 계산 구조(assets\stem)만 들어 있고, 학습된 가중치는 처음 켤 때 배포처에서 받아요:
+  네 갈래 84 MB (huggingface.co/adefossez/HTDemucs), 여섯 갈래 55 MB (dl.fbaipublicfiles.com/demucs).
+
+
+■ 딸깍EQ 자체 (ASIO 부분 DdkAsio.dll 포함)
+- GPL-3.0 이에요. 원문은 LICENSE.txt, 예외와 이름 사용은 NOTICE.txt. (1.x 는 MIT 였어요)
+- 소스: https://github.com/tetomikubobim/DDALKKAK-EQ_Customization_AutoEQ_Tool
+- ASIO 부분은 Steinberg ASIO SDK 를 GPLv3 조건으로 써요.
+- ASIO is a trademark and software of Steinberg Media Technologies GmbH.
+
+
+■ LGPL 구성 요소 (Qt / PySide6, FFmpeg, libsndfile) 에 대해
 - 이 프로그램은 위 라이브러리를 수정하지 않고 동적 라이브러리(DLL) 그대로 써요.
-  (Qt6*.dll, PySide6, shiboken6, libsndfile_x64.dll — 모두 _internal 폴더 안)
+  (Qt6*.dll, PySide6, shiboken6, av*.dll · sw*.dll, libsndfile_x64.dll — 모두 _internal 폴더 안)
 - 사용자는 이 DLL 들을 호환되는 다른 빌드로 바꿔 끼워 쓸 수 있어요.
 - 원본 소스:
     Qt          https://download.qt.io/  ,  https://code.qt.io/
     PySide6     https://code.qt.io/cgit/pyside/pyside-setup.git/
+    FFmpeg      https://ffmpeg.org/
     libsndfile  https://github.com/libsndfile/libsndfile
   (쓴 버전: PySide6 / Qt 6.12.0, soundfile 0.14.0 에 들어 있는 libsndfile)
 
 
 ■ 쓴 버전
 Python 3.10, PySide6 6.12.0, NumPy 2.2.6, SciPy 1.15.3, pyqtgraph 0.14.0,
-sounddevice 0.5.6, soundfile 0.14.0, cffi 2.1.1, pycparser 3.11, certifi 2026.11.20
+sounddevice 0.5.6, soundfile 0.14.0, cffi 2.1.1, pycparser 3.11, certifi 2026.11.20, PyWinRT 3.2.1
 
 
 ■ 데이터 출처

@@ -1,10 +1,10 @@
 """
-업데이트 버튼 · 알림 (상단 바). 네트워크·받기·풀기는 백그라운드 스레드, 결과는 타이머로 받아 화면에서 처리.
+업데이트 버튼 · 알림 (상단 바). 네트워크·받기는 백그라운드 스레드, 결과는 타이머로 받아 화면에서 처리.
 
 - 시작하고 몇 초 뒤 조용히 확인 (exe 로 실행할 때만): 새 버전이면 버튼이 '⬆ vX 업데이트'로 바뀌고 한 번 물어봄.
   '아니요'면 그 버전은 시작할 때 다시 묻지 않음 (버튼으로는 언제든)
 - 버튼: 확인 → 새 버전이면 받을지 물어봄 → 받는 동안 진행률 표시 (계속 써도 됨)
-  → 다 받으면 '지금 다시 시작해서 바꿀까요?' → 예: 창을 닫고(저장 안 한 프로필은 평소처럼 물어봄) 새 버전이 교체·재시작
+  → 다 받으면 '지금 다시 시작해서 바꿀까요?' → 예: 창을 닫고(저장 안 한 프로필은 평소처럼 물어봄) 설치 파일이 바꾸고 다시 켬
 - exe 가 아니거나 프로그램 폴더에 쓸 수 없으면 릴리스 페이지를 열어 줌
 """
 from __future__ import annotations
@@ -30,13 +30,14 @@ class UpdateController:
         self.w = window
         self.btn = button
         self.release: upd.Release | None = None
-        self.ready_root: Path | None = None        # 받아서 푼 새 버전 폴더 (다시 시작하면 적용)
+        self.ready: Path | None = None             # 받아 둔 설치 파일 (다시 시작하면 적용)
         self.pending_apply = False                 # 창을 닫을 때 적용
         self._workdir: Path | None = None
         self._job = None                           # (future, 완료 콜백)
         self._prog = (0, 0)
         self._cancel = False
         self.sync = False                          # 테스트: 백그라운드 없이 바로 실행
+        self.engine_check = None                   # 창이 넣어 줌: 설치된 엔진이 예전 것인지 (→ '⬆ 엔진 업데이트')
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="update")
         self._timer = QTimer(window)
         self._timer.setInterval(200)
@@ -78,13 +79,16 @@ class UpdateController:
     # ---------- 버튼 모양 ----------
     def _show_idle(self):
         self.btn.setEnabled(True)
-        if self.ready_root is not None:
+        eng = self.engine_pending()
+        if self.ready is not None:
             self.btn.setText("⬆ 다시 시작해서 업데이트")
         elif self.release is not None and self.release.newer:
             self.btn.setText(f"⬆ v{self.release.version} 업데이트")
+        elif eng:
+            self.btn.setText("⬆ 엔진 업데이트")
         else:
             self.btn.setText(IDLE_TEXT)
-        hot = self.ready_root is not None or (self.release is not None and self.release.newer)
+        hot = self.ready is not None or (self.release is not None and self.release.newer) or eng
         # 새 버전이 있으면 옅은 로즈 바탕으로 눈에 띄게 (사이드바 아래 버튼)
         self.btn.setStyleSheet(f"background: {theme.ACCENT_SOFT}; color: {theme.ACCENT_PRESS}; font-weight: 700; "
                                f"border: 1px solid {theme.ACCENT_SOFT2};" if hot else "")
@@ -95,11 +99,23 @@ class UpdateController:
         if upd.frozen() and upd.load_settings().get("auto", True):
             QTimer.singleShot(AUTO_DELAY_MS, lambda: self.check(manual=False))
 
+    def engine_pending(self) -> bool:
+        """앱은 새 버전인데 설치된 엔진은 예전 것 (앱 업데이트 뒤 처음 켰을 때) — 엔진은 관리자 승인이 필요해서 따로 바꿈."""
+        return bool(self.engine_check()) if self.engine_check is not None else False
+
+    def show_state(self):
+        if not self.busy:
+            self._show_idle()
+
     def on_click(self):
         if self.busy:
             return
-        if self.ready_root is not None:
+        if self.ready is not None:
             self._ask_restart()
+            return
+        if self.engine_pending() and not (self.release is not None and self.release.newer):
+            self.w.update_engine(ask=True)   # 엔진 업데이트는 창이 (관리자 승인)
+            self._show_idle()
             return
         self.check(manual=True)
 
@@ -150,7 +166,7 @@ class UpdateController:
     def start(self, rel: upd.Release, ask: bool = True):
         ok, why = upd.can_self_update()
         if not ok or rel.asset_url is None:
-            why = why or "릴리스에 받을 zip 파일이 없어요"
+            why = why or "릴리스에 받을 설치 파일이 없어요"
             r = QMessageBox.question(self.w, "업데이트", f"자동으로 바꿀 수 없어요: {why}\n\n릴리스 페이지를 열까요?")
             if r == QMessageBox.StandardButton.Yes:
                 self._open_page(rel.page_url)
@@ -170,10 +186,8 @@ class UpdateController:
         work = self._workdir
 
         def job():
-            z = upd.download(rel.asset_url, work / "update.zip", progress=self._set_prog, cancel=lambda: self._cancel)
-            root = upd.extract(z, work / "new")
-            z.unlink(missing_ok=True)
-            return root
+            f = upd.download(rel.asset_url, work / rel.asset_name, progress=self._set_prog, cancel=lambda: self._cancel)
+            return upd.check_setup(f, rel)
         self._run(job, self._downloaded)
 
     def _set_prog(self, got: int, total: int):
@@ -181,9 +195,9 @@ class UpdateController:
 
     def _downloaded(self, fut):
         try:
-            self.ready_root = fut.result()
+            self.ready = fut.result()
         except Exception as e:  # noqa: BLE001
-            self.ready_root = None
+            self.ready = None
             self._cleanup_work()
             self._show_idle()
             QMessageBox.warning(self.w, "업데이트", f"받지 못했어요.\n\n{e}\n\n릴리스 페이지에서 직접 받을 수도 있어요: {upd.RELEASES_PAGE}")
@@ -197,16 +211,19 @@ class UpdateController:
                                  "(저장 안 한 프로필이 있으면 먼저 물어봐요. '아니요'면 나중에 버튼으로 할 수 있어요)")
         if r == QMessageBox.StandardButton.Yes:
             self.pending_apply = True
+            tray = getattr(self.w, "tray", None)
+            if tray is not None:
+                tray.quitting = True                 # 트레이로 숨기지 말고 정말 닫기
             self.w.close()                           # closeEvent 가 apply_on_close() 를 부름
             if self.pending_apply and self.w.isVisible():
                 self.pending_apply = False           # 닫기를 취소함
 
     def apply_on_close(self) -> bool:
         """창이 실제로 닫힐 때(closeEvent 끝): 새 버전 적용을 띄움. 띄웠으면 True."""
-        if not self.pending_apply or self.ready_root is None:
+        if not self.pending_apply or self.ready is None:
             return False
         try:
-            upd.launch_apply(self.ready_root)
+            upd.launch_setup(self.ready)
             return True
         except Exception as e:  # noqa: BLE001
             self.pending_apply = False

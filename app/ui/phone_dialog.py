@@ -6,11 +6,12 @@ import time
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPixmap
-from PySide6.QtWidgets import QApplication, QDialog, QHBoxLayout, QLabel, QMessageBox, QPushButton, QVBoxLayout
+from PySide6.QtWidgets import QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
 from ..core.mobile import bundle_from_state
 from ..core.phone_link import PhoneLink
-from .common import heading, hint
+from ..core import phone_scope
+from .common import plain, heading, hint
 from . import theme
 
 QR_PX = 260
@@ -54,10 +55,20 @@ class PhoneDialog(QDialog):
         self._err: str | None = None
         self._closed = False
 
-        lay = QVBoxLayout(self)
+        outer = QVBoxLayout(self)                      # 내용이 화면보다 길면 글이 겹치지 않고 스크롤
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        body = QWidget()
+        lay = QVBoxLayout(body)
+        lay.setSpacing(theme.SP3)
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
+        self.resize(600, 700)
         lay.addWidget(heading("폰으로 주고받기"))
-        lay.addWidget(hint("폰 앱에서 'PC에서 받기'를 누르고 이 QR 을 찍으세요. PC 와 폰이 같은 와이파이에 있어야 해요. "
-                           "처음 한 번 찍으면 다음부터는 이 창을 열어 두고 폰에서 '다시 받기'만 누르면 돼요."))
+        lay.addWidget(hint("폰 앱에서 'PC에서 받기'를 누르고 이 QR 을 찍으세요 (같은 와이파이).\n"
+                           "다음부터는 이 창을 열어 두고 폰에서 '다시 받기'만 누르면 돼요."))
         row = QHBoxLayout()
         self.qr = QLabel("보낼 파일 만드는 중…")
         self.qr.setFixedSize(QR_PX + 20, QR_PX + 20)
@@ -65,54 +76,77 @@ class PhoneDialog(QDialog):
         self.qr.setStyleSheet(f"background: #FFFFFF; border: 1px solid {theme.LINE}; border-radius: 12px;")
         row.addWidget(self.qr)
         side = QVBoxLayout()
-        self.what_lb = QLabel("")
+        self.what_lb = plain(QLabel(""))
         self.what_lb.setWordWrap(True)
         self.what_lb.setStyleSheet("font-weight: 600;")
         side.addWidget(self.what_lb)
         self.addr_lb = hint("")
         self.addr_lb.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         side.addWidget(self.addr_lb)
-        self.status_lb = QLabel("")
+        self.status_lb = plain(QLabel(""))
         self.status_lb.setWordWrap(True)
         side.addWidget(self.status_lb)
         side.addStretch(1)
         row.addLayout(side, 1)
         lay.addLayout(row)
-        lay.addWidget(hint("처음 열 때 Windows 방화벽 창이 뜨면 '개인 네트워크'를 허용해 주세요. "
-                           "회사·학교·공용 와이파이는 기기끼리 통신을 막아 둔 경우가 많아요 (그럴 땐 휴대폰 핫스팟에 PC 를 연결해도 돼요). "
-                           "이 창을 닫으면 서버도 꺼져요."))
-        # ----- 폰 권한 설정 (USB, DUMP) -----
-        lay.addWidget(heading("폰 권한 설정 (USB)"))
-        lay.addWidget(hint(
-            "유튜브처럼 '지금 재생 중'을 알려 주지 않는 앱에도 EQ 를 걸려면 폰 앱에 권한(DUMP)이 하나 더 필요해요. "
-            "한 번만 하면 앱을 지우기 전까지 유지돼요.\n"
-            "1. 폰 설정 → 휴대전화 정보 → 소프트웨어 정보 → '빌드번호'를 7번 눌러 개발자 옵션 켜기\n"
-            "2. 설정 → 개발자 옵션 → 'USB 디버깅' 켜기\n"
-            "3. 폰을 이 PC 에 USB 로 연결하고, 폰에 뜨는 'USB 디버깅을 허용할까요?'에서 허용\n"
-            "4. 아래 버튼 → 끝나면 USB 디버깅은 다시 꺼도 돼요"))
-        ph = QHBoxLayout()
-        self.btn_grant = QPushButton("폰 권한 설정")
-        self.grant_lb = QLabel("")
-        self.grant_lb.setWordWrap(True)
-        ph.addWidget(self.btn_grant)
-        ph.addWidget(self.grant_lb, 1)
-        lay.addLayout(ph)
-        self.btn_grant.clicked.connect(self._grant)
+        lay.addWidget(hint("안 되면: Windows 방화벽 창에서 '개인 네트워크'를 허용했는지 보세요. 회사 · 학교 와이파이면 휴대폰 핫스팟에 PC 를 연결해 보세요.\n"
+                           "이 창을 닫으면 연결도 끝나요."))
+        # ----- 전역 적용 중인 것: 폰으로 / PC 에서만 -----
+        lay.addWidget(heading("무엇이 폰으로 가나요"))
+        self.scope_lb = plain(QLabel(""))
+        self.scope_lb.setWordWrap(True)
+        lay.addWidget(self.scope_lb)
+        sc = QHBoxLayout()
+        self.btn_convert = QPushButton("프로필로 옮기기")
+        self.btn_convert.setToolTip("PK·셸프 필터만 있는 EqualizerAPO 프리셋을 PC 프로필로 만들어요. 그 프로필을 고르고 이 창을 다시 열면 폰으로 가요.")
+        self.btn_convert.setVisible(False)
+        self.btn_convert.clicked.connect(self._convert)
+        sc.addWidget(self.btn_convert)
+        sc.addStretch(1)
+        lay.addLayout(sc)
+        self.blocks = []
 
         # ----- 폰 → PC -----
         lay.addWidget(heading("폰 → PC"))
-        lay.addWidget(hint("이 창이 열려 있는 동안 폰 앱의 프로필 화면 → 'PC로 보내기'로 폰에서 고친 프리셋을 받아요. "
-                           "PC 프로필로 저장돼서 위 프로필 목록에 바로 나와요 (폰에서 개인화·취향까지 했으면 그대로 이어서 고칠 수 있어요). "
-                           "EqualizerAPO txt 는 내보내기 탭에서 만들어요."))
+        lay.addWidget(hint("폰 앱의 프로필 화면에서 'PC로 보내기'를 누르면 PC 프로필로 저장돼요 (이 창이 열려 있는 동안)."))
+
+        # ----- 폰 권한 설정 (USB, DUMP) — 한 번만 필요한 것이라 접어 둠 -----
+        self.btn_usb = QPushButton("유튜브 같은 앱에도 EQ 걸기 (USB, 한 번만) ▾")
+        theme.role(self.btn_usb, "ghost")
+        uh = QHBoxLayout()
+        uh.addWidget(self.btn_usb)
+        uh.addStretch(1)
+        lay.addLayout(uh)
+        self.usb_box = QWidget()
+        ub = QVBoxLayout(self.usb_box)
+        ub.setContentsMargins(0, 0, 0, 0)
+        ub.addWidget(hint(
+            "'지금 재생 중'을 알려 주지 않는 앱에도 걸려면 폰 앱에 권한이 하나 더 필요해요.\n"
+            "1. 폰 설정 → 휴대전화 정보 → 소프트웨어 정보 → '빌드번호'를 7번 눌러 개발자 옵션 켜기\n"
+            "2. 설정 → 개발자 옵션 → 'USB 디버깅' 켜기\n"
+            "3. 폰을 이 PC 에 USB 로 연결하고, 폰에 뜨는 창에서 허용\n"
+            "4. 아래 버튼 누르기 → 끝나면 USB 디버깅은 다시 꺼도 돼요"))
+        ph = QHBoxLayout()
+        self.btn_grant = QPushButton("폰 권한 설정")
+        self.grant_lb = plain(QLabel(""))
+        self.grant_lb.setWordWrap(True)
+        ph.addWidget(self.btn_grant)
+        ph.addWidget(self.grant_lb, 1)
+        ub.addLayout(ph)
+        self.usb_box.setVisible(False)
+        lay.addWidget(self.usb_box)
+        self.btn_usb.clicked.connect(lambda: self.usb_box.setVisible(self.usb_box.isHidden()))
+        self.btn_grant.clicked.connect(self._grant)
+        lay.addStretch(1)
 
         bh = QHBoxLayout()
-        self.btn_reset = QPushButton("페어링 초기화")
-        self.btn_reset.setToolTip("새 QR 을 만들어요. 예전에 페어링한 폰은 다시 QR 을 찍어야 받을 수 있어요.")
+        self.btn_reset = QPushButton("폰 연결 초기화")
+        self.btn_reset.setToolTip("새 QR 을 만들어요. 전에 연결한 폰은 QR 을 다시 찍어야 해요.")
         self.btn_close = QPushButton("닫기")
         bh.addWidget(self.btn_reset)
         bh.addStretch(1)
         bh.addWidget(self.btn_close)
-        lay.addLayout(bh)
+        outer.addLayout(bh)
         self.btn_reset.clicked.connect(self._reset)
         self.btn_close.clicked.connect(self.close)
 
@@ -180,6 +214,11 @@ class PhoneDialog(QDialog):
         def work():
             try:
                 link = PhoneLink(lambda: snap(st), reset=reset)
+                try:
+                    self.blocks = phone_scope.engine_blocks(state=st)
+                    link.scope = phone_scope.info_payload(self.blocks)
+                except Exception:  # noqa: BLE001 — 목록은 보조 정보
+                    self.blocks = []
                 link.rebuild()
                 link.start()
                 if self._closed:                     # 만드는 사이에 창을 닫음
@@ -190,10 +229,38 @@ class PhoneDialog(QDialog):
                 self._err = str(e)
             self._ready = True
 
+        self._work = work                        # 화면 쪽이 계속 붙들고 있게 (스레드가 마지막으로 놓으면 거기서 Qt 객체가 치워짐)
         threading.Thread(target=work, daemon=True).start()
         self.timer.start()
 
+    def _show_scope(self):
+        self.scope_lb.setText(phone_scope.summary_text(self.blocks) if self.blocks else "")
+        conv = [b for b in self.blocks if b.where == phone_scope.CONVERTIBLE]
+        self.btn_convert.setVisible(bool(conv))
+        self.btn_convert.setText(f"프로필로 옮기기 ({len(conv)}개)")
+
+    def _convert(self):
+        from ..core import engine_ctl
+        done, failed = [], []
+        conv = {b.name for b in self.blocks if b.where == phone_scope.CONVERTIBLE}
+        for p in engine_ctl.list_imported():
+            if p.name not in conv:
+                continue
+            try:
+                done.append(phone_scope.preset_to_profile(p.name, engine_ctl._decode(p.main.read_bytes())))
+            except (OSError, ValueError) as e:
+                failed.append(f"{p.name}: {e}")
+        win = self.parent().window() if self.parent() is not None else None
+        if done and hasattr(win, "_fill_profiles"):
+            win._fill_profiles()
+        msg = ("PC 프로필로 만들었어요: " + ", ".join(done) + "\n프로필 목록에서 고르고 이 창을 다시 열면 폰으로 보낼 수 있어요."
+               if done else "옮긴 프리셋이 없어요.")
+        if failed:
+            msg += "\n\n못 옮긴 것:\n" + "\n".join(failed)
+        QMessageBox.information(self, "프로필로 옮기기", msg)
+
     def _show_ready(self):
+        self._show_scope()
         self.btn_reset.setEnabled(True)
         if self._err or self.link is None:
             self.qr.setText("서버를 못 열었어요")
@@ -240,7 +307,7 @@ class PhoneDialog(QDialog):
             self.status_lb.setStyleSheet(f"color: {theme.GREEN};")
 
     def _reset(self):
-        if QMessageBox.question(self, "페어링 초기화", "새 QR 을 만들까요? 예전에 페어링한 폰은 QR 을 다시 찍어야 해요.") \
+        if QMessageBox.question(self, "폰 연결 초기화", "새 QR 을 만들까요? 전에 연결한 폰은 QR 을 다시 찍어야 해요.") \
                 != QMessageBox.StandardButton.Yes:
             return
         self._stop()

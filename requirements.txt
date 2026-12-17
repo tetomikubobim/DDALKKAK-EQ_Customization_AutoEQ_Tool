@@ -6,3 +6,9 @@ sounddevice>=0.4.6
 soundfile>=0.12.1
 certifi>=2024.2.2
 qrcode>=7.4
+pyyaml>=6.0
+winrt-runtime>=3.2; sys_platform == "win32"
+winrt-Windows.Foundation>=3.2; sys_platform == "win32"
+winrt-Windows.Foundation.Collections>=3.2; sys_platform == "win32"
+winrt-Windows.Media.Control>=3.2; sys_platform == "win32"
+winrt-Windows.Storage.Streams>=3.2; sys_platform == "win32"

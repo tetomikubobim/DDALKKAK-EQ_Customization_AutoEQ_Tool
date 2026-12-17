@@ -45,6 +45,10 @@ class AppState:
         self.fit: FitResult | None = None
         self.fit_pref_bass = 0.0                 # 기기 보정을 맞출 때의 취향 저음 차이 (바뀌면 극저역 한도가 달라져 다시 맞춤)
         self.device_fit: list[Biquad] = []
+        self.hand_edited = False                 # 기기 보정 필터를 손으로 고쳤는지 (AutoEQ 를 다시 하면 사라짐 → 물어봄)
+        self.rest_manual: list[Biquad] | None = None   # 취향·개인화 필터를 손으로 고친 목록 (None = 계산값 그대로)
+        self.rest_base: list = []                # 고칠 때의 계산값 (그 뒤로 취향·개인화가 바뀌었는지 비교)
+        self.edits_kept = False                  # '고친 것 유지'를 골랐음 (이번 실행에서 다시 안 물음)
         self.pref = Pref()
         self.ear = EarOffsets()
         self.ear_uncertain: set[str] = set()     # 두 번 결과가 2dB 넘게 달랐던 개인화 단계
@@ -127,7 +131,7 @@ class AppState:
         changed = self.base_curve is None or not np.allclose(new, self.base_curve, atol=1e-6)
         if changed:
             self.base_curve = new
-            self.fit, self.device_fit = None, []
+            self._clear_fit()
         return True, changed
 
     def rescan_targets(self):
@@ -188,8 +192,7 @@ class AppState:
         had_applied = self._drop_points_if_new_target()
         # 선보정 기준(곡선·틸트·미리 넣은 셸프)이 그대로면(예: MoA 평균 ↔ C1~C4) 기기 보정도 그대로 유효
         if had_applied or spec is None or old != self._fit_basis():
-            self.fit = None
-            self.device_fit = []
+            self._clear_fit()
         if notify:
             self.notify("target")
 
@@ -352,8 +355,7 @@ class AppState:
         self.tilt = 0.0
         had_applied = self._drop_points_if_new_target(force=True)
         if had_applied or old != self._fit_basis():
-            self.fit = None
-            self.device_fit = []
+            self._clear_fit()
         if label is not None:
             self.group_result = label
         if notify:
@@ -386,8 +388,14 @@ class AppState:
         self.measurement_source = source
         self.meas_pick = -1
         self.measurement = average_channels(curves)
-        self.fit = None
-        self.device_fit = []
+        self._clear_fit(force=True)
+        self.notify("measurement")
+
+    def clear_measurement(self):
+        """불러온 측정과 그걸로 만든 기기 보정을 지움 (타겟 · 취향 · 개인화는 그대로)."""
+        self.measurement, self.measurement_files, self.measurement_source = None, [], None
+        self.measurement_channels, self.meas_pick = [], -1
+        self._clear_fit(force=True)
         self.notify("measurement")
 
     def set_meas_pick(self, pick: int):
@@ -398,8 +406,7 @@ class AppState:
         pick = pick if 0 <= pick < len(ch) else -1
         self.meas_pick = pick
         self.measurement = average_channels(ch) if pick < 0 else np.asarray(ch[pick])
-        self.fit = None
-        self.device_fit = []
+        self._clear_fit(force=True)
         self.notify("measurement")
 
     def channel_mismatch_db(self) -> float | None:
@@ -433,10 +440,66 @@ class AppState:
                            pref_db=pref)
         self.fit_pref_bass = self.pref_delta().bass
         self.device_fit = self.fit.filters
+        self.hand_edited = self.edits_kept = False
         self.notify("fit")
         return self.fit
 
+    # ---------- 손으로 고친 필터 (메인 창 · 필터 표) ----------
+    def _clear_fit(self, force: bool = False):
+        """기기 보정 지우기. 손으로 고친 것을 유지하기로 했으면(edits_kept) 필터는 남김 (force = 무조건)."""
+        self.fit = None
+        if force or not (self.hand_edited and self.edits_kept):
+            self.device_fit, self.hand_edited = [], False
+
+    @staticmethod
+    def _flt_key(fs) -> list:
+        return [[f.kind, round(f.fc, 2), round(f.gain, 3), round(f.q, 4), bool(f.enabled)] for f in fs]
+
+    def rest_computed(self) -> list[Biquad]:
+        """취향 · 개인화 값에서 계산한 필터 (손으로 고친 것 무시)."""
+        pf = self.pref_delta().filters()
+        ef = [] if self.ear_off else self.ear.filters(treble_rel=self.treble_rel())
+        return final_filters([], pf, ef)
+
+    def filter_rows(self) -> list[tuple[str, Biquad]]:
+        """표에 보일 필터 전부: ("dev", 기기 보정 — 끈 것도) 다음에 ("rest", 취향 · 개인화)."""
+        rest = self.rest_manual if self.rest_manual is not None else self.rest_computed()
+        return [("dev", f) for f in self.device_fit] + [("rest", f) for f in rest]
+
+    def set_filter_rows(self, rows: list[tuple[str, Biquad]], notify: bool = True):
+        """표에서 고친 필터 전부를 넣음. 바뀐 쪽만 '손으로 고침' 표시."""
+        dev, rest = [f for k, f in rows if k != "rest"], [f for k, f in rows if k == "rest"]
+        old = self.filter_rows()
+        if self._flt_key(rest) != self._flt_key([f for k, f in old if k == "rest"]):
+            self.rest_manual, self.rest_base = rest, self._flt_key(self.rest_computed())
+            self.edits_kept = False
+        if self._flt_key(dev) != self._flt_key(self.device_fit):
+            self.device_fit, self.hand_edited = dev, True
+            if self.fit is not None:
+                self.fit.filters = self.device_fit
+                self.fit.recompute_error()
+        if notify:
+            self.notify("fit")
+
+    def has_edits(self) -> bool:
+        return self.hand_edited or self.rest_manual is not None
+
+    def rest_changed(self) -> bool:
+        """취향 · 개인화 필터를 손으로 고친 뒤에 취향 · 개인화 값이 바뀌었는지 (유지할지 물어볼 때)."""
+        return self.rest_manual is not None and self._flt_key(self.rest_computed()) != self.rest_base
+
+    def drop_rest_edits(self, notify: bool = True):
+        self.rest_manual, self.rest_base = None, []
+        if notify:
+            self.notify("fit")
+
+    def keep_rest_edits(self):
+        """바뀐 값은 두고 손으로 고친 필터를 계속 씀."""
+        self.rest_base = self._flt_key(self.rest_computed())
+        self.edits_kept = True
+
     def _after_edit(self):
+        self.hand_edited = True
         if self.fit is not None:
             self.fit.filters = self.device_fit
             self.fit.recompute_error()
@@ -550,6 +613,8 @@ class AppState:
                     extra: list[Biquad] | None = None, include_device: bool = True,
                     layers: dict | None = None) -> list[Biquad]:
         lay = layers or {}
+        manual = pref is None and ear is None and self.rest_manual is not None \
+            and lay.get("pref", True) and lay.get("ear", True)
         dev = self.device_fit if include_device and lay.get("device", True) else []
         p = pref or self.pref
         # 취향 필터는 선보정(MoA 평균)에서 달라진 만큼만 — 취향을 안 건드리면 없음
@@ -557,7 +622,8 @@ class AppState:
         # 개인화를 뺀 타겟(다른 기기 측정 등)이면 빼기. ear 를 직접 넘긴 계산(개인화 탭의 크기 예측)은 그대로
         ear_on = lay.get("ear", True) and (ear is not None or not self.ear_off)
         ef = (ear or self.ear).filters(treble_rel=self.treble_rel(p)) if ear_on else []
-        flt = final_filters(dev, pf, ef)
+        flt = final_filters(dev, pf, ef) if not manual else \
+            final_filters(dev, [], []) + [f for f in self.rest_manual if f.enabled and abs(f.gain) >= 0.05]
         if extra:
             flt = flt + [f for f in extra if abs(f.gain) >= 0.05]
         return flt
@@ -833,6 +899,9 @@ class AppState:
             ear_uncertain=sorted(self.ear_uncertain), ear_notches=list(self.ear_notches), ear_log=dict(self.ear_log),
             target_points=list(self.applied_points), target_points_pending=list(self.target_points),
             spatial={"on": self.spatial_on, "room": self.spatial_room, "amount": self.spatial_room_amount},
+            hand={} if not self.has_edits() else {
+                "device": self.hand_edited, "base": self.rest_base,
+                "rest": None if self.rest_manual is None else [f.to_dict() for f in self.rest_manual]},
         )
 
     def spatial_room_arg(self):
@@ -874,6 +943,10 @@ class AppState:
                 self.measurement_channels = chans
                 self.meas_pick = p.meas_pick if -1 <= p.meas_pick < len(chans) else -1
         self.device_fit = list(p.device_fit)
+        hand = p.hand or {}
+        self.hand_edited, self.edits_kept = bool(hand.get("device")), False
+        self.rest_manual = None if hand.get("rest") is None else [Biquad.from_dict(x) for x in hand["rest"]]
+        self.rest_base = list(hand.get("base") or [])
         if p.version < 5 and self.device_fit:
             # 예전 프로필: 기기 보정이 DF 기준이고 MoA 셸프는 취향 필터로 따로 얹었음 → 이제 취향 필터는 차이만이라
             # 소리가 그대로 나게 MoA 셸프를 기기 보정 쪽에 붙임 (AutoEQ 를 다시 누르면 선보정 방식으로 새로 맞춤)

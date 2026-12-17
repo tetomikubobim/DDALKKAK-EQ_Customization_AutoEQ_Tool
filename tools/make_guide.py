@@ -1,63 +1,62 @@
 """
-배포용 가이드 이미지 만들기: 실제 프로그램 화면을 띄워 캡처하고, 번호·강조·설명을 그려 PNG 로 저장.
+안내 그림 만들기: 실제 프로그램 화면을 캡처하고 번호 · 설명을 그려 PNG 로 저장.
 
-사용: python tools/make_guide.py [출력 폴더]      (기본: docs/guide)
-- 화면에 창을 띄우지 않음 (offscreen). 소리도 안 남 (오디오 엔진을 끔)
-- 예시 데이터는 가상 측정치 (실제 기기·사이트 자료 아님). Squiglink 창도 가짜 목록으로 그림 (네트워크 안 씀)
-- 화면이 바뀌면 이 스크립트를 다시 돌리면 됨. 표시 위치는 위젯 위치에서 자동으로 계산
+사용: python tools/make_guide.py [그림 이름 일부…]      (비우면 전부)
+- docs/guide/*.png (설명이 붙은 가이드) · docs/images/*.png (깃허브 메인페이지 그림)
+- 화면에 창을 띄우지 않음 (offscreen). 장치 · 엔진 · 곡은 시험용 가짜(tests/test_ui_processor.py), 측정치는 가상
+- 화면이 바뀌면 다시 돌리면 됨. 표시 위치는 위젯 위치에서 자동으로 계산
 """
 from __future__ import annotations
 
 import os
 import sys
-import tempfile
+import time
 from pathlib import Path
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-_TMP = Path(tempfile.mkdtemp(prefix="ddalkkak_guide_"))
-os.environ["APPDATA"] = str(_TMP / "appdata")          # 사용자 프로필·설정을 건드리지 않게
-os.environ["XDG_CONFIG_HOME"] = str(_TMP / "appdata")
+sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
+
+import test_ui_processor as fake  # noqa: E402  (화면 없이 · 설정 폴더를 임시로 · 가짜 장치)
 
 import numpy as np  # noqa: E402
 from PySide6.QtCore import Qt, QRect, QRectF, QPoint, QPointF  # noqa: E402
 from PySide6.QtGui import (QFont, QFontDatabase, QImage, QPainter, QColor, QPen, QBrush, QPainterPath,  # noqa: E402
-                           QFontMetrics)
-from PySide6.QtWidgets import QApplication, QWidget, QMessageBox  # noqa: E402
+                           QFontMetrics, QPixmap)
+from PySide6.QtWidgets import QWidget  # noqa: E402
 
-# 안내 창(착용 주의 등)이 뜨면 화면 밖이라 아무도 못 눌러서 멈춤 → 가이드 그릴 때만 바로 '예'로 넘김
-QMessageBox.information = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Ok)
-QMessageBox.warning = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Ok)
-QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Yes)
+from app.core import chains  # noqa: E402
+from app.core.lyrics_sources import Line  # noqa: E402
+from app.ui import lyrics_stage as ls, processor_window as pw, theme  # noqa: E402
+from app.ui.lyrics_view import Palette  # noqa: E402
 
-from app.audio.engine import AudioEngine  # noqa: E402
-AudioEngine.start = lambda self: setattr(self, "playing", True)
-AudioEngine.stop = lambda self: setattr(self, "playing", False)
-AudioEngine.output_devices = staticmethod(lambda: [])
-
-WIN_W, WIN_H = 1440, 1120          # 기기 보정 왼쪽 칸(AutoEQ 버튼까지)이 스크롤 없이 다 보이는 높이
+GUIDE, IMAGES = ROOT / "docs" / "guide", ROOT / "docs" / "images"
+app = fake.app
+SIZE = (1360, 800)
+SONG = ["창문 너머 별빛이 번져", "말없이 걷던 그 길 위에", "너의 목소리가 들려와", "다시 한번 빛나는 밤", "손끝에 닿은 바람처럼", "멀리 더 멀리 날아가",
+        "다시 한번 빛나는 밤", "우리 둘만의 노래를 불러"]                  # 안내 그림용으로 지은 가사
 
 
 # ---------------------------------------------------------------- 준비
-def make_app() -> QApplication:
-    app = QApplication(sys.argv[:1])
+def make_app():
     fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
-    for f in ("malgun.ttf", "malgunbd.ttf", "segoeui.ttf", "segoeuib.ttf", "seguisym.ttf"):
+    for f in ("malgun.ttf", "malgunbd.ttf", "segoeui.ttf", "segoeuib.ttf", "seguisym.ttf", "seguiemj.ttf"):
         if (fonts / f).exists():
             QFontDatabase.addApplicationFont(str(fonts / f))
-    from app.ui import theme
+    theme.FONT_FAMILIES = [*theme.FONT_FAMILIES, "Segoe UI Symbol", "Segoe UI Emoji"]      # offscreen 은 기호 글꼴을 알아서 못 찾음
     theme.apply(app)
-    # 화면 밖(offscreen) 렌더링엔 기호 글꼴 대체가 없어서 ⟳ ✔ ↶ 가 네모로 나옴 → 기호 글꼴을 뒤에 붙임 (가이드 그릴 때만)
     f = app.font()
-    f.setFamilies(list(theme.FONT_FAMILIES) + ["Segoe UI Symbol"])
+    f.setFamilies(list(theme.FONT_FAMILIES))
     app.setFont(f)
-    return app
+    from app.audio.engine import AudioEngine
+    AudioEngine.start = lambda self: setattr(self, "playing", True)
+    AudioEngine.stop = lambda self: setattr(self, "playing", False)
+    AudioEngine.output_devices = staticmethod(lambda: [])
 
 
-def pump(app, n=6):
+def pump(n=8):
     for _ in range(n):
         app.processEvents()
+        time.sleep(0.01)
 
 
 def fake_measurement(df: np.ndarray) -> np.ndarray:
@@ -69,65 +68,6 @@ def fake_measurement(df: np.ndarray) -> np.ndarray:
                                 Biquad("PK", 8200, 5, 4), Biquad("PK", 2500, 2.0, 1.5)], GRID)
     m[GRID > 12000] -= np.log2(GRID[GRID > 12000] / 12000) * 9
     return m + smooth(rng.normal(0, 0.5, len(GRID)), 4) + 7.0          # 측정처럼 살짝만 울퉁불퉁
-
-
-def write_meas(df) -> list[str]:
-    from app.core.fr import GRID
-    out = []
-    base = fake_measurement(df)
-    for ch, tweak in (("L", 0.0), ("R", 0.4)):
-        p = _TMP / f"예시 이어폰 {ch}.txt"
-        y = base + tweak * np.sin(np.log2(GRID / 20))
-        p.write_text("\n".join(f"{f:.4f}\t{v:.3f}" for f, v in zip(GRID, y)), encoding="utf-8")
-        out.append(str(p))
-    return out
-
-
-# ---------------------------------------------------------------- 캡처 대상 상태 만들기
-def build_window(app):
-    from app.ui.main_window import MainWindow
-    w = MainWindow()
-    w.resize(WIN_W, WIN_H)
-    w.show()
-    pump(app)
-    st, dt = w.state, w.device_tab
-    dt.ask_meas_pick = lambda *a: -1                       # 좌우 고르기 창 대신 평균
-    files = write_meas(st.df_curve)
-    dt._load_files(files, source="예시 이어폰 · Squiglink 예시 사이트 [이어폰 · 장비 5128]")
-    pump(app)
-    return w
-
-
-def fake_squig_dialog(w):
-    """네트워크 없이 그린 Squiglink 창 (가짜 목록)."""
-    from app.core import squig
-    from app.ui.squig_dialog import SquigDialog
-    sites = [{"username": "a", "name": "예시 5128 아카이브 (IEMs)", "urlType": "subdomain",
-              "dbs": [{"type": "5128", "folder": "/"}, {"type": "5128", "folder": "/headphones/"}]},
-             {"username": "b", "name": "예시 리뷰어 B", "urlType": "subdomain", "dbs": [{"type": "IEMs", "folder": "/"}]},
-             {"username": "c", "name": "예시 리뷰어 C", "urlType": "subdomain", "dbs": [{"type": "IEMs", "folder": "/"}]},
-             {"username": "d", "name": "예시 헤드폰 랩", "urlType": "subdomain", "dbs": [{"type": "Headphones", "folder": "/"}]}]
-    book = [{"name": "Sample", "phones": [
-        {"name": "IEM One", "file": ["Sample IEM One", "Sample IEM One deep"], "suffix": ["", "(insert: deep)"]},
-        {"name": "IEM One Pro", "file": "Sample IEM One Pro"}]}]
-    table = {squig.SITES_URL: sites}
-    for s in sites:
-        for db in s["dbs"]:
-            table[f"https://{s['username']}.squig.link{db['folder']}data/phone_book.json"] = book
-    import json
-
-    def fetch(url):
-        if url not in table:
-            raise OSError("없음")
-        return json.dumps(table[url]).encode()
-    idx = squig.SquigIndex(squig.Cache(_TMP / "squig", fetch))
-    idx.start()
-    import time
-    t0 = time.time()
-    while not idx.finished and time.time() - t0 < 10:
-        time.sleep(0.02)
-    dlg = SquigDialog(w, w.state.rig, w.state.kind, index=idx)
-    return dlg
 
 
 # ---------------------------------------------------------------- 그리기
@@ -252,276 +192,269 @@ def grab(widget: QWidget) -> QImage:
     return widget.grab().toImage()
 
 
-# ---------------------------------------------------------------- 페이지
-def page_overview(app, w):
-    w.tabs.setCurrentIndex(0)
-    pump(app)
-    R = lambda x: widget_rect(x, w)
-    return annotate(grab(w), "딸깍EQ 화면 구성", "왼쪽 단계를 ① → ④ 순서로 따라가면 EQ 가 완성돼요", [
-        (R(w.nav), "단계", "① 기기 보정 → ② 개인화 → ③ 취향 → ④ 내보내기. 순서대로 하는 걸 추천하지만 "
-                          "언제든 돌아가서 고칠 수 있어요."),
-        (union(R(w.profile_cb), R(w.btn_save), R(w.btn_more)), "프로필",
-         "이어폰·헤드폰(+팁/패드 조합)마다 따로 저장해요. ••• 에 새 프로필 · 다른 이름으로 저장 · 삭제가 있어요."),
-        (union(R(w.dev_cb), R(w.vol), R(w.vol_lb)), "출력 장치 · 볼륨",
-         "테스트 소리를 낼 장치와 볼륨이에요. 비교 테스트는 평소 듣는 크기로 맞춘 뒤에 하세요."),
-        (union(R(w.clip_lb), R(w.btn_refit), R(w.btn_stop)), "상태 · 재계산 · 정지",
-         "출력이 0dBFS 를 넘으면 빨간불이 켜져요. '필터 재계산'은 지금 설정으로 AutoEQ 를 다시 돌리고, "
-         "'정지'는 나오는 소리를 멈춰요."),
-    ])
-
-
-def page_device(app, w):
-    w.tabs.setCurrentIndex(0)
-    pump(app)
-    dt = w.device_tab
-    R = lambda x: widget_rect(x, w)
-    return annotate(grab(w), "① 기기 보정", "측정치를 타겟에 맞추는 EQ 를 자동으로 만들어요 (AutoEQ)", [
-        (union(R(dt.kind_cb), R(dt.rig_cb)), "기기 종류 · 측정 장비",
-         "이어폰/헤드폰, 그리고 측정치를 잰 장비(5128 등)를 먼저 고르세요. 측정치와 타겟은 반드시 같은 장비 기준이어야 해요."),
-        (union(R(dt.btn_fr), R(dt.btn_target_up)), "측정치 · 타겟 불러오기",
-         "'FR 업로드' 한 창에서 Squiglink 검색, PC 파일(txt/csv), 그래프 캡처(png/jpg)를 다 넣을 수 있어요. "
-         "좌우 측정이 많이 다르면 믿을 만한(보다 매끄러운) 한쪽만 골라요. '타겟 업로드'는 타겟 파일이나 "
-         "Squiglink 에서 고른 다른 기기의 측정을 타겟으로 삼아요."),
-        (union(*[R(b) for b in dt.target_btns], R(dt.user_cb), R(dt.btn_target_folder)), "타겟 고르기",
-         "이어폰은 Harman 2025 MoA Average, 헤드폰은 5128 DF(틸트 -1)가 기본이에요. C1~C4 는 연구의 청취자 그룹별 "
-         "취향(평균 대비 저음·고음)이에요. 업로드한 타겟은 '내 타겟' 드롭다운에 모이고 '삭제'로 지울 수 있어요."),
-        (union(R(dt.btn_fit), R(dt.fit_lb)), "AutoEQ",
-         "측정치·타겟이 정해지면 자동으로 계산돼요. 설정을 바꾸거나 그래프 점을 편집했다면 이 버튼을 다시 누르세요."),
-        (union(R(dt.plot), R(dt.span_cb)), "그래프",
-         "검은 선 = 측정치, 빨간 점선 = 타겟, 파란 선 = 보정 결과, 회색 띠 = 취향 범위 "
-         "(Harman 2025 연구에서 사람들이 고른 저음·고음 범위, 참고용). 파란 선이 빨간 점선을 따라가면 잘 된 거예요. "
-         "아래 '세로 범위'로 40 / 50(기본값) / 60 dB 를 고를 수 있어요."),
-        (union(R(dt.rows[0]), R(dt.rows[-1])), "파라메트릭 EQ 표",
-         "계산된 필터예요. 값을 직접 고칠 수도 있고, 'EQ 저장'으로 바로 EqualizerAPO txt 를 만들 수 있어요."),
-    ])
-
-
-def page_squig(app, w):
-    dlg = fake_squig_dialog(w)
-    dlg.resize(980, 560)
-    dlg.show()
-    dlg.search_ed.setText("sample iem one")
-    dlg.run_search()
-    pump(app)
-    bad = next((r for r in range(dlg.table.rowCount()) if dlg.table.item(r, 4).text() == "표시 없음"), 0)
-    dlg.table.selectRow(bad)
-    pump(app)
-    R = lambda x: widget_rect(x, dlg)
-    tbl = R(dlg.table)
-    img = annotate(grab(dlg), "측정치 불러오기 (FR 업로드)", "Squiglink 사이트 검색과 PC 파일·그래프 캡처를 한 창에서 불러와요", [
-        (R(dlg.search_ed), "검색",
-         "기기 이름 일부만 써도 돼요 (대소문자·띄어쓰기 무시). Squiglink 공유 링크를 붙여 넣어도 찾아요."),
-        (union(R(dlg.kind_cb), R(dlg.rig_cb)), "거르기",
-         "종류(이어폰/헤드폰)와 장비(5128 표시/표시 없음)로 좁힐 수 있어요. 기본은 전부 보여 줘요."),
-        (tbl, "결과",
-         "지금 설정과 같은 종류·장비 측정이 위에 나와요. 다르거나 장비 표시가 없는 측정은 주황색이에요 — "
-         "5128 을 골랐다면 5128 측정, 헤드폰이면 헤드폰 측정을 고르세요."),
-        (R(dlg.note_lb), "주의 문구",
-         "고른 측정이 지금 설정과 왜 안 맞는지 알려 줘요. 그래도 불러오면 한 번 더 확인해요."),
-        (R(dlg.btn_load), "불러오기",
-         "더블클릭해도 돼요. 측정 파일을 직접 받지 못하게 막아 둔 사이트는 '직접 받기 막힘'으로 표시돼요 — "
-         "그 사이트에서 txt 를 받거나 그래프를 캡처해서 'PC에서 파일 선택'으로 넣으세요."),
-        (R(dlg.btn_local), "PC에서 파일 선택",
-         "측정(txt/csv)이나 그래프 캡처(png/jpg)를 넣어요. 캡처는 x축(Hz)·y축(dB) 숫자와 격자선이 보이게, "
-         "한 채널(또는 평균)만 보이게 찍어 주세요 — 다음 장 참고."),
-    ])
-    dlg.close()
-    return img
-
-
-def page_points(app, w):
-    w.tabs.setCurrentIndex(0)
-    st, dt = w.state, w.device_tab
-    st.add_target_point(160.0)
-    st.move_target_point(0, 160.0, -1.5)
-    i = st.add_target_point(3000.0)
-    st.move_target_point(i, 3000.0, 2.5)
-    st.notify("points")
-    pump(app)
-    f, g = st.target_points[i]
-    dt.plot.set_tip(f"3k Hz  {g:+.1f} dB", f, dt._point_heights()[i])
-    pump(app)
-    R = lambda x: widget_rect(x, w)
-    pr = R(dt.plot)
-    vb = dt.plot.plotItem.vb
-    pts = []
-    for (pf, _), py in zip(st.target_points, dt._point_heights()):
-        sp = vb.mapViewToScene(QPointF(np.log10(pf), py))
-        q = dt.plot.mapFromScene(sp)
-        pts.append(QRect(pr.x() + q.x() - 14, pr.y() + q.y() - 14, 28, 28))
-    img = annotate(grab(w), "그래프에서 타겟 다듬기 (선택)", "타겟이 조금 아쉬우면 점을 찍어 직접 바꿀 수 있어요", [
-        (pts[0].adjusted(-10, -10, 10, 10), "점 찍고 끌기",
-         "그래프를 더블클릭하거나 우클릭 → '여기에 점 추가'. 점을 끌면 주변이 고무줄처럼 부드럽게 따라와요. "
-         "흐린 점선은 편집 전 타겟이에요.", "l"),
-        (pts[-1].adjusted(-120, -44, 120, 6), "높이 표시",
-         "끄는 동안 주파수와 타겟 대비 높이가 떠요. 마음대로 바꿔도 되고, 내리는 쪽만 -12dB 까지예요.", "l"),
-        (union(R(dt.points_lb), R(dt.btn_reset_points)), "되돌리기 · 리셋",
-         "Ctrl+Z 되돌리기, Ctrl+Y 다시 하기. 우클릭으로 점 삭제, '점 편집 리셋'으로 모두 지워요."),
-        (union(R(dt.btn_fit), R(dt.points_dirty_lb)), "AutoEQ 로 적용",
-         "점을 움직이는 동안 EQ 는 그대로예요. 다 고쳤으면 AutoEQ 를 눌러야 EQ 에 들어가요."),
-    ])
-    dt.plot.set_tip(None)
-    st.clear_target_points()
-    st._points_undo, st._points_redo = [], []
-    st.notify("points")
-    pump(app)
-    return img
-
-
-def page_calibration(app, w):
-    st, cal = w.state, w.cal_tab
-    st.ear.gains.update({"3.5k": -2.0, "6k": -1.5})
-    st.notify("ear")
-    w.tabs.setCurrentIndex(1)
-    pump(app)
-    cal.list.setCurrentRow(2)                    # 8k 단계 시작 화면 (3.5k·6k 는 끝난 상태)
-    pump(app)
-    R = lambda x: widget_rect(x, w)
-    cmp_area = union(R(cal.title_lb), R(cal.btn_a), R(cal.btn_b), R(cal.btn_pick_a), R(cal.btn_confirm),
-                     R(cal.btn_undo), R(cal.btn_skip))
-    return annotate(grab(w), "② 개인화", "내 귀가 측정 더미와 다른 고역과 좌우 밸런스를 귀로 맞춰요", [
-        (R(cal.btn_seal.parentWidget()), "착용 확인",
-         "먼저 이어팁을 깊게, 좌우 같은 깊이로 끼우세요. 씰 확인은 한쪽이 새거나 저음이 빠지는지 알려 줘요."),
-        (R(cal.btn_sweep.parentWidget()), "피크 위치 찾기 (선택)",
-         "톤을 켜고 슬라이더를 천천히 움직여요. 갑자기 커지는 곳에서 '여기 튀어요' → '적용'하면 그곳으로 단계를 옮겨요. "
-         "건너뛰어도 돼요."),
-        (R(cal.bal_slider.parentWidget()), "좌우 밸런스",
-         "모노 노이즈가 가운데서 들리게 슬라이더를 맞추고 '다음'. 큰 쪽을 깎기만 해서 클리핑이 없어요."),
-        (union(R(cal.list), R(cal.btn_reset_all)), "단계 목록",
-         "이어 게인 3.5k · 6k · 8k · 10k 피크 · 초고역. 위에서부터 하나씩, 끝난 단계는 값이 표시돼요. "
-         "'AutoEQ 컷 되돌리기'는 스윕으로 피크가 옮겨 갔을 때만 해요. '개인화 초기화'는 개인화 값만 지워요."),
-        (cmp_area, "크기 비교",
-         "낮은 소리와 높은 소리 중 어느 쪽이 더 큰지만 고르세요 (나오는 순서는 상관없어요). 음색은 신경 쓰지 마세요. "
-         "Ctrl+Z 되돌리기. 기본 3바퀴(바퀴마다 다시 착용) — 결과가 갈린 단계는 그 단계만 한 바퀴 더 해요. 끝나면 바뀐 dB 를 표로 보여줘요."),
-    ])
-
-
-def page_preference(app, w):
-    pt = w.pref_tab
-    w.tabs.setCurrentIndex(2)
-    pump(app)
-    pt.btn_start.click()
-    pump(app)
-    R = lambda x: widget_rect(x, w)
-    return annotate(grab(w), "③ 취향", "저음 양 → 고음 밝기 순서로, 후보를 바꿔 들으며 가장 좋은 걸 골라요", [
-        (union(R(pt.src_cb), R(pt.btn_music)), "비교 소리",
-         "내장 합성 믹스로도 되지만 평소 듣는 음악(WAV/FLAC/MP3)을 추가해서 하는 걸 추천해요."),
-        (union(*[R(b) for b in pt.cand_btns[:4]]), "후보 듣기",
-         "체감 음량은 맞춰 뒀어요. 버튼(또는 숫자 키)으로 바꿔 가며 들어 보세요.", "r"),
-        (R(pt.btn_choose), "고르기",
-         "가장 좋은 후보에서 '이걸로 할게요'. 단계마다 한 번이면 끝나요.", "r"),
-        (R(pt.list), "결과",
-         "고른 저음·고음이 그대로 타겟이 돼요. 한쪽만 다시 하려면 '저음 양' / '고음 밝기'를 누르세요."),
-        (R(pt.btn_reset), "취향 초기화",
-         "저음·고음을 MoA 평균으로 되돌려요. 기기 보정·개인화는 그대로예요.", "r"),
-    ])
-
-
-def page_export(app, w):
-    ex = w.export_tab
-    w.tabs.setCurrentIndex(3)
-    pump(app)
-    R = lambda x: widget_rect(x, w)
-    return annotate(grab(w), "④ 내보내기", "프로필을 저장하고 EqualizerAPO 용 파일을 만들어요", [
-        (union(R(ex.name_ed), R(ex.btn_save)), "프로필 저장",
-         "기기(+팁/패드)마다 이름을 붙여 저장하세요. 다음에 위쪽 프로필 목록에서 바로 불러와요."),
-        (union(R(ex.btn_preview), R(ex.chk_eq_off), *[R(c) for c in ex.layer_chks.values()], R(ex.chk_spatial),
-               R(ex.chk_room)), "미리 듣기",
-         "EqualizerAPO 로 들을 때와 같은 소리예요. 단계 체크를 하나씩 꺼 보면 어느 단계가 소리를 바꾸는지 비교할 수 있어요. "
-         "'HRTF 크로스피드'를 켜면 스피커처럼 소리가 앞에 맺히고(가운데 음색은 그대로), '리버브 추가'로 울림도 더할 수 있어요."),
-        (union(R(ex.plot), R(ex.table)), "최종 EQ",
-         "모든 단계를 합친 필터와 결과 곡선이에요. 프리앰프는 클리핑이 안 나게 자동으로 정해져요."),
-        (union(R(ex.text), R(ex.btn_apo), R(ex.btn_copy)), "EqualizerAPO 에 적용",
-         "'EqualizerAPO용 txt 저장' → EqualizerAPO 설치 폴더 안의 config 폴더에 넣고 "
-         "Configuration Editor 에서 Include 하세요. "
-         "Peace 는 'Load', Wavelet 등은 GraphicEQ txt 를 쓰세요."),
-        (union(*[R(c) for c in ex.rate_chks.values()], R(ex.btn_conv)), "컨볼루션 WAV",
-         "PEQ 를 못 읽는 재생기용. 좌우 밸런스·프리앰프까지 들어가요. 재생 샘플레이트와 같은 파일을 쓰세요 (잘 모르겠으면 48k). "
-         "리버브는 WAV 로만 저장돼요 — 크로스피드를 켜면 같이 생기는 EqualizerAPO txt 를 Include 하세요."),
-    ])
-
-
-def fake_capture_image() -> Path:
-    """가이드용 가상 FR 그래프 캡처 (어두운 squig 풍, 실제 사이트 화면 아님)."""
-    from PySide6.QtGui import QFont as _F
-    from app.core.fr import GRID
-    from app.core.digitize import GRID_FREQS
-    W, H = 1100, 520
-    img = QImage(W, H, QImage.Format.Format_RGB32)
-    img.fill(QColor(24, 26, 27))
-    p = QPainter(img)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    L, R_, T, B = 60, W - 20, 30, H - 50
-    lx = lambda f: L + (np.log10(f) - np.log10(20)) / 3 * (R_ - L)
-    ly = lambda d: B - (d - 40) / 50 * (B - T)
-    for f in GRID_FREQS:
-        if 30 <= f <= 15000 and f in (30, 40, 50, 60, 80, 100, 150, 200, 300, 400, 500, 600, 800, 1000, 1500, 2000,
-                                     3000, 4000, 5000, 6000, 8000, 10000, 15000):
-            p.setPen(QPen(QColor(55, 55, 55), 1))
-            p.drawLine(QPointF(lx(f), T), QPointF(lx(f), B))
-    for d in range(40, 91, 5):
-        p.setPen(QPen(QColor(48, 48, 48) if d % 10 else QColor(60, 60, 60), 1))
-        p.drawLine(QPointF(L, ly(d)), QPointF(R_, ly(d)))
-    p.setPen(QColor(150, 150, 150))
-    p.setFont(_F("Segoe UI", 9))
-    for f, t in ((20, "20Hz"), (100, "100"), (1000, "1k"), (10000, "10k"), (20000, "20kHz")):
-        p.drawText(QPointF(lx(f) - 12, B + 18), t)
-    for d in range(40, 91, 10):
-        p.drawText(QPointF(L - 30, ly(d) + 4), str(d))
-    y = fake_measurement(load_df()) + 55
-    pts = [QPointF(lx(f), ly(v)) for f, v in zip(GRID, y) if f <= 20000]
-    p.setPen(QPen(QColor(120, 172, 228), 3))
-    for a, b in zip(pts, pts[1:]):
-        p.drawLine(a, b)
-    p.end()
-    out = _TMP / "예시 그래프 캡처.png"
-    img.save(str(out))
-    return out
-
-
+# ---------------------------------------------------------------- 가이드
 def load_df():
     from app.core.fr import load_on_grid
     return load_on_grid(ROOT / "assets" / "targets" / "5128" / "IEM" / "5128 DF Target.txt")
 
 
-def page_capture(app, w):
-    from app.ui.capture_dialog import CaptureDialog
-    dlg = CaptureDialog(w, str(fake_capture_image()), "meas")
-    dlg.resize(1000, 760)
-    dlg.show()
-    pump(app)
-    R = lambda x: widget_rect(x, dlg)
-    img = annotate(grab(dlg), "그래프 캡처를 측정치로 (선택)", "측정 파일이 없을 때 FR 그래프 스크린샷(png/jpg)을 읽어 측정치로 바꿔요", [
-        (R(dlg.view), "자동으로 읽기",
-         "격자선으로 주파수·dB 축을 찾고 선을 따라가요. 원본 위에 점선으로 읽어 낸 선을 겹쳐 보여 주니 "
-         "원래 선과 겹치는지 확인하세요. 밝은 배경·어두운 배경 그래프 모두 돼요."),
-        (union(*[R(c) for c in dlg.cand_chks]), "선 고르기",
-         "그래프에 선이 여러 개면 읽을 선 하나를 고르세요. 좌우(L/R)는 한 채널만 또는 평균만 보이게 캡처하는 게 좋아요."),
-        (R(dlg.step_cb), "가로 격자 한 칸",
-         "그래프 왼쪽 dB 숫자를 보고 격자선 한 칸이 몇 dB 인지 확인하세요. 숫자가 두 칸마다 붙은 그래프도 있어요."),
-        (R(dlg.btn_manual), "축 직접 맞추기",
-         "주파수 축을 잘못 읽었으면 세로 격자선 두 개를 클릭하고 주파수를 고르세요. 가까운 격자선에 붙어서 조금 빗나가도 괜찮아요."),
-        (R(dlg.btn_ok), "불러오기",
-         "읽어 낸 측정치로 AutoEQ 를 해요. 선이 그래프 밖으로 나가 잘린 구간이 있으면 주황색으로 알려 줘요."),
+def measured(tab, name="예시 이어폰"):
+    from app.core.fr import GRID
+    y, files = fake_measurement(load_df()), []
+    for ch, k in (("L", 0.0), ("R", 0.4)):
+        f = fake.TMP / f"{name} {ch}.txt"
+        f.write_text("\n".join(f"{a:.4f}\t{v + k * np.sin(np.log2(a / 20)):.3f}" for a, v in zip(GRID, y)), encoding="utf-8")
+        files.append(str(f))
+    tab.ask_meas_pick = lambda *a: -1                      # 좌우 고르기 창 대신 평균
+    tab.ask_target = lambda *a: None                      # 타겟 고르기 창 대신 기본 타겟
+    tab._load_files(files, source=name, kind="IEM")
+    pump()
+
+
+_win = None
+
+
+def window():
+    """장치를 연결하고 Auto EQ 를 건 메인 창."""
+    global _win
+    if _win is None:
+        fake.FAKE.installed = True
+        fake.SMSL.name, fake.SMSL.connection, fake.SMSL.slots = "헤드폰", "USB DAC", {}
+        fake.DEV.name, fake.DEV.connection = "스피커", "Realtek Audio"
+        _win = w = pw.ProcessorWindow()
+        fake._sync(w)
+        w._poll_playing = lambda *_a: None
+        w.resize(*SIZE)
+        w.show()
+        w.add_device(w._device(fake.SMSL.id))
+        if not w._device(fake.SMSL.id).attached:
+            w.connect_selected()
+        w.chk_pre_auto.setChecked(True)
+        w.open_autoeq()
+        pump()
+        measured(w.ae.device_tab)
+        w.ae.hide()
+        c, m = w._chain(), w.setup.main_chain()
+        if c is not m:                                       # Auto EQ 를 이 장치 목록으로
+            c.blocks[:0], m.blocks[:] = list(m.blocks), []
+        c.blocks.append(chains.Block.new("peq", filters=[chains.new_filter(type="LSC", fc=90.0, gain=2.0, q=0.7), chains.new_filter(fc=3200.0, gain=-1.5, q=1.4)]))
+        w._fill_blocks(select=len(c.blocks) - 1)
+        w._changed()
+        w.update_graph()
+        pump()
+    w = _win
+    w.tabs.setCurrentIndex(0)
+    pump(20)
+    w.quick.dev_lb.setText(w.quick.dev_lb.text().split("\n")[0] + "\n● 연결됨")
+    hide_toasts(w)
+    return w
+
+
+def hide_toasts(w):
+    """잠깐 뜨는 알림은 그림에 안 넣음."""
+    for x in w.findChildren(QWidget, "toast"):
+        x.hide()
+    w.apply_lb.setText("")
+    pump(2)
+
+
+def at(w, *xs):
+    """위젯들을 감싸는 영역."""
+    return union(*[widget_rect(x, w) for x in xs])
+
+
+def page_start():
+    w = window()
+    q = w.quick
+    meter = at(w, w.chk_on, w.on_lb, w.pre_knob, w.chk_pre_auto, w.chk_limiter)
+    return annotate(grab(w), "시작하기", "① → ② 만 하면 끝이에요. 처음 켜면 시작 안내가 그대로 따라 하게 해 줘요", [
+        (at(w, q.dev_lb, q.btn_connect), "장치 연결", "듣는 장치(헤드폰 · 스피커)를 연결하면 컴퓨터 소리 전체에 EQ 가 걸려요. 관리자 승인이 한 번 떠요."),
+        (at(w, q.btn_search), "헤드폰 · 이어폰 찾기", "이름으로 찾아 고르면 자동으로 보정돼요."),
+        (meter, "켜고 끄기 · 음량", "전원을 눌러 원래 소리와 비교해 보세요. '자동'은 소리가 깨지지 않게 음량을 맞춰요."),
+        (at(w, w.block_list), "블록", "걸려 있는 효과 목록이에요. 끌어서 순서를 바꾸고, '+ 추가'로 PEQ · VST 등을 더 넣어요."),
+        (at(w, w.plot), "결과", "지금 들리는 소리의 모양이에요. PEQ 블록을 고르면 점을 끌어 바로 고쳐요."),
     ])
-    dlg.close()
+
+
+def page_target():
+    w = window()
+    ae = w.ae
+    ae.resize(1360, 900)
+    ae.show()
+    pump()
+    t = ae.device_tab
+    img = annotate(grab(ae), "Auto EQ 자세히", "기본값 그대로도 좋아요. 취향이 있으면 타겟을 바꿔 보세요", [
+        (at(ae, t.btn_fr, t.btn_target_up), "측정 불러오기", "기기 이름 검색, 측정 파일(txt · csv), 그래프 캡처(png · jpg)를 모두 넣을 수 있어요."),
+        (at(ae, *t.target_btns), "타겟", "이어폰은 Harman 2025, 헤드폰은 5128 DF 가 기본이에요. C1~C4 는 취향별로 저음 · 고음이 달라요."),
+        (at(ae, t.adj_bass, t.adj_treble, t.adj_tilt, t.adj_ear), "조정", "저음 · 고음을 조금씩 더하거나 빼요."),
+        (at(ae, t.plot), "그래프", "파란 선(보정 결과)이 빨간 점선(타겟)을 따라가면 잘 된 거예요. 두 번 눌러 점을 찍고 끌면 타겟이 바뀌어요."),
+    ])
+    ae.hide()
+    return img
+
+
+def page_personal():
+    w = window()
+    w.open_calibration()
+    cal = next(x for x in app.topLevelWidgets() if type(x).__name__ == "CalibrationWindow")
+    cal.resize(1360, 960)
+    cal.show()
+    m = cal
+    measured(m.device_tab)
+    m.state.ear.gains.update({"3.5k": -2.0, "6k": -1.5})
+    m.state.notify("ear")
+    m.tabs.setCurrentIndex(1)
+    pump()
+    t = m.cal_tab
+    t.list.setCurrentRow(2)
+    pump()
+    img = annotate(grab(cal), "개인화", "사람마다 고음이 다르게 들려요. 소리 두 개를 비교해서 내 귀에 맞춰요 (5~10분)", [
+        (at(cal, t.btn_seal.parentWidget()), "착용 확인", "이어팁이 새지 않는지 먼저 확인해요. 테스트 중에는 만지지 마세요."),
+        (at(cal, t.title_lb, t.btn_a, t.btn_b, t.btn_pick_a, t.btn_confirm, t.btn_undo, t.btn_skip), "크기 비교", "두 소리 중 더 크게 들리는 쪽만 고르면 돼요."),
+        (at(cal, t.bal_slider.parentWidget()), "좌우 밸런스", "소리가 가운데서 들리게 맞춰요."),
+        (at(cal, m.nav), "순서", "다 하면 ③ 취향에서 저음 · 고음을 고르고 저장해요. 저장한 프로필은 메인 화면의 '개인화 프로필 가져오기'로 걸어요."),
+    ])
+    cal.hide()
+    return img
+
+
+def page_dsp():
+    w = window()
+    c = w._chain()
+    for kind in ("vital", "crossfeed"):
+        if kind not in [b.kind for b in c.blocks]:
+            c.blocks.append(chains.Block.new(kind, on=True))
+    w._fill_blocks(select=0)
+    w._changed()
+    w.show_dsp()
+    pump(20)
+    d = w.dsp
+    return annotate(grab(w), "DSP", "보정과 따로, 소리를 꾸미는 효과예요. 카드의 '켜기'로 하나씩 켜 보세요", [
+        (at(w, d.vital), "Vital DSP", "'강도'부터 올려 보세요. 저음이 단단해지고 소리가 또렷해져요. '원음과 비교'로 확인해요."),
+        (at(w, d.cards["crossfeed"]), "크로스피드", "헤드폰 소리를 앞에 놓인 스피커처럼 바꿔요."),
+        (at(w, d.cards["reverb"]), "리버브", "작은 방에서 듣는 듯한 울림을 조금 더해요."),
+        (at(w, d.cards["loudness"]), "라우드니스 보정", "작은 소리로 들을 때 저음 · 고음이 약해지는 것을 채워 줘요."),
+    ])
+
+
+def page_stems():
+    from app.core import stems
+    w = window()
+    s = w.stems
+
+    class Helper:
+        state, gpu, ms, error, stats, want, six = "ready", "그래픽 카드", 60.0, "", {}, (True, []), False
+        update = retry = stop = lambda self, *_a, **_k: None
+        running = lambda self: True
+        live = lambda self, device="": []
+        playing = lambda self, device="": True
+    stems.stem_exe, stems.model_ready = lambda: Path("x"), lambda six=False: True
+    s.helper = Helper()
+    w.tabs.setCurrentIndex(w._stems_tab)
+    s.refresh()
+    if not s.chk_on.isChecked():
+        s.chk_on.click()
+    s.cards["vocals"].knob.dial.setValue(6)
+    s.cards["drums"].knob.dial.setValue(-4)
+    s.refresh()
+    pump(20)
+    hide_toasts(w)
+    img = annotate(grab(w), "스템EQ", "나오는 소리를 실시간으로 나눠서 따로 조절해요 (전용 그래픽 카드 필요)", [
+        (at(w, s.chk_on), "스템 분리", "켜면 소리가 0.6초 이상 늦어져요. 음악 들을 때 켜고, 영상 · 게임 때는 끄세요."),
+        (at(w, *[s.cards[k] for k in s.cards if s.cards[k].isVisible()]), "보컬 · 베이스 · 나머지 · 드럼", "음량을 바꾸거나 '음소거' · '이것만 듣기'. 보컬을 음소거하면 노래방처럼 돼요."),
+        (at(w, s.eq_card), "갈래별 EQ", "고른 갈래에만 EQ 를 걸어요."),
+    ])
+    s.chk_on.click()
+    return img
+
+
+def lyrics_window(theme_name: str, t: float):
+    w = window()
+    p = w.lyrics
+    w.tabs.setCurrentIndex(w._lyrics_tab)
+    p.watcher.stop()
+    p.chk_art.setChecked(True)
+    p.title_lb.set_full("샘플 곡")
+    p.sub_lb.set_full("가수 이름 · 가사: LRCLIB")
+    pm = QPixmap(76, 76)
+    pm.fill(QColor("#DD4B5C"))
+    p.cover.setPixmap(pm.scaled(p.cover.size()))
+    for b in (*p.keys.values(), p.btn_early, p.btn_late, p.btn_pick, p.btn_tr):
+        b.setEnabled(True)
+    p.keys["toggle"].set_playing(True)
+    setup_stage(p.stage, theme_name, t)
+    return w, p
+
+
+PAL = Palette(QColor(200, 60, 80), QColor(230, 90, 100), QColor(90, 120, 220), 0.6, 0.45)
+
+
+def setup_stage(st, name: str, t: float):
+    st.clock = lambda: t
+    st.set_song("샘플 곡", "가수 이름", PAL)
+    st.set_theme(name)
+    st.set_lines([Line(2.0 + i * 3.0, x) for i, x in enumerate(SONG)], True, True, 30.0)
+    st.beat = 0.35
+
+
+def page_lyrics():
+    w, p = lyrics_window("space", 13.4)
+    pump(4)
+    p.stage.repaint()
+    img = annotate(grab(w), "가사", "스포티파이 · 유튜브 등에서 나오는 곡의 가사를 노래에 맞춰 보여 줘요", [
+        (at(w, p.stage), "키네틱 타이포그래피", "가사가 화면 가득 움직여요. 테마 14가지가 곡마다 바뀌고, '보기'에서 직접 골라도 돼요.", "l"),
+        (at(w, p.btn_late, p.offset_lb, p.btn_early), "싱크", "가사가 빠르거나 느리면 맞춰요. 곡마다 기억해요."),
+        (at(w, p.btn_tr, p.btn_pick), "번역 · 가사 고르기", "AI 번역을 붙이거나(설정에서 연결), 다른 가사로 바꿔요."),
+    ])
+    return img
+
+
+# ---------------------------------------------------------------- 깃허브 메인페이지
+def image_main():
+    w = window()
+    return grab(w)
+
+
+def image_lyrics():
+    """테마 모음 한 장."""
+    W, H, gap, cols = 480, 270, 12, 3
+    picks = [("space", 10.4), ("comic", 7.4), ("fire", 16.4), ("holo", 13.4), ("sakura", 13.4), ("water", 22.6), ("neon", 10.6), ("retro", 4.4), ("poster", 13.6)]
+    rows = (len(picks) + cols - 1) // cols
+    img = QImage(cols * W + (cols - 1) * gap, rows * H + (rows - 1) * gap, QImage.Format.Format_ARGB32)
+    img.fill(Qt.GlobalColor.transparent)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    for i, (name, t) in enumerate(picks):
+        st = ls.LyricsStage(lambda: 0.0)
+        st.resize(1200, 675)
+        setup_stage(st, name, t)
+        one = QImage(1200, 675, QImage.Format.Format_ARGB32)
+        one.fill(Qt.GlobalColor.transparent)
+        st.render(one, renderFlags=QWidget.RenderFlag.DrawChildren)
+        p.drawImage(QPointF(i % cols * (W + gap), i // cols * (H + gap)),
+                    one.scaled(W, H, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation))
+    p.end()
     return img
 
 
 # ---------------------------------------------------------------- 메인
+PAGES = [(GUIDE / "1_시작하기.png", page_start), (IMAGES / "main.png", image_main),       # DSP 를 켜기 전에 (그래프가 깔끔하게)
+         (GUIDE / "2_AutoEQ.png", page_target), (GUIDE / "3_개인화.png", page_personal),
+         (GUIDE / "4_DSP.png", page_dsp), (GUIDE / "5_스템EQ.png", page_stems), (GUIDE / "6_가사.png", page_lyrics),
+         (IMAGES / "lyrics.png", image_lyrics)]
+
+
 def main():
-    out = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "docs" / "guide"
-    out.mkdir(parents=True, exist_ok=True)
-    app = make_app()
-    w = build_window(app)
-    pages = [("01_화면구성", page_overview), ("02_기기보정", page_device), ("03_Squiglink검색", page_squig),
-             ("04_타겟다듬기", page_points), ("05_개인화", page_calibration), ("06_취향", page_preference),
-             ("07_내보내기", page_export), ("08_그래프캡처", page_capture)]
-    for name, fn in pages:
-        img = fn(app, w)
-        path = out / f"{name}.png"
+    want = sys.argv[1:]
+    make_app()
+    for path, fn in PAGES:
+        if want and not any(x in path.name for x in want):
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        img = fn()
         img.save(str(path))
-        print("저장:", path, f"{img.width()}x{img.height()}")
+        print("저장:", path, f"{img.width()}x{img.height()}", flush=True)
+    os._exit(0)                                              # 시험용 가짜 창 · 스레드는 정리하지 않고 끝냄
 
 
 if __name__ == "__main__":

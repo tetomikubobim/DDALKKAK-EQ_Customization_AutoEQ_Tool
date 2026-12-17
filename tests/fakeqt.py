@@ -346,17 +346,21 @@ def install():
     qtcore.QUrl = _Any()
     qtcore.QObject = QObject
     qtcore.QPointF = _Any
-    for n in ("QKeySequence", "QBrush", "QColor", "QDesktopServices", "QFont", "QPainter", "QPixmap"):
+    qtcore.QSize = _Any
+    qtcore.QAbstractNativeEventFilter = object
+    qtcore.QCoreApplication = _Any()
+    for n in ("QKeySequence", "QBrush", "QColor", "QDesktopServices", "QFont", "QPainter", "QPixmap", "QAction"):
         setattr(qtgui, n, _Any)
     qtgui.QShortcut = QObject
     qtgui.QGuiApplication = QGuiApplication
     generic = ["QMainWindow", "QVBoxLayout", "QHBoxLayout", "QGridLayout", "QTabWidget", "QGroupBox",
                "QButtonGroup", "QFrame", "QSplitter", "QHeaderView", "QAbstractItemView",
-               "QListWidgetItem", "QSizePolicy", "QScrollArea", "QDialog", "QMenu"]
+               "QListWidgetItem", "QSizePolicy", "QScrollArea", "QDialog", "QMenu", "QSystemTrayIcon"]
     qtw.QDoubleSpinBox = QDoubleSpinBox
     for n in generic:
         setattr(qtw, n, type(n, (QWidget,), {}))
     qtw.QTableWidgetItem = QTableWidgetItem
+    qtw.QRadioButton = type("QRadioButton", (QCheckBox,), {})
     qtw.QListWidgetItem = type("QListWidgetItem", (QWidget,), {
         "__init__": lambda s, text="", *a: (QWidget.__init__(s), setattr(s, "_text", text))[0],
         "text": lambda s: s._text, "setText": lambda s, t: setattr(s, "_text", t),

@@ -930,6 +930,36 @@ def test_squig_parse_and_search():
     assert any("이어버드" in x for x in squig.mismatch_notes(dbs[4], "5128", "IEM"))
 
 
+ORATORY_TSV = """url\tsource_name\tname\tform\trig
+u\tHD600\tSennheiser HD 600\tover-ear\tGRAS 45BC-10
+u\tHD600 b\tSennheiser HD 600\tover-ear\tGRAS 43AG
+u\tER4SR\tEtymotic ER4SR\tin-ear\tGRAS 43AC\x20
+u\tAP\tApple AirPods (1st generation)\tearbud\tGRAS 43AC
+u\tX\t\tignore\t
+u\tK712\tAKG K712 (Dekoni sheepskin earpads)\tover-ear\tGRAS 43AG
+"""
+
+
+def test_oratory_list():
+    """AutoEq 의 oratory1990 목록: GRAS 장비 · 파일 하나(csv) · 종류. 장비는 앱이 맞춰 주므로 주의 안 함 (타겟으로 쓸 때는 함)."""
+    from app.core import squig
+    ph = squig.parse_oratory(ORATORY_TSV)
+    assert [(p.title, p.db.kind, p.db.kind_label, p.db.known_kind, p.db.rig) for p in ph] == [
+        ("Sennheiser HD 600", "HP", "헤드폰", "HP", "GRAS"), ("Etymotic ER4SR", "IEM", "이어폰", "IEM", "GRAS"),
+        ("Apple AirPods (1st generation)", "IEM", "이어버드", "IEM", "GRAS"),
+        ("AKG K712 (Dekoni sheepskin earpads)", "HP", "헤드폰", "HP", "GRAS")]
+    assert ph[0].urls() == [] and ph[0].mono_url() == squig.AUTOEQ_ORATORY + "data/over-ear/Sennheiser%20HD%20600.csv"
+    assert "sheepskin%20Earpads" in ph[3].mono_url(), "파일 이름의 대소문자가 목록과 다른 것"
+    db = ph[0].db
+    assert squig.mismatch_notes(db, "5128", None, follow_rig=True) == [] and "GRAS" in squig.mismatch_notes(db, "5128", "HP")[0]
+    assert "헤드폰" in squig.mismatch_notes(db, "5128", "IEM", follow_rig=True)[0]
+    d5 = squig.SquigDB("a", "a", "Headphones 5128", "/", "https://a/")
+    dx = squig.SquigDB("b", "b", "Headphones", "/", "https://b/")
+    mix = [squig.SquigPhone(d, "", "Sennheiser HD 600", "x", "", squig._norm("Sennheiser HD 600")) for d in (dx, d5)] + ph
+    assert [p.db.rig for p in squig.search(mix, "hd600", prefer=("5128", None))] == ["5128", "GRAS", None]
+    assert [p.db.rig for p in squig.search(mix, "hd600", rig="GRAS")] == ["GRAS"]
+
+
 def test_squig_cache_index_download():
     import tempfile
     import time as _t
@@ -937,6 +967,8 @@ def test_squig_cache_index_download():
     tmp = Path(tempfile.mkdtemp())
     meas = "\n".join(f"{20 * 1.05 ** i:.3f}\t{80 + (i % 7) * 0.1:.2f}" for i in range(150)).encode()
     table = {squig.SITES_URL: SQUIG_SITES,
+             squig.ORATORY_LIST_URL: ORATORY_TSV.encode(),
+             squig.AUTOEQ_ORATORY + "data/in-ear/Etymotic%20ER4SR.csv": b"frequency,raw\n" + meas.replace(b"\t", b","),
              "https://arc.squig.link/data/phone_book.json": SQUIG_BOOK,
              "https://arc.squig.link/headphones/data/phone_book.json": [{"name": "Senn", "phones": [{"name": "HD600", "file": "HD600"}]}],
              "https://graph.example.audio/iem/711/data/phone_book.json": SQUIG_BOOK,
@@ -956,8 +988,8 @@ def test_squig_cache_index_download():
     while not idx.finished and _t.time() - t0 < 10:
         _t.sleep(0.02)
     done, total, failed, fin = idx.progress()
-    assert fin and total == 5 and done == 5 and failed == 2, idx.failed      # 깨진 JSON + lab 404
-    assert len(idx.phones()) == 7 + 1 + 7
+    assert fin and total == 6 and done == 6 and failed == 2, idx.failed      # 깨진 JSON + lab 404
+    assert len(idx.phones()) == 7 + 1 + 7 + 4
     # 캐시: 다시 모아도 네트워크 안 씀
     n_calls = len(calls)
     idx2 = squig.SquigIndex(cache)
@@ -971,6 +1003,15 @@ def test_squig_cache_index_download():
     files = squig.download(bl, cache)
     assert [f.name for f in files] == ["Moondrop Blessing3 L.txt", "Moondrop Blessing3 R.txt"]
     assert len(load_on_grid(files[0])) == len(GRID)
+    er = squig.search(idx.phones(), "er4sr")[0]
+    files = squig.download(er, cache)
+    assert [f.name for f in files] == ["Etymotic ER4SR.csv"] and len(load_on_grid(files[0])) == len(GRID)
+    # 사이트 목록을 못 받아도 oratory1990 은 검색됨
+    idx3 = squig.SquigIndex(squig.Cache(Path(tempfile.mkdtemp()), _fake_fetch({squig.ORATORY_LIST_URL: ORATORY_TSV.encode()})))
+    idx3.start()
+    while not idx3.finished:
+        _t.sleep(0.02)
+    assert len(idx3.phones()) == 4 and idx3.progress()[2] == 1
     # 채널 파일이 없으면 채널 없는 파일
     tr = [p for p in squig.search(idx.phones(), "trinity") if p.db.rig == "5128"][0]
     assert [f.name for f in squig.download(tr, cache)] == ["Trinity.txt"]

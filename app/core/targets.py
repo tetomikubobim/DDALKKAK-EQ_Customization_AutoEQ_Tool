@@ -306,7 +306,7 @@ MEAS_TARGET_HEAD = "* DDALKKAK EQ target from measurement"
 
 
 def is_measurement_target(path) -> bool:
-    """'타겟 업로드'로 다른 기기의 측정에서 만든 타겟 파일인지 (첫 줄 주석으로 판단)."""
+    """'타겟 불러오기'로 다른 기기의 측정에서 만든 타겟 파일인지 (첫 줄 주석으로 판단)."""
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             return f.readline().startswith(MEAS_TARGET_HEAD)

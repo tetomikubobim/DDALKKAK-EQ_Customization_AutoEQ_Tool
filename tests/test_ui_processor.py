@@ -1,0 +1,2720 @@
+"""메인 창(처리 체인) · 설정 창 · 트레이. 실제 Qt 로 화면 없이. 실제 UAC·레지스트리는 건드리지 않음."""
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+TMP = Path(tempfile.mkdtemp())
+os.environ["APPDATA"] = str(TMP / "cfg")
+os.environ["XDG_CONFIG_HOME"] = str(TMP / "cfg")
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QPoint, QPointF, Qt  # noqa: E402
+from PySide6.QtGui import QWheelEvent  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMessageBox, QFileDialog  # noqa: E402
+
+app = QApplication.instance() or QApplication([])
+
+from app.core import chains, engine_ctl  # noqa: E402
+from app.core.filters import Biquad  # noqa: E402
+from app.ui import processor_window as pw, settings_dialog as sdlg, tray as tray_mod  # noqa: E402
+from app.ui.block_editors import PeqEditor, BasicEditor, GeqEditor  # noqa: E402
+
+CFG = TMP / "data" / "config" / "config.txt"
+DEV = engine_ctl.Device("{e6e3c705-a659-44ce-a5f6-c08d55621003}", "VB-Audio Virtual Cable", "CABLE In 16ch")
+SMSL = engine_ctl.Device("{8e8788ea-b71d-4344-bcad-eeae48a60c06}", "SMSL USB DAC", "스피커", default=True,
+                         slots={"SFX": "equalizerapo", "EFX": "equalizerapo"})
+LOG = []
+NAMED_TEXT = pw.named_profile_text
+
+
+class Fake:
+    """DdkSetup 대신: 명령을 기억하고 상태를 바꿈."""
+
+    def __init__(self):
+        self.installed = False
+        self.attached: set[str] = set()
+        self.calls: list[list[str]] = []
+        self.cancel = False
+        self.asio: list[engine_ctl.Device] = []
+
+    def list_devices(self):
+        devs = []
+        for d in (SMSL, DEV):
+            x = engine_ctl.Device(d.id, d.name, d.connection, d.default, dict(d.slots))
+            if d.id in self.attached:
+                x.attached = x.backup = True
+                x.slots = {"SFX": "ddalkkak", "MFX": "ddalkkak"}
+            devs.append(x)
+        for d in self.asio:
+            devs.append(engine_ctl.Device(d.id, d.name, d.connection, attached=d.id in self.attached, kind="asio"))
+        return devs, engine_ctl.EngineInfo(self.installed, "C:\\x", str(CFG) if self.installed else "", 1)
+
+    def run_elevated(self, args):
+        self.calls.append(args)
+        if self.cancel:
+            return engine_ctl.SetupResult(False, [], cancelled=True)
+        groups, cur = [], []
+        for a in args + [";"]:
+            if a == ";":
+                groups.append(cur)
+                cur = []
+            else:
+                cur.append(a)
+        for g in groups:
+            if g[0] == "install":
+                self.installed = True
+            elif g[0] in ("attach", "asio-attach"):
+                self.attached.add(g[1])
+            elif g[0] in ("detach", "asio-detach"):
+                self.attached.discard(g[1])
+            elif g[0] == "uninstall":
+                self.installed = False
+                self.attached.clear()
+        return engine_ctl.SetupResult(True, ["ok\tdone", "exit\t0"])
+
+
+FAKE = Fake()
+engine_ctl.available = lambda: True
+engine_ctl.list_devices = FAKE.list_devices
+engine_ctl.run_elevated = FAKE.run_elevated
+ENGINE_OLD = [False]
+engine_ctl.engine_outdated = lambda: ENGINE_OLD[0]      # 이 PC 의 실제 엔진과 비교하지 않게
+QMessageBox.question = staticmethod(lambda *a, **k: (LOG.append(("q", a[1:])), QMessageBox.StandardButton.Yes)[1])
+QMessageBox.warning = staticmethod(lambda *a, **k: LOG.append(("warn", a[1:])))
+QMessageBox.information = staticmethod(lambda *a, **k: LOG.append(("info", a[1:])))
+NEXT_OPEN: list[str] = []
+QFileDialog.getOpenFileNames = staticmethod(lambda *a, **k: (list(NEXT_OPEN), ""))
+QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: ((NEXT_OPEN or [""])[0], ""))
+
+
+def _sync(w):
+    w._run_bg = lambda fn, done: _call(fn, done)       # 스레드 대신 바로
+    w._save_timer.start = lambda *a: w.apply(quiet=True)
+
+
+def _call(fn, done):
+    try:
+        r = fn()
+    except Exception as e:  # noqa: BLE001
+        return done(None, e)
+    done(r, None)
+
+
+def chains_txt() -> str:
+    return (CFG.parent / "chains.txt").read_text("utf-8")
+
+
+def test_flow():
+    w = pw.ProcessorWindow()
+    _sync(w)
+    assert "설치되지" in w.engine_lb.text() and not w.chk_on.isEnabled()
+    assert [b.kind for b in w.setup.main_chain().blocks] == ["profile"], "처음엔 빈 Auto EQ 하나"
+    assert "측정을 고르세요" in w.block_row_text(0)
+
+    # ⋯ → 장치 추가 → CABLE: 엔진 설치 + 연결 (UAC 한 번) → 장치 줄이 생기고 체인이 엔진으로
+    assert w.chain_cb.count() == 3 and w.chain_cb.itemText(0).startswith("○"), "장치 하나 + 구분선 + '장치 추가'"
+    assert w.chain_cb.itemData(2) == "add" and "장치 추가" in w.chain_cb.itemText(2)
+    shown = []
+    w.show_device_menu = lambda *_a: shown.append(1)
+    assert w.btn_connect.text() == "장치 연결…" and w.btn_connect.isVisibleTo(w) and w.on_lb.text() == "연결 전"
+    w.btn_connect.click()                                          # 처음: 바로 장치 고르는 메뉴
+    assert shown.pop() == 1
+    w.chain_cb.setCurrentIndex(2)                                  # 맨 밑칸 → 메뉴, 고른 장치는 그대로
+    app.processEvents()
+    assert shown and w.chain_cb.currentIndex() == 0
+    del w.show_device_menu
+    n_q = len(LOG)
+    w.add_device(w._device(DEV.id))
+    assert LOG[n_q][0] == "q" and "EqualizerAPO" not in LOG[n_q][1][1], "CABLE 에는 다른 효과 없음"
+    assert FAKE.calls[-1][0] == "install" and FAKE.calls[-1][-3:] == ["attach", DEV.id, "sfx-mfx"], FAKE.calls[-1]
+    assert w.info.installed and w.chk_on.isEnabled() and w.engine_lb.text() == ""
+    assert "Include: chains.txt" in CFG.read_text("utf-8") and "Include: profile.txt" not in chains_txt()
+    assert len(w.setup.chains) == 2 and w.chain_cb.currentIndex() == 1 and "CABLE In 16ch" in w.chain_cb.itemText(1)
+    assert w.btn_connect.text() == "연결 해제"
+    assert "◐" in w.dev_status_lb.text(), w.dev_status_lb.text()
+    assert f"Device: {DEV.id}" not in chains_txt(), "블록 없는 장치 줄은 엔진에 안 씀"
+    w._fill_chain_menu()
+    acts = [a.text() for a in w.chain_menu.actions()]
+    # 빈 장치 줄은 목록에 안 보임 (고른 동안만) — '+ 장치 추가…' 메뉴에서 다시 고름
+    w.chain_cb.setCurrentIndex(0)
+    w._fill_chains()
+    assert w.chain_cb.findData(1) < 0, "블록 없는 CABLE 줄은 숨김"
+    m = pw.QMenu()
+    w._device_menu(m)
+    a = next(x for x in m.actions() if "CABLE" in x.text())
+    a.trigger()
+    assert w._chain_pos() == 1 and w.chain_cb.findData(1) >= 0
+    assert "연결 해제" in acts and "이 장치 빼기" in acts and "블록 모두 끄기" in acts and not any("장치 추가" in a for a in acts), acts
+    w.chain_cb.setCurrentIndex(0)
+    assert "CABLE In 16ch" in w.dev_status_lb.text()
+
+    # Auto EQ 창에서 고치면 블록에 바로 · 개인화 창에서 하는 것은 메인에 안 걸림
+    w._bind_ae(w._pick_ae())
+    ast = w.ae.state
+    ast.device_fit = [Biquad("PK", 3000, 4.0, 2.0)]
+    ast.notify("fit")
+    assert "Fc 3000" in chains_txt() and "Gain 4" in chains_txt()
+    st = w.state
+    assert st is not ast and not st.device_fit
+    st.device_fit = [Biquad("PK", 700, 5.0, 2.0)]
+    st.spatial_on = True
+    st.notify("fit")
+    w.apply(quiet=True)
+    assert "Fc 700" not in chains_txt() and "XL=R" not in chains_txt(), "개인화 창 것은 안 걸림"
+    w._sync_spatial()
+    assert not st.spatial_on, "크로스피드 블록이 없으면 개인화 창 상태도 끔"
+
+    # 기본 조정: 프리앰프 → 값 바꾸기 → 순서 → 끄기 → 삭제
+    b = w.add_block("basic")
+    assert w._block() is b and w.editors["basic"].isVisibleTo(w)
+    spin = w.ed_basic.grid.itemAtPosition(0, 2).widget().findChildren(pw.QWidget)[0]
+    spin.setValue(-4.5)
+    assert "Preamp: -4.5 dB" in chains_txt() and "프리앰프 -4.5 dB" in w.block_row_text(1)
+    w.ed_basic.add_item("delay")
+    w.ed_basic.add_item("balance")
+    b.params["items"][1]["ms"], b.params["items"][1]["ch"], b.params["items"][2]["db"] = 1.25, "L", 2.0
+    w._editor_changed()
+    t = chains_txt()
+    assert "Channel: L\nDelay: 1.25 ms\nChannel: all" in t and "Channel: L\nPreamp: -2 dB" in t, t
+    w.move_block(-1)
+    assert [x.kind for x in w.setup.main_chain().blocks] == ["basic", "profile"]
+    w.toggle_block()
+    assert "(off) 기본 조정" in chains_txt() and "Preamp: -4.5" not in chains_txt()
+    w.remove_block()
+    assert [x.kind for x in w.setup.main_chain().blocks] == ["profile"]
+
+    # PEQ: 넣으면 필터 하나로 시작 → 종류(로우컷 48) · 필터 더하기 · 필터별 채널 · 적용 채널
+    peq = w.add_block("peq")
+    assert len(peq.params["filters"]) == 1 and w.editors["peq"].isVisibleTo(w)
+    ty = w.ed_peq.grid.itemAtPosition(1, 1).widget()
+    ty.setCurrentIndex(ty.findData("HP"))
+    ty.activated.emit(ty.currentIndex())
+    slope = next(x for x in w.ed_peq.grid_w.findChildren(pw.QComboBox) if x.findData("48") >= 0)
+    slope.setCurrentIndex(slope.findData("48"))
+    slope.activated.emit(slope.currentIndex())
+    fc = w.ed_peq.grid.itemAtPosition(1, 2).widget()
+    fc.setValue(30)
+    assert chains_txt().count("Filter: ON HPQ Fc 30 Hz") == 4, "48 dB/oct = 2차 네 개"
+    w.ed_peq.add_filter(type="PK", fc=1000.0, gain=3.0, q=1.0, ch="R")
+    assert "Channel: R\nFilter: ON PK Fc 1000 Hz Gain 3 dB Q 1\nChannel: all" in chains_txt()
+    w._set_channels("L R")
+    assert "Channel: L R\nFilter: ON HPQ" in chains_txt() and "L R" in w.block_list.itemWidget(
+        w.block_list.item(w._row_of(peq))).tag.text()
+    w._set_channels("")
+    assert "PEQ · 필터 2" in w.block_row_text(w._row_of(peq))
+    # 적용 채널 상자: 기본 L R 켜짐 · 누르면 꺼짐 · 마지막 하나는 못 끔 · '+' 로 RL 더하기
+    w._show_detail()
+    chip = w.ch_chip
+    assert list(chip.boxes) == ["L", "R"] and all(b.isChecked() for b in chip.boxes.values())
+    chip.boxes["L"].click()
+    assert peq.params["ch"] == "R" and not chip.boxes["L"].isChecked() and "Channel: R\nFilter: ON HPQ" in chains_txt()
+    chip.boxes["R"].click()
+    assert peq.params["ch"] == "R" and chip.boxes["R"].isChecked(), "마지막 채널은 못 끔"
+    chip.boxes["L"].click()
+    assert peq.params["ch"] == "" and "Channel: all\nFilter: ON HPQ" in chains_txt()
+    assert chip.btn_add.isVisibleTo(w) and "RL" in chip._extra()
+    chip.add("RL")
+    assert peq.params["ch"] == "L R RL" and list(chip.boxes) == ["L", "R", "RL"]
+    chip.boxes["RL"].click()
+    assert peq.params["ch"] == "" and list(chip.boxes) == ["L", "R"]
+    w.remove_block()
+
+    # 프리셋 가져오기 (+ 추가 메뉴): 목록엔 한 줄 · 안의 내용은 블록 설정에 한꺼번에 · 원본 보기 · 원본대로
+    src = TMP / "presets"
+    src.mkdir()
+    (src / "spk.txt").write_text("Preamp: -3 dB\nFilter: ON PK Fc 100 Hz Gain 2 dB Q 1\nChannel: R\nConvolution: ir.wav\n", "utf-8")
+    (src / "ir.wav").write_bytes(b"RIFF")
+    nrows = w.block_list.count()
+    NEXT_OPEN[:] = [str(src / "spk.txt")]
+    w.import_preset_blocks()
+    g = w._block()
+    assert g.kind == "group" and g.params["source"] == "spk" and [x.kind for x in g.children] == ["basic", "peq", "convolution"]
+    assert w.block_list.count() == nrows + 1, "가져온 프리셋은 목록에 한 줄"
+    assert w.block_row_text(w._row_of(g)).endswith("프리셋 · spk")
+    assert g.children[2].params["ch"] == "R" and g.children[2].params["file"] == "imported\\spk\\ir.wav"
+    assert 'Convolution: "imported\\spk\\ir.wav"' in chains_txt() and "Include: imported" not in chains_txt()
+    assert w.ed_group_view.isVisibleTo(w) and "Preamp" in w._group_source_text(g)
+    # 블록 설정 안: 세 칸이 한꺼번에 (PEQ 표 · 기본 조정 · 컨볼루션) — 여기서 바로 고침
+    peq_eds = w.grp_w.findChildren(PeqEditor)
+    assert len(peq_eds) == 1 and len(w.grp_w.findChildren(BasicEditor)) == 1
+    peq_eds[0].grid.itemAtPosition(1, 2).widget().setValue(120)
+    assert g.children[1].params["filters"][0]["fc"] == 120.0 and "Fc 120 Hz" in chains_txt()
+    w._group_child_enable(g.children[0], False)
+    assert "Preamp: -3 dB" not in chains_txt()
+    x = w.group_add(g, "geq")
+    assert g.children[-1] is x and w.block_list.count() == nrows + 1 and len(w.grp_w.findChildren(GeqEditor)) == 1
+    w._group_child_remove(g, x)
+    # 프리셋 줄 가운데로 끌어 놓으면 안으로 (VST 등) · 설정 칸의 '밖으로'로 다시 꺼냄
+    top = w.setup.main_chain().blocks
+    ae = top[0]
+    bl = w.block_list
+    rg = bl.visualItemRect(bl.item(w._row_of(g)))
+    assert bl.drop_target(rg.center().y(), ae)[:2] == (g, len(g.children)), "프리셋 줄 가운데 = 안으로"
+    w.drop_block(ae, g, len(g.children))
+    assert g.children[-1] is ae and ae not in top and w.block_list.count() == nrows
+    w.block_list.setCurrentRow(w._row_of(g))
+    w._group_child_open(g, ae)
+    assert ae in top and top.index(ae) == top.index(g) + 1 and w._block() is ae, "밖으로 = 프리셋 바로 아래"
+    w.drop_block(ae, None, 0)
+    w.block_list.setCurrentRow(w._row_of(g))
+    # 그룹을 고른 채로 블록을 끌어 오른쪽 그룹 설정 칸에 놓기 → 그 그룹 안 (끄는 동안 선택은 안 바뀜)
+    w.show()
+    app.processEvents()
+    centre = w.detail.mapToGlobal(w.detail.rect().center())
+    w._drag_hover(ae, centre)
+    assert w.drop_overlay.isVisible() and "안으로" in w.drop_overlay.text()
+    w._drag_drop_outside(ae, centre)
+    assert g.children[-1] is ae and not w.drop_overlay.isVisible() and w._block() is g
+    w._group_child_open(g, ae)
+    w.drop_block(ae, None, 0)
+    w.block_list.setCurrentRow(w._row_of(g))
+    assert w._drag_group_target(ae, w.block_list.mapToGlobal(w.block_list.rect().center())) is None, "목록 위는 그룹 칸 아님"
+    g.children.pop()
+    w.reset_group_source()
+    assert len(g.children) == 3 and g.children[0].enabled
+    w.remove_block()
+    # 예전 방식 프리셋 블록 (파일 통째로): 가져오면 알아서 한 블록 프리셋으로 · 못 펼치는 파일은 그대로 통째로
+    w.add_block("preset")
+    NEXT_OPEN[:] = [str(src / "spk.txt")]
+    w.import_preset()
+    assert w._block().kind == "group" and w._block().params["source"].startswith("spk") and "Include: imported" not in chains_txt()
+    w.remove_block()
+    (src / "dev.txt").write_text("Device: Speakers\nPreamp: -2 dB\n", "utf-8")
+    w.add_block("preset")
+    NEXT_OPEN[:] = [str(src / "dev.txt")]
+    w.import_preset()
+    assert w._block().kind == "preset" and "Include: imported\\dev\\dev.txt" in chains_txt()
+    assert "통째로" in w.ed_preset_note.text() and not w.ed_preset_expand.isVisibleTo(w)
+    w.remove_block()
+
+    # VST: 추가 (설정 폴더로 복사 · 업믹서면 배치 자동) · 편집 결과 · 건너뛰기
+    plug = TMP / "myplugs" / "Up.vst3" / "Contents" / "x86_64-win"
+    plug.mkdir(parents=True)
+    (plug / "Up.vst3").write_bytes(b"MZ")
+    engine_ctl.vst_info = lambda path, timeout=30.0: engine_ctl.parse_vst_output(
+        "name\tUpmixer\nkind\tVST3\nchannels\t2\t8\nlatency\t512\n")
+    w.add_plugin(plug / "Up.vst3")
+    b = w._block()
+    assert b.kind == "vst" and b.params["name"] == "Upmixer" and b.params["layout"] == 0   # 장치 채널 모름/2채널 → 자동
+    assert engine_ctl.LAYOUTS[pw.upmix_layout((2, 8), 8)][2] == "7.1" and pw.upmix_layout((2, 8), 2) == 0
+    assert engine_ctl.LAYOUTS[pw.upmix_layout((2, 6), 8)][2] == "5.1" and pw.upmix_layout((2, 2), 8) == 0
+    b.params["layout"] = pw.upmix_layout((2, 8), 8)
+    w._changed()
+    w._save_timer.stop(); w.apply(quiet=True)
+    assert (CFG.parent / "plugins" / "Up.vst3" / "Contents" / "x86_64-win" / "Up.vst3").is_file()
+    assert 'VSTPlugin: Library "' in chains_txt() and "Input Stereo Output 7.1" in chains_txt() and "512" in w.ed_vst_msg.text()
+    w.editor_finished(b, "name\tUpmixer\nready\nstate\tQUJD\n")
+    assert 'ChunkData "QUJD"' in chains_txt()
+    # 편집 창이 열린 동안의 바로 적용 ('live' 줄) — 마지막 줄이 덜 써졌으면 건너뜀 · '바꾸면 바로 적용'을 끄면 닫을 때만
+    live_out = TMP / "live.txt"
+    live_out.write_bytes(b"name\tUpmixer\nready\nlive\tTElWRQ==\nlive\tTElWRTI=")
+    w.chk_vst_live.setChecked(False)
+    w._apply_live(b, live_out)
+    assert b.params["chunk"] == "QUJD", "바로 적용 끔"
+    w.chk_vst_live.setChecked(True)
+    w._apply_live(b, live_out)
+    assert b.params["chunk"] == "TElWRQ=="
+    live_out.write_bytes(b"name\tUpmixer\nready\nlive\tTElWRQ==\nlive\tTElWRTI=\n")
+    w._apply_live(b, live_out)
+    w._save_timer.stop(); w.apply(quiet=True)
+    assert b.params["chunk"] == "TElWRTI=" and 'ChunkData "TElWRTI="' in chains_txt()
+    w.editor_finished(b, "name\tUpmixer\nlive\tTElWRTI=\nstate\tTElWRTI=\n")
+    assert b.params["chunk"] == "TElWRTI="
+    # 편집 창 명령: 엔진과 같은 채널 · 장치 소리 넣기
+    assert engine_ctl.editor_io(0, 2) == (2, 2) and engine_ctl.editor_io(1, 2) == (2, 6)
+    assert engine_ctl.editor_io(2, 8) == (2, 8) and engine_ctl.editor_io(4, 8) == (2, 8) and engine_ctl.editor_io(4, 2) == (2, 2)
+    e = engine_ctl.PluginEntry("U", r"C:\p\U.vst3", "VST3", True, "", 1)
+    real_exe = engine_ctl.vst_exe
+    engine_ctl.vst_exe = lambda: Path(r"C:\x\DdkVst.exe")
+    try:
+        cmd = engine_ctl.editor_command(e, TMP / "ck.txt", feed="{abc}", device_channels=2)
+        assert cmd[1:] == ["edit", r"C:\p\U.vst3", "-", "--io", "2", "6", "--feed", "{abc}"], cmd
+        e.chunk, e.layout = "QUJD", 0
+        cmd = engine_ctl.editor_command(e, TMP / "ck.txt")
+        assert cmd[3] == "@" + str(TMP / "ck.txt") and cmd[4:] == ["--io", "2", "2"], cmd
+    finally:
+        engine_ctl.vst_exe = real_exe
+    w.editor_finished(b, "error\tboom\n")
+    assert "boom" in w.ed_vst_msg.text() and b.params["chunk"] == "TElWRTI="
+    assert w.chk_bypass.isEnabled()
+    w.chk_bypass.setChecked(True)
+    assert "VSTPlugin" not in chains_txt() and "(VST bypassed)" in chains_txt()
+    w.chk_bypass.setChecked(False)
+    # 같은 블록에서 다른 플러그인으로 바꾸기: 블록 수 그대로, 이름·경로 바뀌고 이전 설정은 버림
+    nb = len(w._chain().blocks)
+    other = TMP / "Common" / "Other.vst3"
+    other.parent.mkdir(parents=True)
+    other.write_bytes(b"MZ")
+    engine_ctl.vst_info = lambda path, timeout=30.0: engine_ctl.parse_vst_output("name\tOther\nkind\tVST3\nchannels\t2\t2\n")
+    w.add_plugin(other, b)
+    assert len(w._chain().blocks) == nb and b.params["name"] == "Other" and b.params["chunk"] == "" and b.params["layout"] == 0
+    w._save_timer.stop(); w.apply(quiet=True)
+    assert "Other.vst3" in chains_txt() and "Up.vst3" not in chains_txt()
+
+    # 그룹: 추가 · 안에 넣기 · 끌어서 안팎 옮기기 · 왼쪽 전원 버튼 · 그룹 끄면 한꺼번에
+    n0 = len(w._chain().blocks)
+    g = w.add_block("group")
+    assert g.params["name"] == "그룹1" and w._block() is g and "그룹1  (0개)" in chains_txt()
+    inner = w.add_block("basic", items=[chains.new_item("preamp", db=-7.0)])
+    assert inner in g.children and w._block() is inner and "Preamp: -7 dB" in chains_txt()
+    w.block_list.setCurrentRow(w._row_of(g))
+    w.add_block("peq", filters=[chains.new_filter(fc=500.0, gain=2.0)])
+    assert [x.kind for x in g.children] == ["basic", "peq"]
+    top = w._chain().blocks
+    w.drop_block(inner, None, top.index(g))              # 끌어서 그룹 밖 (그룹 바로 위)
+    assert inner not in g.children and top.index(inner) == top.index(g) - 1
+    w.drop_block(inner, g, 0)                            # 다시 그룹 안 맨 앞
+    assert g.children[0] is inner
+    w.drop_block(g, g, 0)                                # 그룹은 그룹 안에 못 들어감
+    assert g in top
+    # 그룹 안 그룹: 가져온 프리셋(그룹)을 직접 만든 그룹 안으로 — 목록 줄 가운데 · 그룹 설정 칸 둘 다
+    pg = chains.Block.new("group", name="secs", source="secs")
+    pg.children = [chains.Block.new("basic", items=[chains.new_item("preamp", db=-2.0)])]
+    top.append(pg)
+    w._fill_blocks(select=w._row_of(g))
+    rg = bl.visualItemRect(bl.item(w._row_of(g)))
+    assert bl.drop_target(rg.center().y(), pg)[:2] == (g, len(g.children)), "프리셋을 그룹 줄 가운데 = 그룹 안"
+    w.show()
+    app.processEvents()
+    centre = w.detail.mapToGlobal(w.detail.rect().center())
+    assert w._drag_group_target(pg, centre) is g
+    w._drag_drop_outside(pg, centre)
+    assert g.children[-1] is pg and pg not in top and w._row_of(pg) == w._row_of(g) + len(g.children)
+    assert w.block_row_text(w._row_of(pg)).startswith("3)"), w.block_row_text(w._row_of(pg))
+    assert "#   [" in chains_txt() and "프리셋 · secs" in chains_txt() and "Preamp: -2 dB" in chains_txt()
+    w.block_list.setCurrentRow(w._row_of(pg))
+    assert w._drag_group_target(g, centre) is None, "바깥 그룹을 자기 안 그룹으로는 못 넣음"
+    w.drop_block(pg, None, len(top))
+    top.remove(pg)
+    w._fill_blocks(select=w._row_of(g))
+    # 접기 ▾: 목록에서 안의 줄이 숨고, 그룹 설정엔 안의 블록이 한꺼번에
+    nr = w.block_list.count()
+    w.toggle_fold(g)
+    assert w.block_list.count() == nr - 2 and "접힘" in w.block_list.itemWidget(w.block_list.item(w._row_of(g))).tag.text(), (nr, w.block_list.count(), len(g.children), w._folded, g.id)
+    assert w._block() is g and len(w.grp_w.findChildren(BasicEditor)) == 1 and len(w.grp_w.findChildren(PeqEditor)) == 1
+    w.toggle_fold(g)
+    assert w.block_list.count() == nr
+    # 끌어서 놓을 자리 계산 (줄 위·아래 절반 / 그룹 줄 가운데)
+    bl = w.block_list
+    rg = bl.visualItemRect(bl.item(w._row_of(g)))
+    assert bl.drop_target(rg.center().y(), top[0])[:2] == (g, len(g.children)), "그룹 줄 가운데 = 그룹 안 끝"
+    assert bl.drop_target(rg.top() + 1, top[0])[:2] == (None, top.index(g)), "그룹 줄 위쪽 = 그룹 앞"
+    ri = bl.visualItemRect(bl.item(w._row_of(inner)))
+    assert bl.drop_target(ri.top() + 1, top[0])[:2] == (g, 0)
+    assert bl.drop_target(ri.top() + 1, g) is None, "그룹을 자기 안 줄에는 못 놓음"
+    it = w.block_list.item(w._row_of(g))
+    pwr = w.block_list.itemWidget(it).power
+    assert pwr.isChecked()
+    pwr.click()                                          # 그룹 끄기 → 안의 블록이 다 빠짐 · 회색
+    w._save_timer.stop(); w.apply(quiet=True)
+    assert not g.enabled and "Preamp: -7 dB" not in chains_txt() and "(off) 그룹1" in chains_txt()
+    row_in = w.block_list.itemWidget(w.block_list.item(w._row_of(inner)))
+    assert row_in.power.isChecked() and pw.theme.TEXT_OFF in row_in.label.styleSheet()
+    w.block_list.itemWidget(w.block_list.item(w._row_of(g))).power.click()
+    w._save_timer.stop(); w.apply(quiet=True)
+    assert "Preamp: -7 dB" in chains_txt()
+    w.block_list.setCurrentRow(w._row_of(g))
+    w.remove_block()
+    assert len(w._chain().blocks) == n0 and "그룹1" not in chains_txt()
+    # 그래프 경계: 끌어서 크기 (저장) · 두 번 누르면 원래대로 · 블록 설정 크게 보기
+    assert w.split.count() == 2 and w.split.handle(1).toolTip()
+    w.toggle_big()
+    assert w._big is not None and w.detail.parent() is not w._detail_host
+    w.toggle_big()
+    assert w._big is None and w.detail.parent() is w._detail_host
+
+    # 되돌리기: 바로 전 상태로
+    n = len(w._chain().blocks)
+    rows = w.block_list.count()
+    w.dsp.checks["crossfeed"].click()
+    assert w.block_list.count() == rows, "크로스피드는 블록 목록이 아니라 DSP 탭에"
+    assert len(w._chain().blocks) == n + 1 and "Copy: XL=R XR=L" in chains_txt()
+    w._sync_spatial()
+    assert st.spatial_on, "크로스피드 블록 → 개인화 창 미리 듣기 · 내보내기 · 폰도 크로스피드"
+    w.undo()
+    assert len(w._chain().blocks) == n and "Copy: XL=R XR=L" not in chains_txt() and not st.spatial_on
+
+    # 장치 줄: SMSL (엔진 연결 안 됨) 에 PEQ → 다른 장치는 그대로
+    w.add_chain(SMSL.id, SMSL.label)
+    assert w._chain_pos() == 2 and w.block_list.count() == 0
+    assert w.chain_cb.currentText().startswith("○") and "연결 안 됨" in w.dev_status_lb.text()
+    assert w.btn_connect.text() == "장치 연결"
+    pq = w.add_block("peq", filters=[chains.new_filter(fc=2000.0, gain=-3.0, q=2.0)])
+    assert f"Device: {SMSL.id}" in chains_txt() and "Fc 2000 Hz" in chains_txt()
+    pq.params["filters"][0]["fc"] = 2500.0
+    w._editor_changed()
+    assert "Fc 2500 Hz" in chains_txt()
+    assert "xtc" not in chains.KIND_NAMES and "upmix" not in chains.KIND_NAMES and "channel" not in chains.KIND_NAMES
+    w.toggle_chain()
+    assert f"Device: {SMSL.id}" not in chains_txt() and "(off) chain" in chains_txt()
+    w.toggle_chain()
+    w.remove_chain()
+    assert len(w.setup.chains) == 2 and "Fc 2500 Hz" not in chains_txt() and FAKE.calls[-1][0] != "detach"
+    w.chain_cb.setCurrentIndex(0)
+
+    # 직접 쓰기 + 적용 채널 R
+    w.add_block("text")
+    w.ed_text.setPlainText("Preamp: -1 dB")
+    w.ed_text_apply.click()
+    w._set_channels("R")
+    t = chains_txt()
+    assert "Channel: R\nPreamp: -1 dB" in t
+
+    # 전역 EQ 끄기·켜기 · 저장된 상태로 다시 열기
+    w.chk_on.setChecked(False)
+    assert "Include: chains.txt" not in CFG.read_text("utf-8") and "꺼짐" in w.on_lb.text()
+    w.chk_on.setChecked(True)
+    assert "Include: chains.txt" in CFG.read_text("utf-8")
+    kinds = [b.kind for b in w.setup.main_chain().blocks]
+    w2 = pw.ProcessorWindow(w.cal)
+    assert [b.kind for b in w2.setup.main_chain().blocks] == kinds
+    w2.tray.shutdown()
+
+    # 상태 파일 → 표시, 엔진이 안 읽으면 안내
+    sd = CFG.parent.parent / "status"
+    sd.mkdir(parents=True, exist_ok=True)
+    (sd / f"{DEV.id.strip('{}')}_post-mix.txt").write_text(
+        "device=VB-Audio Virtual Cable\nsampleRate=48000\nchannels=16\nloaded=2026-12-14 21:00:00\nerrors=0\n", "utf-8")
+    w._applied_at = 0
+    w._show_status()
+    assert "48 kHz" in w.apply_lb.text() and "16채널" in w.apply_lb.text(), w.apply_lb.text()
+    assert w._chain_title(w.setup.chains[1]).startswith("●") and w.chain_cb.itemText(0).startswith("●")
+    assert "● CABLE In 16ch" in w.dev_status_lb.text(), w.dev_status_lb.text()
+    w._applied_at = 4e9
+    w._watch_left = 1
+    w._check_status()
+    assert "다음에 소리가 날 때" in w.apply_lb.text()
+    assert w._chain_title(w.setup.chains[1]).startswith("◐")
+    # ASIO 장치를 골랐는데 우리 드라이버로 재생이 온 적이 없으면 알림
+    asio = engine_ctl.Device(id="{66CB9278-7132-426F-86FF-D4EBDEB9FA32}", name="USB DAC ASIO", connection="ASIO", attached=True, kind="asio")
+    devs, chain = w.devices, w._chain
+    w.devices = devs + [asio]
+    w._chain = lambda: chains.Chain(asio.id, asio.label)
+    w._applied_at = 0
+    w._show_status()
+    assert w.apply_lb.text().startswith("⚠ 이 ASIO") and "(DDALKKAK EQ)" in w.apply_lb.text()
+    (sd / f"{asio.id.strip('{}').lower()}_post-mix.txt").write_text(
+        f"device=USB DAC ASIO\nguid={asio.id}\nstage=post-mix\nsampleRate=48000\nchannels=2\nloaded=2026-12-14 21:00:00\nerrors=0\n", "utf-8")
+    w._show_status()
+    assert "⚠" not in w.apply_lb.text()
+    w.devices, w._chain = devs, chain
+    (sd / f"{asio.id.strip('{}').lower()}_post-mix.txt").unlink()
+
+    # EQ 그래프: 체인 EQ + Auto EQ 만(점선) + (측정치가 있으면) 원래 · 바뀐 측정
+    from app.core.fr import GRID
+    import numpy as np
+    w.update_graph()
+    assert "eq_l" in w.plot._curves and "eq" not in w.plot._curves, "앞에서 넣은 R 만 -1 dB → 좌우 따로"
+    assert abs((w.plot._curves["eq_l"].yData - w.plot._curves["eq_r"].yData).mean() - 1.0) < 1e-6
+    assert "autoeq" in w.plot._curves, "Auto EQ 만 점선"
+    assert "meas" not in w.plot._curves and "보정 전 · 후" in w.graph_note.text()
+    assert "EQ · 모든 장치" in w.graph_title.text()
+    for b in list(w.setup.main_chain().blocks):
+        if b.kind == "text":
+            w.setup.main_chain().blocks.remove(b)
+    w._fill_blocks()
+    w._changed()                                   # 저장 → 엔진으로 잰 그래프 (VST 블록이 있어서)
+    w.update_graph()
+    assert "VST 까지 포함해" in w.graph_note.text(), w.graph_note.text()
+    assert "eq" in w.plot._curves and "eq_l" not in w.plot._curves
+    eq = w.plot._curves["eq"].yData
+    k1 = int(np.argmin(abs(GRID - 3000)))
+    assert eq[k1] - eq[0] > 3.5 and eq[0] < -3.5, "Auto EQ 의 3 kHz +4 dB · 프리앰프 -4 dB 가 보임"
+    st.measurement = np.zeros(len(GRID))
+    st.notify("measurement")
+    w.update_graph()
+    assert "meas" not in w.plot._curves, "개인화 창에서 불러온 측정은 메인 그래프에 안 나옴"
+    ast.measurement = np.zeros(len(GRID))
+    ast.notify("measurement")
+    w.update_graph()
+    meas, after = w.plot._curves["meas"].yData, w.plot._curves["after"].yData
+    pre = max(w_r for w_r in chains.chain_response(w.setup, w.setup.main_chain(), GRID, CFG.parent,
+                                                   ).preamp.values())
+    assert np.allclose(after, meas + eq - pre), "바뀐 측정 = 원래 + EQ (프리앰프 빼고)"
+    assert "프리앰프" in w.graph_note.text()
+    w.add_block("convolution")
+    w.update_graph()
+    assert "VST 까지 포함해" in w.graph_note.text()
+    w.remove_block()
+    ast.measurement = None
+    ast.notify("measurement")
+    w.update_graph()
+    assert "meas" not in w.plot._curves
+
+    # 전체 프리앰프: 노브 · 자동 (결과가 0 dB 를 넘는 만큼)
+    w.pre_knob.dial.setValue(-25)
+    assert w.setup.preamp_db == -2.5 and "Preamp: -2.50 dB" in chains_txt()
+    w.chk_pre_auto.setChecked(True)
+    assert w.setup.preamp_auto and abs(w.setup.preamp_db) < 0.01, "Auto EQ 가 이미 프리앰프로 내려서 넘는 게 없음"
+    peq2 = w.add_block("peq", filters=[chains.new_filter(fc=1000.0, gain=12.0, q=1.0)])
+    assert w.setup.preamp_db < -7.0 and "(auto)" in chains_txt(), w.setup.preamp_db
+    w.remove_block()
+    w.chk_limiter.setChecked(True)
+    assert w.setup.limiter and "Limiter: Ceiling -0.1" in chains_txt()
+    w.chk_limiter.setChecked(False)
+    assert not w.setup.limiter and "Limiter" not in chains_txt()
+    w.chk_pre_auto.setChecked(False)
+    w.pre_knob.dial.setValue(0)
+    assert "master preamp" not in chains_txt()
+    assert peq2 not in w.setup.main_chain().blocks
+
+    # Auto EQ 블록: PEQ로 꺼내기 (같은 소리) · 요약
+    w.block_list.setCurrentRow(w._row_of(next(b for b in w.setup.main_chain().blocks if b.kind == "profile")))
+    assert "Auto EQ" in w.detail.title_lb.text() and [f["gain"] for f in w.ed_ae_flt.filters] == [4.0] \
+        and not w.ed_ae_list.isVisibleTo(w), "txt 대신 바로 고치는 표"
+    ae = w._block()
+    w.extract_peq()
+    gx = w._block()
+    assert ae not in chains.leaves(w._chain().blocks) and gx.enabled and gx.kind == "group" \
+        and any(x.kind == "peq" for x in gx.children), "그 자리에서 바뀜 (둘이 같이 안 남음)"
+    py = chains.chain_response(w.setup, w.setup.main_chain(), GRID, CFG.parent)
+    assert abs(py.db["L"][k1] - eq[k1]) < 0.05, "꺼낸 PEQ = 같은 소리"
+    w.undo()
+    assert next(b for b in w.setup.main_chain().blocks if b.kind == "profile").enabled
+
+    # 트레이: 단축키 동작 · 프로필 돌리기
+    from app.core.profile import profile_path
+    names = ["a", "b"]
+    pw.list_profiles = lambda: [profile_path(n) for n in names]
+    pw.named_profile_text = lambda n: f"Preamp: -{len(n)} dB\n"
+    w.tray.cycle_profile()
+    assert w.current_profile() == "a" and "Include: profiles\\a.txt" in chains_txt()
+    w.tray.cycle_profile()
+    w.tray.cycle_profile()
+    assert w.current_profile() == chains.LIVE and "Fc 3000" in chains_txt()
+    w.tray.toggle_eq()
+    assert not w.setup.enabled and not w.chk_on.isChecked()
+    w.tray.toggle_eq()
+    w.tray.toggle_bypass()
+    assert w.setup.vst_bypass and w.chk_bypass.isChecked()
+    w.tray._build_menu()
+    texts = [a.text() for a in w.tray.menu.actions()]
+    assert any("전역 EQ" in x for x in texts) and any("개인화 보정" in x for x in texts), texts
+
+    # 연결 해제 (블록은 남음) · UAC 취소 · 방식 (설정) · 장치 빼기 · 제거
+    w._fill_chains(select=1)
+    w.add_block("basic")
+    w.connect_selected()
+    assert FAKE.calls[-1] == ["detach", DEV.id] and not w._device(DEV.id).attached
+    assert len(w.setup.chains) == 2 and w.chain_cb.currentText().startswith("○") and w.btn_connect.text() == "장치 연결"
+    FAKE.cancel = True
+    w.connect_selected()
+    assert "취소" in w.apply_lb.text()
+    FAKE.cancel = False
+    sp = sdlg.EnginePanel(w)
+    assert "설치됨" in sp.engine_lb.text() and not sp.btn_install.isVisibleTo(sp)
+    sp.mode_cb.setCurrentIndex(2)
+    sp.mode_cb.activated.emit(2)
+    w.connect_selected()
+    assert FAKE.calls[-1] == ["attach", DEV.id, "lfx-gfx"]
+    w._fill_chains(select=1)
+    w.remove_chain()
+    assert FAKE.calls[-1] == ["detach", DEV.id] and w.chain_cb.count() == 3
+    sp.uninstall()
+    assert FAKE.calls[-1] == ["uninstall"] and not w.info.installed
+    warns = [x for x in LOG if x[0] == "warn"]
+    assert not warns, warns
+    w.tray.shutdown()
+
+
+def test_quick_panel_autoeq():
+    """오른쪽 빠른 칸: '기기 찾기' → 측정 창 → 타겟 창 → Auto EQ 블록이 켜지고 필터가 생김. 접기 상태는 기억."""
+    import numpy as np
+    from app.core.fr import GRID
+    from app.core import ui_prefs
+    w = pw.ProcessorWindow()
+    _sync(w)
+    q = w.quick
+    assert not hasattr(q, "target_cb"), "타겟은 측정을 불러온 다음 창에서"
+    q.set_open(False)
+    assert not q.is_open() and ui_prefs.get("quick_panel_open") is False
+    q.set_open(True)
+    meas = TMP / "meas.txt"
+    curve = 6 * np.exp(-((np.log2(GRID / 3000)) ** 2) / 0.3)
+    meas.write_text("\n".join(f"{f:.2f} {v:.3f}" for f, v in zip(GRID, curve)), "utf-8")
+    for b in w.setup.main_chain().blocks:
+        b.enabled = False
+    asked = []
+    w.autoeq().device_tab.ask_target = lambda p, st, kind, spec: asked.append((kind, spec.name))
+    modes = []
+    w.autoeq().device_tab.open_squig = lambda *a, **k: (modes.append(k.get("mode")), ([str(meas)], None))[1]
+    assert not hasattr(q, "search_ed"), "검색은 빠른 칸 안이 아니라 창에서"
+    q.btn_search.click()
+    assert modes == ["meas"]
+    assert len(asked) == 1 and asked[0][0] is None and "DF" in asked[0][1], asked
+    st = w.ae.state
+    assert st.measurement is not None and st.device_fit, "AutoEQ 가 필터를 만듦"
+    ae = next(b for _c, b in w.setup.blocks("profile"))
+    assert ae.enabled and w._block() is ae and w.cal is None
+    w.tray.shutdown()
+
+
+def _curve_file(name, fc):
+    import numpy as np
+    from app.core.fr import GRID
+    p = TMP / name
+    p.write_text("\n".join(f"{f:.2f} {v:.3f}" for f, v in zip(GRID, 6 * np.exp(-((np.log2(GRID / fc)) ** 2) / 0.3))), "utf-8")
+    return str(p)
+
+
+def test_autoeq_blocks_own_measurement():
+    """Auto EQ 는 블록마다 자기 측정: 그룹 밖에 생김 · 측정부터 고름 · 지우기 · 되돌리기 · 저장 · 개인화 프로필은 따로 가져옴."""
+    import numpy as np
+    from app.core.profile import Profile, save_profile
+    global_list, global_text = pw.list_profiles, pw.named_profile_text
+    from app.core import profile as prof
+    pw.list_profiles, pw.named_profile_text = prof.list_profiles, NAMED_TEXT
+    w = pw.ProcessorWindow()
+    _sync(w)
+    cfg = TMP / "own" / "config" / "config.txt"
+    cfg.parent.mkdir(parents=True)
+    (cfg.parent / "profile.txt").write_text("# ksc75\nPreamp: -6 dB\nFilter 1: ON PK Fc 154 Hz Gain -1.3 dB Q 0.80\n", "utf-8")
+    w.info = engine_ctl.EngineInfo(True, "C:\\x", str(cfg), 1)
+    w.setup = chains.Setup()
+    w._fill_chains(select=0)
+    txt = lambda: (cfg.parent / "chains.txt").read_text("utf-8")
+    picks = []
+    asked = []
+    w.autoeq().device_tab.ask_target = lambda p, st, kind, spec: asked.append((kind, spec.is_moa, spec.is_df))
+    w.autoeq().device_tab.open_squig = lambda *a, **k: (picks.append(k.get("mode")), NEXT.pop(0) if NEXT else None)[1]
+    NEXT = []
+
+    # 그룹 안의 블록을 고른 채로 Auto EQ 추가 → 그룹 밖(바로 아래) · 측정 고르기 창부터 · 취소하면 빈 채로 (예전 ksc75 안 딸려옴)
+    g = w.add_block("group")
+    inner = w.add_block("basic")
+    assert inner in g.children
+    top = w._chain().blocks
+    b = w.add_block("profile")
+    assert top == [g, b] and w._block() is b and picks == ["meas"]
+    assert b.params["ae"] == {} and "측정을 고르세요" in b.label()
+    assert "Include" not in txt() and "Fc 154" not in txt(), txt()
+    assert w.ed_ae_meas.text() == "측정 고르기…" and not w.ed_ae_clear.isVisibleTo(w) and not w.ed_profile_row.isVisibleTo(w)
+    w.update_graph()
+    assert "meas" not in w.plot._curves
+
+    # 측정 고르기 → 필터 · 그래프
+    NEXT.append(([_curve_file("A.txt", 3000)], None))
+    w.load_measurement()
+    assert b.label() == "Auto EQ · A" and b.params["ae"]["graph"] and "Filter" in txt()
+    w.update_graph()
+    assert "meas" in w.plot._curves and "after" in w.plot._curves and w.ed_ae_clear.isVisibleTo(w)
+    a_text = b.params["ae"]["text"]
+    # 두 번째 Auto EQ: 자기 측정을 따로 · 첫 블록은 그대로
+    w.block_list.setCurrentRow(w._row_of(g))
+    NEXT.append(([_curve_file("B.txt", 600)], None))
+    b2 = w.add_block("profile")
+    assert top == [g, b2, b] and b2.label() == "Auto EQ · B" and b.params["ae"]["text"] == a_text != b2.params["ae"]["text"]
+    w.block_list.setCurrentRow(w._row_of(b))
+    w.open_autoeq()
+    assert w.ae.state.measurement_files[0].endswith("A.txt"), "자세히 = 고른 블록의 측정"
+    w.block_list.setCurrentRow(w._row_of(b2))
+    assert w.ae.state.measurement_files[0].endswith("B.txt"), "창이 떠 있으면 고른 블록을 따라감"
+    assert b.params["ae"]["text"] == a_text
+    # 지우기 → 필터 · 그래프에서 빠짐 · 되돌리기
+    w.remove_block()
+    assert not w.ae.isVisible() and top == [g, b]
+    w.block_list.setCurrentRow(w._row_of(b))
+    w.ed_ae_clear.click()
+    w.update_graph()
+    assert b.params["ae"] == {} and "Filter" not in txt() and "meas" not in w.plot._curves
+    w.undo()
+    b = next(b for _c, b in w.setup.blocks("profile"))
+    assert b.params["ae"]["text"] == a_text and "Filter" in txt()
+    b.enabled = False
+    w._fill_blocks()
+    w.update_graph()
+    assert "meas" not in w.plot._curves, "꺼진 Auto EQ 의 측정은 안 그림"
+    b.enabled = True
+    w.apply(quiet=True)
+    assert chains.load(w.info).to_json() == w.setup.to_json(), "측정까지 저장"
+
+    # 개인화 프로필 가져오기: 메뉴에서 따로 · 그룹 밖 · 측정은 그래프에 안 그림
+    save_profile(Profile(name="내 ksc75", device_fit=[Biquad("PK", 900, 3.0, 1.0)], measurement_db=[0.0] * 480))
+    b.enabled = False
+    w._fill_blocks(select=w._row_of(g))
+    m = w._add_menu()
+    acts = {a.text(): a for a in m.actions()}
+    assert "Auto EQ…" in acts and "개인화 보정 프로필" in acts
+    sub = acts["개인화 보정 프로필"].menu()
+    next(a for a in sub.actions() if a.text() == "내 ksc75").trigger()
+    p = w._block()
+    assert p.label() == "개인화 · 내 ksc75" and p in w._chain().blocks and "Include: profiles" in txt()
+    assert w.ed_profile_row.isVisibleTo(w) and not w.ed_ae_row.isVisibleTo(w) and w.detail.title_lb.text() == "개인화 보정 프로필"
+    assert w.ed_ae_flt.filters[0]["gain"] == 3.0 and len(picks) == 3, "측정 고르기 창은 안 뜸"
+    w.update_graph()
+    assert "meas" not in w.plot._curves and np.max(w.plot._curves["autoeq"].yData) > -0.5
+    st = w._phone_state()
+    assert st.profile_name == "내 ksc75" and st.all_filters()
+    # 개인화 창에서 여는 것은 메인에 영향 없음 · 기기 보정 단계가 있음
+    before = txt()
+    assert w.calibration().open_profile_path(str(prof.profile_path("내 ksc75"))) and w.state.measurement is not None
+    w.apply(quiet=True)
+    w.update_graph()
+    assert txt() == before and "meas" not in w.plot._curves
+    assert w.cal.tabs.widget(0) is w.cal.device_tab and w.cal.device_tab.btn_meas_clear.isEnabled()
+    w.cal.device_tab.btn_meas_clear.click()
+    assert w.state.measurement is None and not w.state.device_fit and not w.cal.device_tab.btn_meas_clear.isEnabled()
+    w.cal.hide()
+    w.tray.shutdown()
+    pw.list_profiles, pw.named_profile_text = global_list, global_text
+
+
+def test_target_after_measurement():
+    """측정을 불러온 다음 타겟: 이어폰 = Harman 2025 MoA, 헤드폰 · 모름 = 5128 DF. 고른 대로 · 다시 불러오면 쓰던 타겟."""
+    from types import SimpleNamespace as NS
+    from app.core.squig import SquigDB, SquigPhone
+    from app.ui import tab_device as td
+    db = lambda t: SquigDB("s", "u", t, "/", "https://x/")
+    assert [db(t).known_kind for t in ("IEMs", "Headphones", "Earbuds", "5128", "")] == ["IEM", "HP", "IEM", None, None]
+    w = pw.ProcessorWindow()
+    _sync(w)
+    w.setup = chains.Setup()
+    w._fill_chains(select=0)
+    dt = w.autoeq().device_tab
+    st = dt.state
+    f = _curve_file("T.txt", 3000)
+    kinds, answer = [], [None]
+    dt.ask_target = lambda p, s, kind, spec: (kinds.append((kind, spec.kind, spec.is_moa)), answer[0])[1]
+
+    def load(t):
+        kinds.clear()
+        dt._squig_source = lambda p: "기기"
+        dt.open_squig = lambda *a, **k: ([f], NS(db=db(t)) if t is not None else None)
+        w.setup = chains.Setup()
+        w._fill_chains(select=0)
+        w.add_block("profile")
+        return kinds[0], st.target
+    k, t = load("IEMs")
+    assert k == ("IEM", "IEM", True) and t.is_moa and "MoA" in t.name and st.device_fit
+    k, t = load("Headphones")
+    assert k == ("HP", "HP", False) and t.is_df and st.kind == "HP" and st.device_fit
+    for x in ("5128", None):
+        k, t = load(x)
+        assert k[0] is None and t.is_df and not t.is_moa, (x, k, t.name)
+    # 창에서 직접 고름 → 그 타겟 · 같은 종류로 측정만 바꾸면 쓰던 타겟을 먼저
+    c2 = next(s for s in st.targets[("5128", "IEM")] if s.is_moa and "C2" in s.name)
+    answer[0] = ("IEM", c2)
+    _k, t = load("IEMs")
+    assert t is c2 and "C2" in w._block().params["ae"]["graph"]["label"]
+    answer[0] = None
+    w.load_measurement()
+    assert st.target.name == c2.name
+    # 실제 창: 종류를 바꾸면 기본 타겟이 바뀜
+    from PySide6.QtWidgets import QDialog, QComboBox
+    seen = {}
+    old = QDialog.exec
+
+    def fake_exec(d):
+        kc, tc = d.findChildren(QComboBox)[:2]
+        seen["iem"] = tc.currentText()
+        kc.setCurrentIndex(1)
+        seen["hp"] = tc.currentText()
+        kc.setCurrentIndex(2)
+        seen["none"] = tc.currentText()
+        return 1
+    QDialog.exec = fake_exec
+    try:
+        got = td.ask_target_dialog(w, st, "IEM", td.default_target(st, "IEM"))
+    finally:
+        QDialog.exec = old
+    assert "MoA" in seen["iem"] and "(기본)" in seen["iem"] and "DF" in seen["hp"] and "DF" in seen["none"], seen
+    assert got[0] is None and got[1].is_df
+    w.tray.shutdown()
+
+
+def test_multi_select():
+    """Ctrl+클릭으로 여러 개 · 같이 켜고 끄기 · 묶기 · 끌기 · 지우기 · 되돌리기."""
+    from PySide6.QtCore import Qt, QPoint
+    from PySide6.QtTest import QTest
+    w = pw.ProcessorWindow()
+    _sync(w)
+    w.info = engine_ctl.EngineInfo(True, "C:\\x", str(TMP / "multi" / "config" / "config.txt"), 1)
+    w.setup = chains.Setup()
+    top = w.setup.main_chain().blocks
+    names = [chains.Block.new("text", text=f"# {n}") for n in "abcde"]
+    top += names
+    a, b, c, d, e = names
+    w._fill_chains(select=0)
+    w.apply(quiet=True)
+    w.show()
+    app.processEvents()
+    bl = w.block_list
+
+    def click(x, mod=Qt.KeyboardModifier.NoModifier):
+        r = bl.visualItemRect(bl.item(w._row_of(x)))
+        QTest.mouseClick(bl.viewport(), Qt.MouseButton.LeftButton, mod, QPoint(r.right() - 60, r.center().y()))
+    ctrl, shift = Qt.KeyboardModifier.ControlModifier, Qt.KeyboardModifier.ShiftModifier
+    click(a)
+    assert w._multi_blocks() == [] and w._block() is a and not w.multi_w.isVisible()
+    click(c, ctrl)
+    click(d, ctrl)
+    assert w._multi_blocks() == [a, c, d] and w.multi_w.isVisible() and w.detail.title_lb.text() == "블록 3개"
+    assert not w.editors["text"].isVisible() and not w.ch_chip.isVisible()
+    click(d, ctrl)
+    assert w._multi_blocks() == [a, c]
+    # 전원 하나를 누르면 같이 · 고른 것은 그대로
+    bl.itemWidget(bl.item(w._row_of(c))).power.click()
+    assert not a.enabled and not c.enabled and b.enabled and w._multi_blocks() == [a, c]
+    w.btn_multi_on.click()
+    assert a.enabled and c.enabled and w._multi_blocks() == [a, c]
+    # 끌기: 고른 것 하나를 잡아 맨 아래로
+    r = bl.visualItemRect(bl.item(w._row_of(e)))
+    assert bl.drop_target(r.bottom() - 1, a)[:2] == (None, 5)
+    w.drop_block(a, None, 5)
+    assert top == [b, d, e, a, c] and w._multi_blocks() == [a, c]
+    w.move_block(-1)
+    assert top == [b, d, a, c, e]
+    click(b)
+    assert w._block() is b and w._multi_blocks() == [] and w.editors["text"].isVisible() and not w.multi_w.isVisible()
+    click(a, shift)
+    assert w._multi_blocks() == [b, d, a]
+    g = w.group_selected()
+    assert top == [g, c, e] and g.children == [b, d, a] and w._block() is g and w._multi_blocks() == []
+    # 그룹과 다른 블록을 같이 → 그룹을 자기 안으로는 못 놓음 · 다른 그룹 안으로는 같이
+    click(c, ctrl)
+    assert w._multi_blocks() == [g, c]
+    assert bl.drop_target(bl.visualItemRect(bl.item(w._row_of(g))).center().y(), c) is None \
+        or bl.drop_target(bl.visualItemRect(bl.item(w._row_of(g))).center().y(), c)[0] is not g
+    w.drop_block(c, g, 0)
+    assert top == [g, c, e], "안 옮겨짐"
+    click(c)
+    click(e, ctrl)
+    w.drop_block(e, g, 1)
+    assert top == [g] and g.children == [b, c, e, d, a] and w._multi_blocks() == [c, e]
+    w.remove_block()
+    assert g.children == [b, d, a] and w._multi_blocks() == []
+    w.undo()
+    assert len(w._chain().blocks[0].children) == 5
+    w.tray.shutdown()
+
+
+def test_rename_and_indent():
+    """연필로 이름 바꾸기 (비우면 자동) · 그룹1, 그룹2 · 그룹 안은 첫 단계만 밀림."""
+    from PySide6.QtCore import QPoint
+    w = pw.ProcessorWindow()
+    _sync(w)
+    w.setup = chains.Setup()
+    w._fill_chains(select=0)
+    g1 = w.add_block("group")
+    g2 = chains.Block.new("group", name=w._new_group_name(w._chain()))
+    g1.children.append(g2)
+    assert g1.params["name"] == "그룹1" and g2.params["name"] == "그룹2" and w._new_group_name(w._chain()) == "그룹3"
+    t1, t2 = chains.Block.new("text", text="# 하나"), chains.Block.new("text", text="# " + "아주 긴 이름 " * 20)
+    g1.children.append(t1)
+    g2.children.append(t2)
+    w._fill_blocks(select=0)
+    w.show()
+    app.processEvents()
+    row = lambda b: w.block_list.itemWidget(w.block_list.item(w._row_of(b)))
+    x = lambda b: row(b).power.mapTo(w.block_list, QPoint(0, 0)).x()
+    assert x(t1) >= x(g1) + 14, "그룹 안의 전원 버튼이 그룹보다 오른쪽"
+    assert row(t2).box.x() == row(t1).box.x() == row(g2).box.x() > row(g1).box.x(), "더 깊어도 첫 단계만큼만"
+    p = row(t2).pencil
+    assert p.isVisible() and p.mapTo(w.block_list, QPoint(p.width(), 0)).x() <= w.block_list.width(), "긴 이름에도 연필이 보임"
+    ask, old = [], pw.QInputDialog.getText
+    answer = ["내  블록\n이름", True]
+    pw.QInputDialog.getText = lambda *a, **k: (ask.append(k["text"]), tuple(answer))[1]
+    try:
+        row(t1).pencil.click()
+        assert ask == ["직접 쓰기 · # 하나"] and t1.label() == "내 블록 이름"
+        assert w.block_row_text(w._row_of(t1)).endswith("내 블록 이름")
+        assert chains.Setup.from_json(w.setup.to_json()).main_chain().blocks[0].children[1].label() == "내 블록 이름"
+        answer[0] = ""
+        row(t1).pencil.click()
+        assert "title" not in t1.params and t1.label() == "직접 쓰기 · # 하나"
+        answer[:] = ["거실", True]
+        row(g1).pencil.click()
+        assert g1.params["name"] == "거실" and g1.label() == "거실  (2개)"
+        answer[:] = ["취소", False]
+        row(g1).pencil.click()
+        assert g1.params["name"] == "거실"
+    finally:
+        pw.QInputDialog.getText = old
+    w.tray.shutdown()
+
+
+def test_edit_filters_in_place():
+    """Auto EQ · 개인화 필터를 블록 설정 표에서 바로 고침 → 블록 / 원본 프로필 파일에 저장 · 되돌리기 · 개인화 창과 맞춤 · 물어보기."""
+    from PySide6.QtWidgets import QDoubleSpinBox
+    from app.core import profile as prof
+    from app.core.calibration import EarOffsets
+    from app.core.profile import Profile, save_profile, load_profile, profile_path
+    from app.core.targets import Pref, MOA_AVG
+    from app.state import AppState
+    global_list, global_text = pw.list_profiles, pw.named_profile_text
+    pw.list_profiles, pw.named_profile_text = prof.list_profiles, NAMED_TEXT
+    w = pw.ProcessorWindow()
+    _sync(w)
+    cfg = TMP / "edit" / "config" / "config.txt"
+    cfg.parent.mkdir(parents=True)
+    w.info = engine_ctl.EngineInfo(True, "C:\\x", str(cfg), 1)
+    w.setup = chains.Setup()
+    w._fill_chains(select=0)
+    w.apply(quiet=True)
+    w._history = w._history[-1:]
+    txt = lambda: (cfg.parent / "chains.txt").read_text("utf-8")
+    ptxt = lambda n: (cfg.parent / "profiles" / f"{n}.txt").read_text("utf-8")
+    spin = lambda suffix, row=0: [s for s in w.ed_ae_flt.findChildren(QDoubleSpinBox) if s.suffix() == suffix][row]
+
+    # ---- Auto EQ: 표에서 고치면 그 블록에
+    dt = w.autoeq().device_tab
+    dt.ask_target = lambda *a: None
+    dt.open_squig = lambda *a, **k: ([_curve_file("E.txt", 3000)], None)
+    b = w.add_block("profile")
+    n = len(b.params["ae"]["state"]["device_fit"])
+    assert len(w.ed_ae_flt.filters) == n > 0 and w.ed_ae_flt.isVisibleTo(w) and not w.ed_ae_reset.isVisibleTo(w)
+    auto = b.params["ae"]["text"]
+    sp = spin(" dB")
+    sp.setValue(sp.value() - 2.0)
+    assert spin(" dB") is sp, "고치는 중에 표가 다시 만들어지지 않음"
+    assert b.params["ae"]["text"] != auto and b.params["ae"]["text"].splitlines()[3] in txt() and w.ed_ae_reset.isVisibleTo(w)
+    assert dt.state.device_fit[0].gain == sp.value() and dt.state.hand_edited, "Auto EQ 창도 같은 값"
+    w.ed_ae_flt.add_filter(fc=500.0, gain=1.5)
+    assert len(b.params["ae"]["state"]["device_fit"]) == n + 1 and "Fc 500 Hz Gain 1.5" in txt()
+    # 타겟을 바꾸면 물어봄: 아니요 = 고친 필터 그대로
+    old_q, asked = pw.QMessageBox.question, []
+    from app.ui import common
+    try:
+        common.QMessageBox.question = lambda *a, **k: (asked.append(a[1]), pw.QMessageBox.StandardButton.No)[1]
+        spec = next(s for s in dt.state.target_list if s.is_df and not s.is_moa) if dt.state.target.is_moa else \
+            next(s for s in dt.state.target_list if s.is_moa)
+        dt._choose_target(spec)
+        assert len(asked) == 1 and dt.state.target is spec and "Fc 500 Hz Gain 1.5" in txt(), asked
+        common.QMessageBox.question = lambda *a, **k: pw.QMessageBox.StandardButton.Yes
+        dt._fit()
+        assert "Fc 500 Hz Gain 1.5" not in txt() and not dt.state.hand_edited
+    finally:
+        common.QMessageBox.question = old_q
+    w.undo()
+    b = w._block()
+    assert "Fc 500 Hz Gain 1.5" in txt() and any(f["fc"] == 500.0 for f in w.ed_ae_flt.filters)
+    w.ed_ae_reset.click()
+    assert "Fc 500 Hz" not in txt() and not w.ed_ae_reset.isVisibleTo(w)
+    # 그래프의 '측정 지우기'
+    w.update_graph()
+    assert w.btn_graph_clear.isVisibleTo(w)
+    g = w.add_block("text", text="# 다른 블록")
+    assert w._block() is g
+    w.btn_graph_clear.click()
+    w.update_graph()
+    assert b.params["ae"] == {} and not w.btn_graph_clear.isVisibleTo(w) and "meas" not in w.plot._curves
+    w._chain().blocks.clear()
+    w._fill_blocks()
+
+    # ---- 개인화 프로필: 고치면 원본 파일도 · 되돌리면 파일도
+    save_profile(Profile(name="원본", device_fit=[Biquad("PK", 900, 3.0, 1.0, "기기 보정")], measurement_source="내 측정",
+                         ear=EarOffsets({"6k": -2.0}), pref=Pref(*MOA_AVG)))
+    p = w.add_personal("원본")
+    path = profile_path("원본")
+    rows = w.ed_ae_flt.filters
+    assert [f["layer"] for f in rows] == ["dev", "rest"] and abs(rows[1]["gain"] + 2.0) < 1e-6, rows
+    before = ptxt("원본")
+    spin(" dB", 0).setValue(5.0)
+    f1 = load_profile(path)
+    assert f1.device_fit[0].gain == 5.0 and f1.hand["rest"] is None and f1.ear.gains["6k"] == -2.0 and f1.measurement_source == "내 측정"
+    assert "Gain 5.0 dB" in ptxt("원본")
+    spin(" dB", 1).setValue(-4.0)                        # 개인화 필터도 바로
+    f2 = load_profile(path)
+    assert f2.hand["rest"][0]["gain"] == -4.0 and f2.ear.gains["6k"] == -2.0 and "Gain -4.0 dB" in ptxt("원본")
+    st = w._phone_state()
+    assert sorted(f.gain for f in st.all_filters()) == [-4.0, 5.0], "폰 · 내보내기도 같은 값"
+    # 개인화 창에 열려 있으면 거기도 · 값이 바뀌면 물어봄
+    cal = w.calibration()
+    assert cal.open_profile_path(str(path)) and cal.state.rest_manual is not None
+    spin(" dB", 0).setValue(6.0)
+    assert cal.state.device_fit[0].gain == 6.0 and not cal._dirty
+    cal.state.ear.gains["6k"] = -3.0
+    assert cal.state.rest_changed()
+    asked.clear()
+    try:
+        common.QMessageBox.question = lambda *a, **k: (asked.append(1), pw.QMessageBox.StandardButton.Yes)[1]
+        cal.edit_guard.check()
+    finally:
+        common.QMessageBox.question = old_q
+    assert asked and cal.state.rest_manual is None and any(abs(f.gain + 3.0) < 1e-6 for f in cal.state.all_filters())
+    cal._dirty = False
+    cal.hide()
+    for _ in range(3):
+        w.undo()
+    assert load_profile(path).device_fit[0].gain == 3.0 and not load_profile(path).hand and ptxt("원본") == before, "파일까지 되돌림"
+    assert [f["gain"] for f in w.ed_ae_flt.filters] == [3.0, rows[1]["gain"]] or len(w.ed_ae_flt.filters) == 2
+    assert p.params["profile"] == "원본"
+    # 상태: 저장 · 불러오기 왕복
+    s1 = AppState()
+    s1.set_filter_rows([("dev", Biquad("PK", 100, 1, 1)), ("rest", Biquad("PK", 200, 2, 1))])
+    s2 = AppState()
+    s2.apply_profile(Profile.from_dict(s1.to_profile().to_dict()))
+    assert [f.fc for f in s2.all_filters()] == [100, 200] and s2.hand_edited and not s2.rest_changed()
+    assert [f.fc for f in s2.all_filters(layers={"device": True, "pref": False, "ear": True, "balance": True})] == [100]
+    w.tray.shutdown()
+    pw.list_profiles, pw.named_profile_text = global_list, global_text
+
+
+def test_pick_blocks_in_event_loop():
+    """블록 고르기: 종류마다 하나씩 실제 이벤트 루프에서 왔다 갔다 (측정 지우기 뒤 포함) — 오류 창이 뜨면 안 됨."""
+    import random
+    from PySide6.QtCore import Qt, QTimer
+    from PySide6.QtTest import QTest
+    w = pw.ProcessorWindow()
+    _sync(w)
+    cfg = TMP / "pick" / "config" / "config.txt"
+    cfg.parent.mkdir(parents=True)
+    w.info = engine_ctl.EngineInfo(True, "C:\\x", str(cfg), 1)
+    w.setup = chains.Setup()
+    w._fill_chains(select=0)
+    w.resize(1400, 860)
+    w.show()
+    dt = w.autoeq().device_tab
+    dt.ask_target = lambda *a: None
+    dt.open_squig = lambda *a, **k: ([_curve_file("P.txt", 3000)], None)
+    ae = w.add_block("profile")
+    N = chains.Block.new
+    g = N("group", name="g")
+    g.children = [N(k) for k in ("peq", "basic", "geq", "text", "vital", "crossfeed", "reverb", "loudness")]
+    w._chain().blocks += [N(k) for k in chains.KIND_NAMES if k not in ("group", "profile", *chains.DSP_KINDS)] + [g]
+    w._fill_blocks(select=0)
+    errs, seen, rnd, n = [], set(), random.Random(3), [0]
+    old_hook, sys.excepthook = sys.excepthook, lambda et, ev, tb: errs.append(f"{et.__name__}: {ev}")
+
+    def step():
+        n[0] += 1
+        i = rnd.randrange(w.block_list.count())
+        r = w.block_list.visualItemRect(w.block_list.item(i))
+        w.block_list.scrollToItem(w.block_list.item(i))
+        r = w.block_list.visualItemRect(w.block_list.item(i))
+        pt = r.center()
+        QTest.mouseClick(w.block_list.viewport(), Qt.MouseButton.LeftButton, pos=pt)     # 진짜 클릭
+        b = w._rows()[i][0]
+        if w._block() is not b:
+            errs.append(f"안 골라짐: {b.kind}")
+        seen.add(b.kind)
+        if b is ae:
+            (w.clear_measurement if ae.params["ae"] else w.load_measurement)()
+        if n[0] % 25 == 0:
+            w.tabs.setCurrentIndex(1 - w.tabs.currentIndex())
+            w.tabs.setCurrentIndex(0)
+    tm = QTimer()
+    tm.timeout.connect(step)
+    tm.start(5)
+    QTimer.singleShot(12000, app.quit)
+    was = app.quitOnLastWindowClosed()
+    app.setQuitOnLastWindowClosed(False)
+    try:
+        app.exec()
+    finally:
+        tm.stop()
+        sys.excepthook = old_hook
+        app.setQuitOnLastWindowClosed(was)
+    assert not errs, errs[:5]
+    assert n[0] > 100 and seen == set(chains.KIND_NAMES), (n, set(chains.KIND_NAMES) - seen)
+    print("    고르기", n[0], "번")
+    w.tray.shutdown()
+
+
+def test_oratory_follows_rig():
+    """oratory1990(GRAS) 측정을 고르면 장비 · 타겟이 GRAS Harman 으로, 장비 모르는 측정 · 지우기면 쓰던 장비로."""
+    from app.core import squig
+    from app.ui import tab_device as td
+    w = pw.ProcessorWindow()
+    _sync(w)
+    w.setup = chains.Setup()
+    w._fill_chains(select=0)
+    dt = w.autoeq().device_tab
+    st = dt.state
+    f = _curve_file("O.txt", 3000)
+    rigs = []
+    dt.ask_target = lambda *a: None
+    phone = [None]
+    dt.open_squig = lambda p, rig, kind, mode: (rigs.append(rig), ([f], phone[0]))[1]
+    ora = {k: squig.SquigPhone(db, "", "X 1", f"{k}/X 1") for k, db in squig.ORATORY_DBS.items()}
+    other = squig.SquigPhone(squig.SquigDB("s", "u", "Headphones", "/", "https://x/"), "B", "N", "N")
+    phone[0] = ora["over-ear"]
+    b = w.add_block("profile")
+    assert (st.rig, st.kind, st.target.name) == ("GRAS", "HP", "harman oe 2018") and st.device_fit
+    assert "oratory1990 (AutoEq)" in st.measurement_source and "Squiglink" not in st.measurement_source
+    assert "harman oe 2018" in b.params["ae"]["graph"]["label"]
+    phone[0] = ora["in-ear"]
+    w.load_measurement()
+    assert (st.rig, st.kind, st.target.name) == ("GRAS", "IEM", "harman ie 2019v2")
+    phone[0] = other                                     # 장비 표시 없음 → 원래 쓰던 5128
+    w.load_measurement()
+    assert (st.rig, st.kind) == ("5128", "HP") and st.target.is_df and rigs == ["5128"] * 3
+    phone[0] = ora["over-ear"]
+    w.load_measurement()
+    assert st.rig == "GRAS"
+    w.clear_measurement()
+    assert st.rig == "5128" and st.measurement is None
+    # 저장했다 다시 열어도 (자동으로 바뀐 걸 잊은 뒤에도) 쓰던 장비로
+    w.load_measurement()
+    dt._rig_before = None
+    assert st.rig == "GRAS" and dt._own_rig() == "5128"
+    st.select_rig("711")                                 # 직접 고른 장비는 그대로
+    assert dt._own_rig() == "711"
+    # 실제 타겟 창: 장비를 바꾸면 타겟도
+    from PySide6.QtWidgets import QDialog, QComboBox
+    st.select_rig("GRAS", "HP")
+    old, seen = QDialog.exec, []
+
+    def fake_exec(d):
+        kc, tc, rc = d.findChildren(QComboBox)[:3]
+        seen.extend([rc.currentText(), tc.currentText()])
+        rc.setCurrentText("5128")
+        seen.append(tc.currentText())
+        return 1
+    QDialog.exec = fake_exec
+    try:
+        kind, spec = td.ask_target_dialog(w, st, "HP", st.target)
+    finally:
+        QDialog.exec = old
+    assert seen == ["GRAS", "harman oe 2018  (기본)", "5128 DF  (기본)"] and (spec.rig, spec.kind) == ("5128", "HP"), seen
+
+
+def test_empty_editor_reused():
+    """표를 비웠다 채웠다 해도 안내 글이 살아 있음 (측정 지우기 → 블록 고르기에서 'already deleted' 오류)."""
+    from PySide6.QtCore import QEvent
+    for ed, kind, key, item in ((PeqEditor(), "peq", "filters", chains.new_filter()),
+                                (BasicEditor(), "basic", "items", {"type": "preamp", "on": True, "db": -3.0})):
+        for rows in ([], [item], [], [], [item], []):
+            ed.load(chains.Block.new(kind, **{key: [dict(r) for r in rows]}), ["L", "R"])
+            app.sendPostedEvents(None, QEvent.Type.DeferredDelete)      # 실제 이벤트 루프처럼 미뤄 둔 삭제까지
+            assert ed.empty_lb.isVisibleTo(ed) == (not rows)
+        ed.deleteLater()
+
+
+def test_gc_on_main_thread():
+    """시그널이 이어진 일반 객체는 화면 스레드에서만 치워짐 (백그라운드에서 치우면 PySide 가 죽음)."""
+    import gc
+    import threading
+    import time
+    import weakref
+    from PySide6.QtWidgets import QPushButton
+    from app.ui import main_gc
+    old, main_gc._timer = main_gc._timer, None
+    tm = main_gc.install(app)
+    try:
+        assert not gc.isenabled() and main_gc.install(app) is tm
+        tm.setInterval(10)
+        btn, where = QPushButton(), []
+
+        class R:
+            def __init__(self):
+                self.me = self
+
+            def f(self, *_):
+                pass
+        n = gc.get_threshold()[0] + 50                     # 청소 기준을 넘게
+        for _ in range(n):
+            r = R()
+            btn.clicked.connect(r.f)
+            weakref.finalize(r, lambda: where.append(threading.current_thread())).atexit = False
+        del r
+        th = threading.Thread(target=lambda: [[[i] for i in range(5000)] for _ in range(200)], daemon=True)
+        th.start()
+        end = time.time() + 10
+        while (len(where) < n or th.is_alive()) and time.time() < end:
+            app.processEvents()
+        assert len(where) == n and set(where) == {threading.main_thread()}, (len(where), set(where))
+    finally:
+        tm.stop()
+        tm.deleteLater()
+        main_gc._timer = old
+        gc.enable()
+
+
+def test_graph_points():
+    """그래프에서 점 끌기: 주파수 · 게인, 휠 = Q, 두 번 누르기 = 추가, 오른쪽 = 끄기. 끌기 한 번 = 되돌리기 한 칸."""
+    from PySide6.QtCore import Qt, QPointF
+    from PySide6.QtTest import QTest
+    w = pw.ProcessorWindow()
+    _sync(w)
+    w.info = engine_ctl.EngineInfo(True, "C:\\x", str(TMP / "pts" / "config" / "config.txt"), 1)
+    w.setup = chains.Setup()
+    w._fill_chains(select=0)
+    w.apply(quiet=True)
+    w._history = w._history[-1:]
+    vb = w.plot.plotItem.vb
+    w.add_block("text", text="# x")
+    app.processEvents()
+    assert vb.editor is None and "edit" not in w.plot._curves
+    b = w.add_block("peq", filters=[chains.new_filter(fc=1000.0, gain=3.0), chains.new_filter(type="HP", fc=30.0)])
+    w.update_graph()
+    assert vb.editor is w.points and w.points.points_xy()[0] == (3.0, 3.0) and w.points.points_xy()[1][1] == 0.0
+    assert "edit" in w.plot._curves and len(w.plot._curves["pts"].xData) == 2
+    n = len(w._history)
+    w.points.on_drag(0, 2000.4, 5.02)
+    assert b.params["filters"][0]["fc"] == 2000.0 and b.params["filters"][0]["gain"] == 5.0
+    assert w.ed_peq.row_w[0]["fc"].value() == 2000.0 and w.points.dragging
+    w.points._send_live()
+    assert len(w._history) == n and "Fc 2000 Hz Gain 5" in (TMP / "pts" / "config" / "chains.txt").read_text("utf-8"), "끄는 중에도 들림"
+    w.points.on_drag(0, 2500, 6, True)
+    assert not w.points.dragging and len(w._history) == n + 1 and b.params["filters"][0]["gain"] == 6.0
+    w.points.on_drag(1, 60, 9, True)
+    assert b.params["filters"][1]["fc"] == 60.0 and b.params["filters"][1]["gain"] == 0.0, "로우컷은 좌우로만"
+    w.points.on_wheel(0, 2)
+    assert b.params["filters"][0]["q"] == 1.25
+    w.points.on_add_at(400, -2.04)
+    assert b.params["filters"][2]["fc"] == 400.0 and b.params["filters"][2]["gain"] == -2.0 and len(w.ed_peq.row_w) == 3
+    # 실제 마우스로 끌기
+    w.resize(1400, 860)
+    w.show()
+    app.processEvents()
+    pos = lambda i: w.plot.mapFromScene(vb.mapViewToScene(QPointF(*w.points.points_xy()[i])))
+    p0 = pos(0)
+    vp = w.plot.viewport()
+    QTest.mousePress(vp, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p0)
+    for d in (4, 12, 20, 30):
+        QTest.mouseMove(vp, p0 + type(p0)(d, d), 5)
+        app.processEvents()
+    QTest.mouseRelease(vp, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p0 + type(p0)(30, 30))
+    app.processEvents()
+    f = b.params["filters"][0]
+    assert f["fc"] > 2500 and f["gain"] < 6.0, f
+    w.undo()
+    assert len(w._chain().blocks) == 2
+    w.tray.shutdown()
+
+
+def test_row_remove():
+    """줄의 ✕ = 그 블록만 바로 삭제 · 고른 것은 그대로 · 안이 찬 그룹은 물어봄 · 설정 칸의 ✕ 는 가져온 프리셋만."""
+    from PySide6.QtWidgets import QToolButton
+    w = pw.ProcessorWindow()
+    _sync(w)
+    w.setup = chains.Setup()
+    top = w.setup.main_chain().blocks
+    a, b, c, x, y = (chains.Block.new("text", text=f"# {n}") for n in "abcxy")
+    g = chains.Block.new("group", name="그룹1")
+    g.children += [x, y]
+    top += [a, g, b, c]
+    w._fill_chains(select=0)
+    w.show()
+    app.processEvents()
+    row = lambda k: w.block_list.itemWidget(w.block_list.item(w._row_of(k)))
+    assert row(a).remove.x() > row(a).pencil.x()
+    w.block_list.setCurrentRow(w._row_of(b))
+    row(a).remove.click()
+    assert top == [g, b, c] and w._block() is b, "고른 블록은 그대로"
+    row(b).remove.click()
+    assert top == [g, c] and w._block() is c
+    w.block_list.setCurrentRow(w._row_of(g))
+    marks = lambda: [t for t in w.editors["group"].findChildren(QToolButton) if t.text() == "✕" and not t.isHidden()]
+    assert not marks(), "그룹 설정 안에는 ✕ 없음"
+    row(x).remove.click()
+    assert g.children == [y] and w._block() is g
+    old, asked = pw.QMessageBox.question, []
+    try:
+        pw.QMessageBox.question = lambda *a, **k: (asked.append(a[2]), pw.QMessageBox.StandardButton.No)[1]
+        row(g).remove.click()
+        assert asked and top == [g, c]
+        pw.QMessageBox.question = lambda *a, **k: pw.QMessageBox.StandardButton.Yes
+        row(g).remove.click()
+        assert top == [c] and w._block() is c
+    finally:
+        pw.QMessageBox.question = old
+    row(c).remove.click()
+    assert top == [] and w._block() is None
+    w.tray.shutdown()
+
+
+def test_loudness_block_and_dither():
+    """라우드니스 보정: 지금 볼륨을 기준으로 넣음 · '지금 볼륨으로' · 설정 창의 디더."""
+    import numpy as np
+    from app.ui import block_editors as be
+    vol, old = [-12.3], be.LoudnessEditor.read_volume
+    be.LoudnessEditor.read_volume = staticmethod(lambda device: vol[0])
+    try:
+        w = pw.ProcessorWindow()
+        _sync(w)
+        w.setup = chains.Setup()
+        w._fill_chains(select=0)
+        w.show()
+        assert "loudness" not in sum(w.MENU_GROUPS, ()) and w.tabs.tabText(w._dsp_tab) == "DSP"
+        w.show_dsp()
+        d = w.dsp
+        assert not d.loudness.isEnabled() and not d.checks["loudness"].isChecked()
+        d.checks["loudness"].click()
+        b = chains.dsp_block(w._chain(), "loudness")
+        ed = d.loudness
+        assert b.params["ref_db"] == -12.3 and b.params["phon"] == 75 and "보정 없음" in ed.now_lb.text() and ed.isEnabled()
+        vol[0] = -30.0
+        ed.refresh_now()
+        assert "18 dB 작아서" in ed.now_lb.text()
+        ed.btn_now.click()
+        assert b.params["ref_db"] == -30.0
+        ed.knob.dial.setValue(40)
+        assert b.params["amount"] == 40 and b.label() == "라우드니스 보정 · 40%"
+        # 소음계로 맞추기: 재는 동안 꺼짐 · 되돌리기에 안 남음 · 잰 값이 들어감 · 취소하면 그대로
+        from app.ui import loudness_dialog as ld
+        seen, exec_ = [], ld.LoudnessCalDialog.exec
+
+        def fake(dlg, spl):
+            seen.append((b.enabled, w._measuring))
+            w._save_timer.stop()
+            w._remember()
+            dlg.spl.setValue(spl)
+            dlg.take() if spl else dlg.reject()
+            return dlg.result()
+        w._remember()
+        n_hist = len(w._history)
+        try:
+            ld.LoudnessCalDialog.exec = lambda s: fake(s, 70)
+            ed.btn_cal.click()
+            assert seen == [(False, True)] and b.enabled and not w._measuring and len(w._history) == n_hist
+            assert (b.params["ref_db"], b.params["phon"]) == (-30.0, 70.0) and ed.phon.value() == 70
+            ld.LoudnessCalDialog.exec = lambda s: fake(s, 0)
+            ed.btn_cal.click()
+            assert b.enabled and (b.params["ref_db"], b.params["phon"]) == (-30.0, 70.0)
+        finally:
+            ld.LoudnessCalDialog.exec = exec_
+        assert ld.reference_from(-20, 75) == (-20, 75) and ld.reference_from(-20, 45) == (-15, 50)
+        x = ld.pink_noise(48000, 2.0)
+        assert x.shape == (96000, 2) and abs(20 * np.log10(np.sqrt(np.mean(x ** 2))) - ld.NOISE_RMS_DB) < 0.2
+        vol[0] = None
+        ed.refresh_now()
+        assert not ed.btn_now.isEnabled() and not ed.btn_cal.isEnabled()
+        # 켜고 끄기 · 리버브 · 두 번 걸림 알림 · 그룹 안에 있던 것을 밖으로 끌면 DSP 탭으로
+        d.checks["reverb"].click()
+        assert [x.kind for x in w._chain().blocks] == ["reverb", "loudness"] and "크로스피드가 꺼져" in d.reverb.warn_lb.text()
+        d.checks["crossfeed"].click()
+        assert [x.kind for x in w._chain().blocks] == [k for k in chains.DSP_KINDS if k != "vital"] and not d.reverb.warn_lb.text()
+        assert w.block_list.count() == 0 and w._chain_title(w._chain()).endswith("DSP 3")
+        pq = w.add_block("peq")
+        assert w._chain().blocks[0] is pq and w.block_list.count() == 1 and w._move_target(pq, 1) is None
+        d.checks["loudness"].click()
+        assert not b.enabled and w._chain_title(w._chain()).endswith("블록 1  ·  DSP 2")
+        g = w.add_block("group")
+        g.children.append(chains.Block.new("loudness"))
+        w._fill_blocks(select=w._row_of(g))
+        assert w.editors["group"].findChildren(be.LoudnessEditor), "그룹 설정 안에서도 바로 고침"
+        d.checks["loudness"].click()
+        assert "두 번" in d.warns["loudness"].text()
+        w._chain().blocks.remove(b)
+        w._fill_blocks()
+        w.tabs.setCurrentIndex(0)
+        inner = g.children[0]
+        w.drop_block(inner, None, 99)
+        assert chains.dsp_block(w._chain(), "loudness") is inner and w._chain().blocks[-1] is inner
+        assert w.tabs.currentIndex() == w._dsp_tab
+        p = sdlg.EnginePanel(w)
+        assert p.dither_cb.currentData() == 0 and not p.chk_dither_hp.isEnabled()
+        p.dither_cb.setCurrentIndex(p.dither_cb.findData(16))
+        p.dither_cb.activated.emit(p.dither_cb.currentIndex())
+        p.chk_dither_hp.setChecked(True)
+        assert (w.setup.dither, w.setup.dither_hp) == (16, True)
+        assert sdlg.EnginePanel(w).dither_cb.currentData() == 16
+        w.tray.shutdown()
+    finally:
+        be.LoudnessEditor.read_volume = staticmethod(old)
+
+
+def test_asio_device():
+    """ASIO 드라이버: 장치 메뉴에 따로 · 연결하면 asio-attach 와 체인 · 해제."""
+    from PySide6.QtWidgets import QMenu
+    was = (FAKE.installed, set(FAKE.attached))
+    FAKE.asio = [engine_ctl.Device("{66CB9278-7132-426F-86FF-D4EBDEB9FA32}", "USB DAC ASIO", "ASIO", kind="asio")]
+    try:
+        FAKE.installed = False
+        w = pw.ProcessorWindow()
+        _sync(w)
+        FAKE.installed = True
+        w.refresh()
+        m = QMenu()
+        w._device_menu(m)
+        act = next(a for a in m.actions() if a.text().startswith("ASIO · USB DAC ASIO"))
+        assert any(a.isSeparator() and "ASIO" in a.text() for a in m.actions())
+        n = len(FAKE.calls)
+        act.trigger()
+        assert FAKE.calls[n] == ["asio-attach", FAKE.asio[0].id]
+        assert any("USB DAC ASIO (DDALKKAK EQ)" in str(x) for x in LOG[-3:])
+        assert w._chain().device == FAKE.asio[0].id and w._chain().name == "ASIO · USB DAC ASIO"
+        b = w.add_block("peq")
+        assert f"Device: {FAKE.asio[0].id}" in chains_txt() and b in w._chain().blocks
+        assert "고르고 재생" in w._dev_state[FAKE.asio[0].id.lower()][1]
+        w.disconnect_device(w._device(FAKE.asio[0].id))
+        assert FAKE.calls[-1] == ["asio-detach", FAKE.asio[0].id]
+        w.remove_chain()
+        w._fill_chains(select=0)
+        w.tray.shutdown()
+    finally:
+        FAKE.asio = []
+        FAKE.installed, FAKE.attached = was
+
+
+def test_level_meter():
+    """왼쪽 띠 L/R 미터: 출력 (누르면 입력) · 0 dB 넘으면 클리핑 표시 (누르면 지움) · 소리 없으면 비움."""
+    w = pw.ProcessorWindow()
+    m = w.meter
+    m.set_levels([0.5, 0.5], [0.25, 2.0], ["L", "R"], 1.0)
+    assert m.active and m.levels == [0.25, 2.0] and m.clipped, "출력 R 이 0 dB 넘음"
+    m.mousePressEvent(None)
+    assert not m.clipped and not m.show_input, "먼저 클리핑 표시만 지움"
+    m.mousePressEvent(None)
+    assert m.show_input
+    m.set_levels([0.5, 0.4], [0.25, 0.2], ["L", "R"], 2.0)
+    assert m.levels == [0.5, 0.4]
+    w._tick_meter()
+    assert w.meter_lb.text() == "입력" and not m.active, "엔진 미터가 없으면 비움"
+    m.grab()
+    w.tray.shutdown()
+
+
+def test_engine_update_via_update_button():
+    """앱 업데이트 뒤 설치된 엔진이 예전 것이면: 따로 버튼 없이 위 '업데이트' 버튼이 '⬆ 엔진 업데이트' — 누르면 설치 + 오디오 다시 시작."""
+    w = pw.ProcessorWindow()
+    w.info = engine_ctl.EngineInfo(True, "C:\\x", str(CFG), 1)
+    ENGINE_OLD[0] = True
+    try:
+        w._engine_old = None
+        w.updater.show_state()
+        assert w.btn_update.text() == "⬆ 엔진 업데이트"
+        w._tick_meter()
+        assert "업데이트" in w.meter_lb.text()
+        n = len(FAKE.calls)
+        FAKE.installed = True
+        LOG.clear()
+        w.btn_update.click()
+        assert any(k == "q" and "엔진" in a[0] for k, a in LOG), LOG
+        assert len(FAKE.calls) == n + 1 and FAKE.calls[-1][0] == "install" and FAKE.calls[-1][-1] == "restart-audio"
+        ENGINE_OLD[0] = False
+        w._engine_old = None
+        w.updater.show_state()
+        assert w.btn_update.text() != "⬆ 엔진 업데이트"
+        assert not hasattr(sdlg.EnginePanel(w), "btn_update"), "설정 창엔 따로 버튼 없음"
+    finally:
+        ENGINE_OLD[0] = False
+        w.tray.shutdown()
+
+
+def test_calibration_window_is_lazy():
+    """개인화 창은 처음 열 때 만듦. 그 전에는 profile.txt 를 덮어쓰지 않고, 그래프는 그 파일로."""
+    import numpy as np
+    w = pw.ProcessorWindow()
+    _sync(w)
+    assert w.cal is None
+    cfg = TMP / "lazy" / "config" / "config.txt"
+    w.info = engine_ctl.EngineInfo(True, "C:\\x", str(cfg), 1)
+    cfg.parent.mkdir(parents=True)
+    (cfg.parent / "profile.txt").write_text("Preamp: -7 dB\n", "utf-8")
+    w.setup = chains.Setup()
+    w.setup.main_chain().blocks.append(chains.Block.new("profile"))
+    w._fill_chains(select=0)
+    w.apply(quiet=True)
+    assert (cfg.parent / "profile.txt").read_text("utf-8") == "Preamp: -7 dB\n", "개인화 창을 안 열었으면 그대로"
+    w.update_graph()
+    assert np.allclose(w.plot._curves["eq"].yData, -7.0)
+    w.open_calibration()
+    assert w.cal is not None and w.cal.isVisible()
+    w.cal.hide()
+    w.tray.shutdown()
+
+
+def test_dark_theme():
+    from app.ui import theme, common
+    from app.core import ui_prefs
+    w = pw.ProcessorWindow()
+    sp = sdlg.EnginePanel(w)
+    lb = common.status_label(theme.GREEN)
+    sp.set_theme("dark")
+    assert theme.DARK_MODE and ui_prefs.get("theme") == "dark" and theme.PLOT_BG == theme.DARK["PLOT_BG"]
+    assert app.palette().window().color().name().upper() == theme.DARK["BG"].upper()
+    assert theme.DARK["GREEN"] in lb.styleSheet(), "색 글자도 바뀜"
+    assert w.plot.backgroundBrush().color().name().upper() == theme.DARK["PLOT_BG"].upper()
+    sp.set_theme("light")
+    assert not theme.DARK_MODE and theme.LIGHT["GREEN"] in lb.styleSheet()
+    sp.set_theme("system")
+    assert ui_prefs.get("theme") == "system"
+    w.tray.shutdown()
+
+
+def test_room_dialog():
+    from app.core import speaker
+    from app.ui.room_dialog import RoomDialog
+    from tests import roomsim
+    folder = TMP / "room"
+    d = RoomDialog(chains.default_params("room"), folder)
+    assert "아직" in d.meas_lb.text() and not d.btn_clear.isEnabled()
+    (folder / speaker.SPEAKER_DIR).mkdir(parents=True)
+    roomsim.measurement(48000).save(folder / speaker.SPEAKER_DIR / speaker.MEAS_FILE)
+    d = RoomDialog({"correction": "art", "max_boost_db": 2.0}, folder)
+    assert "곳" in d.meas_lb.text() and d.btn_clear.isEnabled()
+    d.chk_phase.setChecked(False)
+    d._ok()
+    assert d.params["correction"] == "art" and d.params["max_boost_db"] == 2.0 and d.params["phase"] is False
+    d.clear_measurement()
+    assert not (folder / speaker.SPEAKER_DIR / speaker.MEAS_FILE).exists()
+
+
+def test_hotkey_dispatch():
+    w = pw.ProcessorWindow()
+    t = w.tray
+    calls = []
+    t.toggle_eq = lambda: calls.append("e")
+    t.cycle_profile = lambda: calls.append("p")
+    t._on_hotkey(0xD001)
+    t._on_hotkey(0xD003)
+    t._on_hotkey(0x1234)
+    assert calls == ["e", "p"]
+    failed = t.hotkeys.register()
+    assert len(t.hotkeys.registered) + len(failed) == 3
+    t.hotkeys.unregister()
+    assert not t.hotkeys.registered
+    t.shutdown()
+
+
+def test_autostart_command():
+    cmd = tray_mod.autostart_command()
+    assert cmd.endswith("--tray") and "main.py" in cmd
+
+
+def _fake_engine(root: Path) -> Path:
+    """Steam 처럼 생긴 가짜 월페이퍼 엔진 + 구독한 것들."""
+    import json
+    eng = root / "steamapps" / "common" / "wallpaper_engine"
+    ws = root / "steamapps" / "workshop" / "content" / "431960"
+    eng.mkdir(parents=True)
+    (eng / "wallpaper64.exe").write_bytes(b"")
+
+    def add(wid, d, *files, bom=False):
+        (ws / wid).mkdir(parents=True)
+        for f in files:
+            (ws / wid / f).write_bytes(b"x")
+        (ws / wid / "project.json").write_text(json.dumps(d), "utf-8-sig" if bom else "utf-8")
+    add("1", {"title": "나 씬", "type": "scene", "file": "scene.json", "preview": "preview.gif",
+              "general": {"supportsaudioprocessing": True}}, "preview.gif", bom=True)
+    add("2", {"title": "가 영상", "type": "Video", "file": "a.mp4"}, "a.mp4")
+    add("3", {"title": "웹", "type": "web", "file": "index.html", "general": {"supportsaudioprocessing": True}})
+    add("4", {"title": "없는 영상", "type": "video", "file": "none.mp4"})
+    add("5", {"title": "프로그램", "type": "application", "file": "x.exe"})
+    add("6", {"title": "프리셋", "dependency": "1", "preset": {}})
+    (ws / "7" / "shaders").mkdir(parents=True)
+    (ws / "8").mkdir()
+    (ws / "8" / "project.json").write_text("{깨짐", "utf-8")
+    return eng
+
+
+def test_wallpaper_library():
+    from app.core import wallpapers as wp, we_window as we
+    root = TMP / "steam"
+    eng = _fake_engine(root)
+    steam, wp.steam_dir = wp.steam_dir, lambda: None
+    try:
+        items = wp.scan_engine(eng)
+        assert [(w.title, w.kind, w.audio) for w in items] == [("가 영상", "video", False), ("나 씬", "scene", True),
+                                                             ("웹", "web", True), ("프리셋", "preset", False)]
+        assert items[0].file.endswith("a.mp4") and not items[0].needs_engine
+        assert items[1].file.endswith("project.json") and items[1].needs_engine and items[1].preview
+        assert [w.title for w in wp.search(items, audio=True, kind="web")] == ["웹"]
+        assert [w.title for w in wp.search(items, "나 씬")] == ["나 씬"]
+        assert wp.load_one(items[1].id) == items[1] and wp.load_one("없는 파일") is None
+        # 경로는 폴더 · exe · 따옴표 · Steam 폴더 어느 것을 줘도
+        for t in (f'"{eng}"', str(eng / "wallpaper64.exe"), str(root)):
+            assert wp.normalize_engine_dir(t) == eng
+        assert wp.normalize_engine_dir(str(TMP)) is None and wp.normalize_engine_dir("") is None
+        (root / "steamapps" / "libraryfolders.vdf").write_text('"0" { "path"  "D:\\\\Steam Lib" }', "utf-8")
+        assert wp.libraries(root)[1] == Path("D:\\Steam Lib")
+    finally:
+        wp.steam_dir = steam
+    # 월페이퍼 엔진에서 바꿔 둔 옵션 (경로의 / · 대소문자가 달라도)
+    import json
+    key = items[1].file.replace("\\", "/").upper().replace("PROJECT.JSON", "scene.pkg")
+    (eng / "config.json").write_text(json.dumps({"?x": 1, "사용자": {"wproperties": {
+        key: {"Monitor0": {}, "Monitor1": {"guide": False, "list": [1]}}}}}), "utf-8")
+    assert wp.saved_props(eng, items[1].file) == {"guide": False}
+    assert wp.saved_props(eng, items[2].file) == {} and wp.saved_props(None, items[1].file) == {}
+    cmd = we.open_command(eng / "wallpaper64.exe", items[1].file, 1, 2, 3, 4)
+    assert cmd[cmd.index("-playInWindow") + 1] == we.NAME and "-activate" not in cmd, "바탕화면이 아니라 우리 창에"
+    p = we.property_command(eng / "wallpaper64.exe", {"volume": 0})
+    assert 'RAW~({"volume": 0})~END' in p and f'-location "{we.NAME}"' in p, "소리는 우리 창 것만"
+
+
+def test_backdrop_math():
+    from app.ui import backdrop as bd
+    assert bd.source_size(1400, 860, 0) == (1400, 860)
+    sizes = [bd.source_size(1400, 860, i)[0] for i in range(4)]
+    assert sizes == sorted(sizes, reverse=True) and bd.source_size(1400, 860, 99) == bd.source_size(1400, 860, 3)
+    assert min(bd.source_size(60, 50, 3)) >= bd.MIN_SRC - 1
+    assert bd.source_size(1400, 860, 0, 0.5) == (700, 430) and bd.source_size(1400, 860, 0, 1.5) == (2100, 1290)
+    assert bd.source_size(1400, 860, 2, 1.5) == bd.source_size(1400, 860, 2), "흐리게면 크게 그릴 필요 없음"
+    assert bd.blur_taps(0) == [(0, 0, 255)]
+    for lv in (1, 2, 3):
+        taps = bd.blur_taps(lv)
+        assert taps[0] == (0, 0, 255) and all(a > 0 for *_, a in taps)
+        assert max(abs(x) for x, _y, _a in taps) <= bd.BLUR[lv][1]
+
+
+def _wait(ok, sec=8):
+    import time
+    end = time.time() + sec
+    while not ok() and time.time() < end:
+        app.processEvents()
+        time.sleep(0.01)
+    assert ok()
+
+
+def test_ai_settings():
+    """설정의 AI 칸: 키는 저장만 되고 화면에 다시 안 나옴, 모델 목록 · 연결 확인."""
+    from app.core import llm, lyrics_llm, ui_prefs
+    from app.ui.ai_settings import AiCard
+    real = llm.list_models, llm.test
+    try:
+        llm.list_models, llm.test = lambda pid: ["m1", "m2"], lambda: "안녕"
+        c = AiCard()
+        c.show()
+        assert c.pid() == "gemini" and not c.chk_tr.isChecked() and not c.chk_fix.isChecked() and not c.url_row.isVisible()
+        c.check()
+        assert "키" in c.err_lb.text()
+        c.key_ed.setText("sk-abc")
+        c.check()
+        assert c.key_ed.text() == "" and llm.key_of("gemini") == "sk-abc" and not lyrics_llm.available()
+        _wait(lambda: c.btn_test.isEnabled())
+        assert c.model_cb.count() == 2 and "고르고" in c.ok_lb.text() and llm.model_of("gemini") == ""
+        c.model_cb.hidePopup()
+        c.model_cb.setCurrentIndex(1)
+        c.check()
+        _wait(lambda: c.btn_test.isEnabled())
+        assert "연결됐어요" in c.ok_lb.text() and llm.name() == "Gemini · m2" and lyrics_llm.available()
+        c.provider_cb.setCurrentIndex(c.provider_cb.findData("ollama"))
+        c._pick()
+        assert c.url_row.isVisible() and not c.key_row.isVisible() and not lyrics_llm.available()
+        c.provider_cb.setCurrentIndex(c.provider_cb.findData("gemini"))
+        c._pick()
+        assert c.model_cb.currentText() == "m2" and lyrics_llm.available()
+        c._forget()
+        assert not llm.key_of("gemini") and not lyrics_llm.available()
+        c.close()
+    finally:
+        llm.list_models, llm.test = real
+        llm.set_key("gemini", "")
+        ui_prefs.put("ai", {})
+        llm.connect()
+
+
+def test_ai_eq():
+    """AI EQ: 제안 → 적용(따로 한 블록) → 더 바꾸기 → 비교 → 되돌리기 · 빼기, API 없이 복사 · 붙여넣기."""
+    from PySide6.QtGui import QGuiApplication
+    from app.core import ai_eq, llm, ui_prefs
+    from app.ui import ai_eq_dialog as ad
+    w = pw.ProcessorWindow()
+    applied = []
+    w.apply = lambda quiet=False: applied.append(w.setup.ai_ab) or w._remember() or True
+    w.show()
+    asked = []
+    real = llm.chat, llm.ready, llm.name
+
+    def chat(system, prompt, *a):
+        asked.append(prompt)
+        return ('{"summary": "보컬이 앞으로 나와요", "filters": [{"type": "PK", "fc": 3000, "gain": 2, "q": 1, "why": "목소리 자리"}'
+                + (', {"type": "PK", "fc": 7000, "gain": -2, "q": 2}' if len(asked) > 1 else "") + "]}")
+    try:
+        llm.ready = lambda: False
+        c = w._chain()
+        c.blocks.append(chains.Block.new("crossfeed"))
+        n = len(c.blocks)
+        d = ad.AiEqDialog(w)
+        d.show()
+        assert not d.btn_ask.isEnabled() and not d.btn_apply.isEnabled() and not d.btn_ab.isEnabled() and not d.btn_remove.isEnabled()
+        llm.chat, llm.ready, llm.name = chat, lambda: True, lambda: "시험"
+        d.refresh()
+        d.ask_ed.setText("보컬을 앞으로")
+        d.request()
+        assert not d.btn_ask.isEnabled()
+        _wait(lambda: d.proposal is not None)
+        assert len(c.blocks) == n and "목소리 자리" in d.rows_lb.text() and "보컬이" in d.sum_lb.text(), "적용 전에는 안 바뀜"
+        d.apply()
+        b = ad.find_block(c)
+        assert b.label().startswith("AI EQ") and len(c.blocks) == n + 1 and c.blocks[-1].kind == "crossfeed", "DSP 탭 것보다 앞에"
+        assert b.params["filters"][0]["fc"] == 3000 and b.params["ai"]["asked"] == ["보컬을 앞으로"] and w._block() is b
+        assert "목소리 자리" in d.rows_lb.text() and d.btn_ab.isEnabled() and not d.btn_apply.isEnabled()
+        # 이어서: 지금 필터와 앞선 부탁을 같이 보내고, 같은 블록을 바꿈
+        d.ask_ed.setText("치찰음 줄이기")
+        d.request()
+        _wait(lambda: d.proposal is not None)
+        assert "PK 3000 Hz, +2.0 dB" in asked[1] and "- 보컬을 앞으로" in asked[1] and asked[1].endswith("치찰음 줄이기")
+        d.apply()
+        assert ad.find_block(c) is b and len(b.params["filters"]) == 2 and b.params["ai"]["asked"] == ["보컬을 앞으로", "치찰음 줄이기"]
+        # 비교: 필터 대신 음량만
+        on = chains.build_text(w.setup, TMP)[0]
+        d.btn_ab.setChecked(True)
+        assert w.setup.ai_ab == b.id and applied[-1] == b.id
+        assert chains.Setup.from_json(w.setup.to_json()).ai_ab == b.id
+        w._remember()
+        assert not chains.Setup.from_json(w._history[-1][0]).ai_ab and w.setup.ai_ab == b.id, "비교 중이라는 것은 되돌리기에 안 남음"
+        off = chains.build_text(w.setup, TMP)[0]
+        assert "Fc 7000" in on and "Fc 7000" not in off and f"Preamp: {ai_eq.block_match_db(b.params):.2f} dB" in off
+        d.close()
+        app.processEvents()
+        assert w.setup.ai_ab == "" and applied[-1] == "", "닫으면 원래대로"
+        # API 없이
+        llm.ready = lambda: False
+        d = ad.AiEqDialog(w)
+        d.ask_ed.setText("따뜻하게")
+        d.copy()
+        t = QGuiApplication.clipboard().text()
+        assert "JSON" in t and t.rstrip().endswith("따뜻하게") and "PK 7000 Hz" in t
+        p = ad.PasteDialog(d)
+        p.edit.setPlainText("몰라요")
+        p.take()
+        assert p.proposal is None and p.err_lb.text()
+        p.edit.setPlainText("여기요: Filter 1: ON LSC Fc 120 Hz Gain 2 dB Q 0.7")
+        p.take()
+        d._take(p.proposal, d._sent)
+        d.refresh()
+        d.grab()
+        assert d.btn_apply.isEnabled() and d._asked[-1] == "따뜻하게"
+        d.apply()
+        assert [f["type"] for f in b.params["filters"]] == ["LSC"]
+        w.apply()                                            # (잠시 뒤 저장하는 타이머 대신)
+        d.remove()
+        w.apply()
+        assert ad.find_block(c) is None and len(c.blocks) == n and not d.btn_remove.isEnabled()
+        w.undo()
+        assert ad.find_block(w._chain()) is not None
+        # EQ 로 못 하는 부탁이면 지금 것은 그대로
+        d._take(ai_eq.Proposal(summary="EQ 로는 안 돼요"), "공간감")
+        assert d.proposal is None and "안 돼요" in d.err_lb.text()
+        d.close()
+    finally:
+        llm.chat, llm.ready, llm.name = real
+        ui_prefs.put("ai", {})
+        w.hide()
+        w.tray.shutdown()
+
+
+def test_lyrics_page():
+    """가사 탭: 곡 → 가사 → 줄 따라가기 · 싱크 · 이전/재생/다음 · 키네틱 타이포그래피와 월페이퍼는 번갈아."""
+    import time
+    from app.core import lyrics as ly, now_playing as np_
+    from app.core.lyrics_sources import Line
+    from app.ui import lyrics_page as lp, lyrics_stage as ls
+    lines = [Line(10, "첫 번째 줄", ["발음", "번역"]), Line(14, "두 번째 줄 입니다", ["번역만"]), Line(18, ""), Line(40, "夜に駆ける 마지막 줄")]
+
+    class FakeWatcher(np_.Watcher):
+        def start(self):
+            self._stop = True
+
+        def stop(self, wait=0.0):
+            self._stop = None
+
+    class FakeFinder(ly.Finder):
+        found = True
+
+        def resolve(self, track, force=False, alive=None):
+            r = self.store.get(track) or ly.Result(self.found, lines if self.found else [], "alsong", track.title, track.artist, reason="none")
+            if r.ok:
+                self.store.put(track, r)
+            return r
+    real, lp.now_playing.Watcher, rf, lp.ly.Finder = np_.Watcher, FakeWatcher, ly.Finder, FakeFinder
+    try:
+        w = pw.ProcessorWindow()
+        p = w.lyrics
+        w.show()
+        assert not p.watcher.running, "다른 탭에서는 곡을 안 봄"
+        w.tabs.setCurrentIndex(w._lyrics_tab)
+        assert p.watcher.running and "음악을 틀면" in p.view.message
+
+        def state(pos, title="곡", playing=False):
+            p.watcher.state = np_.State("Spotify.exe", title, "가수", "", playing, pos, time.monotonic(), 60, 1.0, True, False, True, True)
+
+        def wait(ok):
+            end = time.time() + 5
+            while not ok() and time.time() < end:
+                app.processEvents()
+                time.sleep(0.01)
+            assert ok()
+        state(11)
+        wait(lambda: p.result is not None)
+        assert p.title_lb._full == "곡" and "알송" in p.sub_lb._full and p.track.duration == 60
+        v = p.view
+        assert [r.text for r in v.rows] == ["", "첫 번째 줄", "두 번째 줄 입니다", "", "夜に駆ける 마지막 줄"] and v.index == 1
+        assert v.rows[1].subs == ["번역"] and v._fonts()[0].pixelSize() < v._px(), "발음 줄은 기본으로 꺼짐 · 번역이 붙으면 원문은 작게"
+        p.act_pron.setChecked(True)
+        assert v.rows[1].subs == ["발음", "번역"]
+        p.act_pron.setChecked(False)
+        assert v.rows[1].subs == ["번역"] and v.rows[2].subs == ["번역만"]
+        p.act_trans.setChecked(False)
+        assert v.rows[2].subs == []
+        # 이전 · 재생/정지 · 다음: 앱이 막은 것은 흐리게
+        assert [p.keys[k].isEnabled() for k in ("prev", "toggle", "next")] == [False, True, True] and not p.keys["toggle"].playing
+        p.keys["next"].click()
+        assert p.watcher._todo == "next"
+        p.bar.grab()
+        # 싱크 보정은 곡마다 기억
+        p.nudge(3.5)
+        v.tick()
+        assert v.index == 2 and p.offset_lb.text() == "+3.5초" and p.finder.store.get(p.track).offset == 3.5
+        v.can_seek = True
+        v.seek.emit(40.0)
+        assert p.watcher._seek == 36.5
+        v.grab()
+        # 재생바: 놓을 때 한 번 옮기고, 앱이 따라올 때까지 그 자리. 싱크 단축키
+        from PySide6.QtCore import QPoint
+        from PySide6.QtTest import QTest
+        sb, left = p.seek_bar, Qt.MouseButton.LeftButton
+        p.watcher._seek = None
+        p.poll()
+        assert 10.9 < sb.pos < 12 and sb.duration == 60 and sb.can_seek and lp.clock_text(3725) == "1:02:05"
+        r = sb._track()
+        QTest.mousePress(sb, left, pos=QPoint(int(r.x()) + 5, 10))
+        QTest.mouseMove(sb, QPoint(int(r.center().x()), 10))
+        sb.grab()
+        p.poll()
+        assert p.watcher._seek is None and abs(sb._drag - 30) < 1
+        QTest.mouseRelease(sb, left, pos=QPoint(int(r.center().x()), 10))
+        p.poll()
+        assert abs(p.watcher._seek - 30) < 1 and abs(sb.pos - 30) < 1
+        state(30.5)
+        p.poll()
+        assert sb.pos == 30.5 and sb._held is None
+        sb.set_state(5, 0, True)
+        assert not sb.can_seek
+        sb.grab()
+        assert p.btn_early.toolTip() == "0.5초 일찍 - 페이지업" and p.btn_late.toolTip() == "0.5초 늦게 - 페이지다운"
+        for x in app.topLevelWidgets():                           # 앞 시험이 남긴 창이 앞에 있으면 단축키가 안 옴
+            if x is not w and x.isVisible():
+                x.hide()
+        w.activateWindow()
+        assert QTest.qWaitForWindowActive(w, 2000), app.activeWindow()
+        QTest.keyClick(w, Qt.Key.Key_PageUp)
+        assert p.offset == 4.0
+        QTest.keyClick(w, Qt.Key.Key_PageDown)
+        assert p.offset == 3.5
+        state(11)
+        # AI 번역 버튼: 가사에 든 번역 대신 보이고 싱크는 그대로, 안 되면 원문 그대로
+        from app.core import lyrics_llm
+        p.act_trans.setChecked(True)
+        lyrics_llm.connect(lambda *a: "[0] 새 번역 하나\n[1] 새 번역 둘\n[3] 밤을 달리다")
+        p._show_tr()
+        assert p.btn_tr.text() == "번역" and (p.btn_tr.isEnabled() or "한국어" in p.btn_tr.toolTip())
+        if not p.btn_tr.isEnabled():                         # 시험 가사는 한국어라 일본어인 셈 침
+            det, lyrics_llm.detect_lang = lyrics_llm.detect_lang, lambda x: "ja"
+        else:
+            det = lyrics_llm.detect_lang
+        try:
+            p._show_tr()
+            p.btn_tr.click()
+            wait(lambda: any(x.tr for x in p.result.lines))
+            p.poll()
+            assert v.rows[-1].subs == ["밤을 달리다"] and p.btn_tr.text() == "다시 번역"
+            assert p.offset_lb.text() == "+3.5초" and p.finder.store.get(p.track).offset == 3.5 and p.finder.store.get(p.track).lines[3].tr
+
+            def broken(*a):
+                raise ValueError("한도 초과")
+            lyrics_llm.connect(broken)
+            p.btn_tr.click()
+            wait(lambda: not p.finder.translating(p.track) and not p.finder._tr_out)
+            assert p.result.lines[3].tr == "밤을 달리다"
+        finally:
+            lyrics_llm.detect_lang = det
+            lyrics_llm.connect(None)
+        # 키네틱 타이포그래피: 모든 줄이 화면 안에 자리 잡음
+        p.chk_art.setChecked(True)
+        assert p.stack.currentWidget() is p.stage and lp.prefs()["art"]
+        st = p.stage
+        for pos in (0, 6.6, 7, 10.6, 13, 14.6, 25, 37, 50):
+            state(pos)
+            p.clock()
+            st.grab()
+        for lay in ls.LAYOUTS:
+            for text in ("가", "두 번째 줄 입니다", "夜に駆ける", "a very long english lyric line that keeps going on and on until it wraps", "สวัสดี ครับ"):
+                g, boxes = ls.place(text, lay, 1000, 600, __import__("random").Random(1), ("heavy", "serif", "round"))
+                assert all(0 <= b.first < len(g) for b in boxes)
+                assert g and all(abs(x.x) <= 500 and abs(x.y) <= 300 for x in g), (lay, text)
+        assert "".join(ls.graphemes("가👨‍👩‍👧é")) == "가👨‍👩‍👧é" and len(ls.graphemes("가👨‍👩‍👧é")) == 3
+        # 가사가 없는 곡: 소리가 나면 스펙트럼 (찾는 중 · 예전 엔진이면 곡명 그대로), 다시 가사가 나오면 꺼짐
+        from app.ui import lyrics_spectrum as sp, lyrics_motion as lm_
+        assert set(sp.THEMES) == set(lm_.NAMES) and {x for v in sp.THEMES.values() for x in v} == set(sp.STYLES)
+        sx = ls.LyricsStage(lambda: 0.0)
+        sx.resize(900, 500)
+        sx.set_song("연주곡", "가수", st.pal)
+        sx.waiting = True
+        sx.set_lines([], True, True, 0, "찾는 중")
+        loud = [0.1 * 0.9 ** i for i in range(48)]
+        sx.spec.push(loud)
+        sx.tick()
+        assert not sx.spec_on
+        sx.waiting = False
+        sx.set_lines([], True, True, 0, "못 찾았어요")
+        sx.spec.push(None)
+        sx.advance(0.02)
+        assert not sx.spec_on and sx.scenes_at(0.0), "소리 정보가 없으면 곡명"
+        for name in lm_.NAMES:
+            sx.set_theme(name)
+            for _ in range(130):                             # 43초: 모양 셋이 모두 나옴
+                sx.spec.push(loud)
+                sx.advance(0.33)
+                if sx._spec_t % sp.PERIOD_S < 1.0:
+                    sx.grab()
+            sx.grab()
+        assert sx.spec_on and max(sx.spec.v) > 0.9 and all(0 <= x <= 1 for x in sx.spec.v + sx.spec.cap)
+        quiet = sp.Spectrum()
+        for _ in range(400):
+            quiet.push([x * 0.02 for x in loud])
+        assert max(quiet.want) > 0.85, "볼륨이 작아도 채움"
+        sx.spec.push(None)
+        for _ in range(300):
+            sx.advance(0.02)
+        t0 = sx._spec_t
+        sx.advance(0.02)
+        assert sx.spec_on and sx._spec_t == t0 and not any(sx.spec.v), "멈추면 가만히"
+        sx.set_lines(list(p.result.lines), True, True, 60, "")
+        assert not sx.spec_on
+        sx.deleteLater()
+        # 테마: 모두 그려지고, 글자가 잘 보이고, 같은 시각은 같은 그림. 곡마다 저장
+        from app.ui import lyrics_motion as lm
+        from app.ui.lyrics_view import Palette
+        from PySide6.QtGui import QColor
+        gray, red = Palette(QColor(30, 30, 30), QColor(236, 236, 242), QColor(150, 156, 172), 0.0, 0.3), st.pal
+        for name in lm.NAMES:
+            for pal in (gray, red):
+                look = lm.make_look(name, pal, 7)
+                assert all(lm.contrast(x.ink, x.bg) >= 4.5 and lm.contrast(x.a, x.bg) >= 2.5 for x in look.schemes), name
+                assert set(look.motifs) <= set(lm.MOTIFS) and set(look.layouts) <= set(ls.LAYOUTS) and set(look.faces) <= set(lm.FACES)
+            p.set_theme(name)
+            assert st.look.name == name and p.finder.store.look(p.track)["theme"] == name
+            for pos in (6.7, 7.2, 10.6, 10.8, 13, 25, 37):
+                state(pos)
+                st.grab()
+                assert set(look.idles) <= {"float", "wave", "hop", "wobble", "shiver", "drift"}
+        # 효과마다: 나오는 중 · 서 있을 때 · 사라지는 중 모두 그려지고, 다 나온 뒤에는 글자가 제자리
+        fxs = {f for n in lm.NAMES for f in (lm.make_look(n, red, 7).enters + lm.make_look(n, red, 7).exits)}
+        assert {"shards", "dust", "turn", "streak", "shatter", "melt", "implode"} <= fxs
+        sc_ = ls.build_scene("너와 나 다시 만날 때까지", 1, 5, 0.0, 4.0, 900, 500, st.look)
+        from PySide6.QtGui import QImage, QPainter
+        im = QImage(900, 500, QImage.Format.Format_RGB32)
+        for f in fxs:
+            sc_.enter = sc_.exit = f
+            for at in (0.1, 0.6, 3.9, 4.1, 4.4):
+                q = QPainter(im)
+                st._paint_scene(q, sc_, st._scheme(0), at, 900.0, 500.0)
+                q.end()
+            m_ = [ls.motion(sc_, x, 3.9, 900, 500) for x in sc_.glyphs]
+            assert all(abs(v[0] - x.x) < 1 and abs(v[1] - x.y) < 1 and v[5] == 1 and v[7] is None for v, x in zip(m_, sc_.glyphs)), f
+        L_ = lambda *ts: [type(p.result.lines[0])(float(i), t) for i, t in enumerate(ts)]  # noqa: E731
+        assert ls.chorus(L_("가나다", "사랑해 너를", "라마바", "사랑해, 너를", "하하하")) == {1, 3} and not ls.chorus(L_("가나다", "가나다"))
+        st.clock = lambda: 14.3
+        a = st.grab().toImage()
+        st.clock = lambda: 41.0
+        st.grab()
+        st.clock = lambda: 14.3
+        assert st.grab().toImage() == a, "되감아도 같은 장면"
+        st.clock = p.clock
+        assert set(lyrics_llm.THEMES) == set(lm.NAMES)
+        assert len({lm.choose(red, 4.0, i) for i in range(40)}) >= 4 and lm.choose(gray, 1.5, 1) != "glitch", "곡마다 다르게"
+        keep = p.offset
+        p.set_theme("")
+        assert st.want == "" and p.finder.store.look(p.track) == {} and p.finder.store.get(p.track).offset == keep
+        # AI 가 고르기: 켜지 않으면 안 묻고, 잘못된 응답이면 그대로
+        lyrics_llm.connect(lambda *a: 'x {"theme": "night", "words": ["마지막", "없는말"]}')
+        p._auto_look()
+        assert not p.finder._look_busy
+        p.act_look.trigger()
+        wait(lambda: st.want == "night")
+        assert st.hot == ("마지막",) and p.finder.store.look(p.track)["ai"]
+        lyrics_llm.connect(lambda *a: "모르겠어요")
+        p.ask_look()
+        wait(lambda: not p._look_asked)
+        assert st.want == "night"
+        p._show_theme()
+        assert p.theme_acts["night"].isChecked()
+        lyrics_llm.connect(None)
+        # 월페이퍼와 번갈아
+        w.backdrop.here = False
+        w.wall_page.scope.setCurrentIndex(w.wall_page.scope.findData("all"))
+        w.wall_page.tab_changed()
+        assert not w.backdrop.here
+        p.chk_art.setChecked(False)
+        assert w.backdrop.here
+        p.chk_art.setChecked(True)
+        w.tabs.setCurrentIndex(0)
+        assert w.backdrop.here and not p.watcher.running, "다른 탭은 그대로"
+        w.tabs.setCurrentIndex(w._lyrics_tab)
+        p.chk_art.setChecked(False)
+        # 못 찾은 곡 · 곡이 없어짐
+        FakeFinder.found = False
+        state(0, "다른 곡")
+        wait(lambda: p.result is not None and p.track.title == "다른 곡")
+        assert "못 찾았어요" in v.message and not v.rows and not p.btn_early.isEnabled() and p.offset == 0
+        p.watcher.state = None
+        wait(lambda: p.track is None)
+        assert not p.btn_pick.isEnabled()
+        # 시계: 조금 어긋난 보고에는 뒤로 안 가고, 크게 다르면 바로
+        c = lp.SongClock()
+        s = np_.State("a", "b", "", "", True, 10, 100, 60)
+        assert c.position(s, 100) == 10
+        s2 = np_.State("a", "b", "", "", True, 10.9, 101, 60)
+        assert 10.75 < c.position(s2, 101) < 10.95 and c.position(np_.State("a", "b", "", "", True, 30, 101, 60), 101) == 30
+        w.lyrics.shutdown()
+        w.hide()
+    finally:
+        np_.Watcher, ly.Finder = real, rf
+
+
+def test_vital_dsp():
+    """DSP 탭의 Vital DSP: 노브 ↔ 블록, 알림 글, 원음과 비교."""
+    from app.core import vital
+    from app.ui.block_editors import VitalEditor as VE
+    for key in vital.PARAMS:
+        for v in range(vital.PARAMS[key][1], vital.PARAMS[key][2] + 1, 100 if key in VE.LOG else 1):
+            assert VE.value(key, VE.pos(key, v)) == v, (key, v)
+    assert VE._bass_text(0) == "0" and VE._bass_text(-30) == "Soft 30" and VE._bass_text(40) == "Tight 40"
+    w = pw.ProcessorWindow()
+    calls = []
+    w.apply = lambda quiet=False: calls.append(w.setup.vital_ab) or True
+    w.show()
+    w.show_dsp()
+    d = w.dsp
+    assert list(d.cards)[0] == "vital" and not d.btn_ab.isEnabled()
+    d.checks["vital"].click()
+    b = chains.dsp_block(w._chain(), "vital")
+    assert b.enabled and w._chain().blocks[-1] is b and d.btn_ab.isEnabled() and d.vital.isEnabled()
+    d.vital.knobs["bass"].dial.setValue(40)
+    d.vital.knobs["mid_hi"].dial.setValue(VE.pos("mid_hi", 6000))
+    assert b.params["bass"] == 40 and b.params["mid_hi"] == 6000 and "kHz" in d.vital.knobs["mid_hi"].value_lb.text()
+    # 스크롤 한 칸 = 1 % · 0.1 kHz (어느 자리에서든)
+    def wheel(dial, n, delta=120):
+        for _ in range(abs(n)):
+            app.sendEvent(dial, QWheelEvent(QPointF(9, 9), QPointF(9, 9), QPoint(), QPoint(0, delta if n > 0 else -delta), Qt.MouseButton.NoButton,
+                                            Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False))
+    for key, start, step in (("process", 50, 1), ("bass", -2, 1), ("lc_gain", 3, 1), ("mid_hi", 1000, 100), ("mid_hi", 9800, 100), ("lc_freq", 19500, 100)):
+        dial = d.vital.knobs[key].dial
+        dial.setValue(VE.pos(key, start))
+        for k in range(1, 5):
+            wheel(dial, 1)
+            assert b.params[key] == start + k * step, (key, b.params[key])
+        wheel(dial, -4)
+        assert b.params[key] == start
+    dial = d.vital.knobs["process"].dial
+    wheel(dial, 3, 40)
+    assert b.params["process"] == 51, "터치패드는 모아서 한 칸"
+    from app.ui.block_editors import Knob
+    knob = Knob("시험", 0, 100)
+    r = knob.dial
+    r.setValue(50)
+    wheel(r, 1)
+    assert r.value() == 51
+    # Mid-Hi Tune 따로 끄기
+    d.vital.knobs["bass"].dial.setValue(0)
+    d.vital.chk_mid.click()
+    assert b.params["mid_hi_on"] == 0 and not d.vital.knobs["mid_hi"].dial.isEnabled() and "하는 일이 없" in d.warns["vital"].text()
+    d.vital.chk_mid.click()
+    assert b.params["mid_hi_on"] == 1 and d.vital.knobs["mid_hi"].dial.isEnabled() and not d.warns["vital"].text()
+    d.vital.knobs["process"].dial.setValue(0)
+    d.vital.knobs["harmonics"].dial.setValue(30)
+    d.vital.on_change("")
+    assert "배음" in d.warns["vital"].text() and not d.warns["vital"].isHidden()
+    d.vital.knobs["process"].dial.setValue(60)
+    d.vital.knobs["expander"].dial.setValue(30)
+    d.checks["crossfeed"].click()
+    assert "반대로" in d.warns["vital"].text()
+    d.btn_reset.click()
+    assert vital.clean(b.params) == vital.clean({}) and d.vital.knobs["bass"].dial.value() == 0 and b.params["mid_hi"] == 2000 and b.enabled
+    # 노브를 돌리고 적용될 때 글이 바뀌어도 그래프 · 노브 자리가 그대로
+    w.apply_lb.setText("")
+    d._timer.stop()
+    app.processEvents()
+    size = (d.plot.height(), d.cards["vital"].geometry())
+    for text, exp in (("보냈어요 (12:00:00)", 30), ("스피커: 적용됨\n헤드폰: 적용됨\n모니터: 적용됨", 0), ("", 30)):
+        w.apply_lb.setText(text)
+        d.vital.knobs["expander"].dial.setValue(exp)
+        d.vital.on_change("")
+        d._draw(None, "글" if exp else "")
+        app.processEvents()
+        assert (d.plot.height(), d.cards["vital"].geometry()) == size and w.apply_lb.text() == text
+    calls.clear()
+    d.btn_ab.click()
+    assert calls == [True] and w.setup.vital_ab
+    d.vital.knobs["process"].dial.setValue(70)
+    d.vital.on_change("")
+    assert not w.setup.vital_ab and not d.btn_ab.isChecked(), "값을 바꾸면 비교 끝"
+    d.btn_ab.click()
+    w.tabs.setCurrentIndex(0)
+    assert not w.setup.vital_ab, "탭을 옮기면 비교 끝"
+    w.engine_outdated = lambda: True
+    d.refresh()
+    assert "엔진 업데이트" in d.warns["vital"].text()
+    w.hide()
+
+
+def test_fold_handle():
+    """접기 막대: 한 번 누를 때마다 접고 폄. 접어도 펴도 같은 자리, 막대 옆은 월페이퍼 자리."""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+    w = pw.ProcessorWindow()
+    w.resize(1100, 700)
+    at = [QPoint(550, 350)]
+
+    class Cursor:
+        @staticmethod
+        def pos():
+            return w.centralWidget().mapToGlobal(at[0])
+    real, pw.QCursor = pw.QCursor, Cursor
+    active = type(w.backdrop).active
+    try:
+        w.show()
+        w.tabs.setCurrentIndex(w._wall_tab)
+        app.processEvents()
+        p, h, c = w.wall_page, w.fold_handle, w.centralWidget()
+        assert not h.isVisible(), "배경이 없으면 막대도 없음"
+        type(w.backdrop).active = True
+        p.tab_changed()
+        assert h.isVisible() and not h.folded and "접기" in h.toolTip()
+        here = h.geometry()
+        assert here.bottom() == c.height() - 1 and abs(here.center().x() - c.width() // 2) <= 1
+        QTest.mouseClick(h, Qt.MouseButton.LeftButton)
+        app.processEvents()
+        assert w._viewing and h.folded and h.geometry() == here and "펴기" in h.toolTip() and not p.lib_card.isVisible()
+        assert w._empty_at(0, 0)
+        at[0] = QPoint(60, c.height() - 8)
+        assert w._empty_at(0, 0), "막대 옆은 월페이퍼가 마우스를 받음"
+        at[0] = here.center()
+        assert not w._empty_at(0, 0)
+        at[0] = w.tabs.mapTo(c, w.tabs.rect().center())
+        assert w.tabs.isVisible() and not w._empty_at(0, 0), "위 탭은 늘 보임"
+        w.resize(1180, 740)
+        app.processEvents()
+        assert h.geometry().bottom() == c.height() - 1 and abs(h.geometry().center().x() - c.width() // 2) <= 1
+        QTest.mouseClick(h, Qt.MouseButton.LeftButton)
+        assert not w._viewing and not h.folded and p.lib_card.isVisible()
+        w.tabs.setCurrentIndex(0)
+        assert not h.isVisible()
+        w.hide()
+    finally:
+        type(w.backdrop).active = active
+        pw.QCursor = real
+
+
+def test_wallpaper_page():
+    import time
+    from app.core import wallpapers as wp
+    from app.ui import wallpaper_page as wpg
+    eng = _fake_engine(TMP / "steam2")
+    steam, wp.steam_dir = wp.steam_dir, lambda: None
+    try:
+        w = pw.ProcessorWindow()
+        p = w.wall_page
+        assert w.tabs.tabText(w._wall_tab) == "월페이퍼" and [w.tabs.tabText(i) for i in range(5)] == ["보정", "DSP", "스템EQ", "가사", "월페이퍼"]
+        assert not w.backdrop.active and w._glass is None, "처음엔 꺼짐"
+
+        def load():
+            end = time.time() + 10
+            while p._box is not None and time.time() < end:
+                app.processEvents()
+                time.sleep(0.01)
+            assert p._box is None
+        assert p.set_engine(str(eng))
+        load()
+        assert p.view.count() == 4 and p.engine == eng
+        p.chk_audio.setChecked(True)
+        assert [x.title for x in p.shown] == ["나 씬", "웹"]
+        p.chk_audio.setChecked(False)
+        # 고르면 바로 켜지고 카드가 비침. 영상 소리는 기본으로 꺼짐
+        p.choose(p.shown[1])
+        d = wpg.prefs()
+        assert d["on"] and d["id"] == p.shown[1].id and p.chk_on.isChecked() and not d["sound"] and not w.backdrop.sound
+        w._apply_glass()
+        assert w.backdrop.active and w._glass == (d["tint"], d["card"]) and w.plot.backgroundBrush().color().alpha() == 0
+        # 보이는 곳: 모든 탭 ↔ 월페이퍼 탭만
+        w.tabs.setCurrentIndex(0)
+        assert w.backdrop.here and w._glass is not None
+        p.scope.setCurrentIndex(p.scope.findData("tab"))
+        assert not w.backdrop.here and w._glass is None and wpg.prefs()["scope"] == "tab"
+        w._apply_glass()
+        assert w.plot.backgroundBrush().color().alpha() == 255 and w.styleSheet() == ""
+        w.tabs.setCurrentIndex(w._wall_tab)
+        assert w.backdrop.here and w._glass is not None
+        # 접기: 이 탭에서만. 위 탭과 막대만 남음
+        w.show()
+        w.apply_lb.setText("스피커 (시험)")
+        bar = w.fold_handle
+        assert w.apply_lb.isVisible() and bar.isVisible() and not bar.folded
+        bar.clicked.emit()
+        app.processEvents()
+        assert w._viewing and not p.lib_card.isVisible() and not p.top_card.isVisible() and not w.rail.isVisible()
+        assert bar.isVisible() and bar.folded and w.tabs.isVisible() and not w.head_right.isVisible() and w.backdrop.interactive
+        w.apply_lb.setText("스피커 (시험)")
+        assert not w.apply_lb.isVisible(), "적용 중인 장치 글은 숨김"
+        w.err_lb.setText("오류")
+        assert w.err_lb.isVisible()
+        w.err_lb.setText("")
+        from app.ui import common
+        p.set_status("월페이퍼 엔진이 꺼져 있어요")
+        assert common.last_toast == "월페이퍼 엔진이 꺼져 있어요" and not p.btn_start.isHidden(), "접은 동안의 안내는 잠깐 띄움"
+        p.set_status("")
+        assert w._glass[0] == 0, "배경을 가리지 않음"
+        w.tabs.setCurrentIndex(0)
+        assert not w._viewing and w.rail.isVisible() and w.head_right.isVisible() and not w.backdrop.interactive
+        app.processEvents()
+        assert w.apply_lb.isVisible() and not bar.isVisible()
+        w.tabs.setCurrentIndex(w._wall_tab)
+        assert w._viewing, "켜 두면 계속"
+        from PySide6.QtTest import QTest
+        from PySide6.QtCore import Qt
+        QTest.keyClick(w, Qt.Key.Key_Escape)
+        assert not w._viewing and p.lib_card.isVisible() and not wpg.prefs()["view"]
+        QTest.keyClick(w, Qt.Key.Key_Escape)
+        assert w._viewing and wpg.prefs()["view"]
+        p.quality.setCurrentIndex(0)
+        assert w.backdrop.quality == 0.5
+        # 다시 켜도 그대로
+        w2 = pw.ProcessorWindow()
+        assert w2.backdrop.active and w2.backdrop.wall.title == "나 씬" and w2.wall_page.scope.currentData() == "tab"
+        assert wpg.prefs()["view"] and w2.backdrop.quality == 0.5
+        w2.tabs.setCurrentIndex(w2._wall_tab)
+        assert w2._viewing
+        w2.backdrop.shutdown()
+        w2.tray.shutdown()
+        # 직접 넣은 영상
+        f = TMP / "내 영상.mp4"
+        f.write_bytes(b"x")
+        p.add_paths([str(f)])
+        load()
+        assert p.shown[0].mine and w.backdrop.wall.title == "내 영상"
+        p.view.setCurrentRow(0)
+        p.remove_file()
+        load()
+        assert not w.backdrop.active and w._glass is None and f.exists() and not any(x.mine for x in p.items)
+        w.hide()
+        w.backdrop.shutdown()
+        w.tray.shutdown()
+    finally:
+        wp.steam_dir = steam
+        from app.core import ui_prefs
+        ui_prefs.put("wallpaper", {})
+
+
+def test_stems():
+    """스템 탭: 모델 받기 → 켜짐, 음량 · 음소거 · 이것만 · EQ(표와 점), 장치별, 되돌리기, 상태 글, 가사 싱크."""
+    from app.core import stems
+    from app.ui import stems_page as sp
+    keep = stems.stem_exe, stems.model_ready, stems.Download, FAKE.installed, set(FAKE.attached)
+    have = [False, False]
+
+    class DL:
+        size, got = 84_000_000, 0
+
+        def __init__(self, six=False):
+            self.cancelled, self.six = False, six
+
+        def run(self):
+            have[self.six] = True
+            return True
+
+    class H:
+        state, gpu, ms, error, stats, want = "off", "카드", 94.0, "", {}, None
+
+        def update(self, want, devices=(), six=False):
+            self.want, self.six = (want, list(devices)), six
+            self.state = "ready" if want else "off"
+
+        def running(self):
+            return self.state != "off"
+
+        def live(self, device=""):
+            return list(self.stats.values())
+
+        def playing(self, device=""):
+            return self.running()
+
+        def retry(self):
+            self.state = "off"
+        stop = retry
+    try:
+        stems.stem_exe, stems.model_ready, stems.Download = lambda: Path("x"), lambda six=False: have[six], DL
+        FAKE.installed = False
+        FAKE.attached.clear()
+        w = pw.ProcessorWindow()
+        _sync(w)
+        w.show()
+        w.tabs.setCurrentIndex(w._stems_tab)
+        s = w.stems
+        assert "엔진을 설치" in s.status_lb.text() and not s.chk_on.isEnabled() and s.btn_model.isHidden()
+        w.hide()
+        w.tray.shutdown()
+
+        FAKE.installed = True
+        FAKE.attached.add(DEV.id)
+        chains.save(chains.Setup(), engine_ctl.EngineInfo(True, "", str(CFG), 1))
+        w = pw.ProcessorWindow()
+        _sync(w)
+        w.show()
+        w.tabs.setCurrentIndex(w._stems_tab)
+        s = w.stems
+        s.helper = H()
+        ENGINE_OLD[0], w._engine_old = True, None
+        s.refresh()
+        assert "엔진 업데이트" in s.status_lb.text() and not s.chk_on.isEnabled()
+        ENGINE_OLD[0], w._engine_old = False, None
+        s.refresh()
+        assert "84 MB" in s.status_lb.text() and not s.btn_model.isHidden()
+        knob = s.cards["bass"].knob.dial                         # 꺼져 있으면 잠김 (막으로 덮임)
+        assert not knob.isEnabled() and not s.ed.isEnabled() and s.points.editor() is None and not s.body.veil.isHidden()
+        assert s.six_cb.isEnabled() and s.body.veil.geometry() == s.body.rect()
+        s.grab()
+        s.chk_on.click()                                         # 모델을 받고 → 켜짐
+        assert knob.isEnabled() and s.ed.isEnabled() and s.points.editor() is s.ed and s.body.veil.isHidden()
+        c = w.setup.main_chain()
+        assert have[0] and c.stems["on"] and s.chk_on.isChecked() and s.btn_model.isHidden(), s.status_lb.text()
+        assert s.helper.want == (True, [DEV.id]) and "0.6초 늦게" in s.status_lb.text()
+        assert "StemSplit: Delay 600 Auto" in chains_txt() and "Copy: L=L+" not in chains_txt()
+        assert "스템" in w.chain_cb.currentText()
+
+        s.cards["bass"].knob.dial.setValue(8)
+        assert c.stems["bass"]["gain"] == 4.0 and s.sel == "bass" and "베이스" in s.eq_card.title_lb.text()
+        assert "Channel: BASSL BASSR\nPreamp: 4.00 dB" in chains_txt()
+        s.select("vocals")
+        s.ed.add_filter(fc=3000.0, gain=4.0)
+        assert s.cards["vocals"].note.text() == "EQ 1" and "Fc 3000 Hz Gain 4 dB" in chains_txt()
+        assert s.points.points_xy()[0][1] == 4.0 and s.plot.plotItem.vb.editor is s.points
+        s.points.on_drag(0, 2000.0, 6.0)
+        n = len(w._history)
+        w.apply(quiet=True)
+        assert len(w._history) == n, "끄는 중에는 되돌리기에 안 남김"
+        s.points.on_drag(0, 2000.0, 6.0, finish=True)
+        assert c.stems["vocals"]["filters"][0]["fc"] == 2000.0 and "Fc 2000 Hz Gain 6 dB" in chains_txt()
+        assert all(not x["ch"].isVisible() for x in s.ed.row_w.values() if "ch" in x)
+        s.cards["drums"].btn_solo.click()
+        assert s.cards["vocals"].note.text() == "안 들림" and s.cards["drums"].note.text() == ""
+        assert "VOCL VOCR" not in chains_txt() and "-1*VOCL" in chains_txt()
+        s.cards["drums"].btn_solo.click()
+        s.cards["bass"].chk_use.click()                          # 잠깐 끄기: 설정은 남고 소리에서만 빠짐
+        assert "BASSL" not in chains_txt() and c.stems["bass"]["gain"] == 4.0 and not s.cards["bass"].knob.isEnabled()
+        s.cards["bass"].chk_use.click()
+        assert "Channel: BASSL BASSR" in chains_txt() and s.cards["bass"].knob.isEnabled()
+        # 여섯 갈래: 모델을 받고 바뀜
+        assert [k for k in s.cards if not s.cards[k].isHidden()] == ["vocals", "bass", "other", "drums"]
+        s.six_cb.setCurrentIndex(1)
+        s.six_cb.activated.emit(1)
+        assert have[1] and c.stems["six"] and s.helper.six and s.six_cb.currentIndex() == 1
+        assert [k for k in s.cards if not s.cards[k].isHidden()] == list(stems.KEYS) and "품질" in s.cards["piano"].warn_lb.text()
+        s.cards["piano"].btn_mute.click()
+        assert "-1*PNOL" in chains_txt()
+        s.six_cb.setCurrentIndex(0)
+        s.six_cb.activated.emit(0)
+        assert not c.stems["six"] and not s.helper.six and "PNOL" not in chains_txt() and s.sel == "vocals"
+        # 지연 자동: 자꾸 늦으면 늘리되 되돌리기에는 안 남고, 화면은 실제 길이
+        n = len(w._history)
+        s.helper.stats = {stems.gid_of(DEV.id): {"missed": 0, "flag": 1, "delay": 600.0, "t": time.monotonic()}}
+        s._auto.SETTLE = s._auto.SPACING = 0.0
+        for m in (0, 10, 20):
+            s.helper.stats[stems.gid_of(DEV.id)]["missed"] = m
+            s.tick()
+        w.apply(quiet=True)
+        assert c.stems["delay"] == 1000 and c.stems["auto"] and "Delay 1000 Auto" in chains_txt() and len(w._history) == n
+        assert "조용해질 때" in s.status()[0] and s.delay_s() == 0.6
+        s.helper.stats[stems.gid_of(DEV.id)]["delay"] = 1000.0
+        s._missed.clear()
+        assert "1초 늦게" in s.status()[0] and "자동" in s.status()[0] and s.delay_s() == 1.0, s.status()
+        s.helper.stats = {}
+        s.delay_cb.setCurrentIndex(0)
+        s.delay_cb.activated.emit(0)
+        assert c.stems["delay"] == 600 and c.stems["auto"]
+        s.cards["other"].btn_mute.click()
+        assert c.stems["other"]["mute"]
+        w.undo()                                                 # 되돌리면 새 설정 객체 → 화면도
+        c = w.setup.main_chain()
+        assert not c.stems["other"]["mute"] and not s.cards["other"].btn_mute.isChecked()
+        s.select("vocals")
+        assert s.ed.block.params["filters"] is c.stems["vocals"]["filters"]
+        s.ed.set_values(0, gain=-3.0)
+        s.ed.on_change("")
+        assert c.stems["vocals"]["filters"][0]["gain"] == -3.0
+
+        # 장치마다 따로: 장치 것을 켜면 그것이 대신
+        w._fill_chains(select=1)                                  # '+ 장치 추가…' 로 고른 것처럼
+        dev = w._chain()
+        assert dev.device == DEV.id and not s.chk_on.isChecked() and "'모든 장치'의 설정" in s.status_lb.text(), s.status_lb.text()
+        assert s.ed.block.params["filters"] == []
+        s.ed.add_filter(fc=500.0, gain=1.0)                       # 설정이 없던 장치에 필터부터
+        assert dev.stems[s.sel]["filters"][0]["fc"] == 500.0
+        s.chk_on.click()
+        s.delay_cb.setCurrentIndex(3)
+        s.delay_cb.activated.emit(3)
+        assert dev.stems["delay"] == 1500 and not dev.stems["auto"] and "1.5초 늦게" in s.status_lb.text()
+        assert w.setup.stems_for(dev) is dev.stems and chains_txt().count("StemSplit") == 2
+        w._volume_device = lambda: DEV.id
+        assert s.delay_s() == 1.5
+        t = w.lyrics.clock()
+        s.helper.state = "loading"
+        assert s.delay_s() == 0 and w.lyrics.clock() - t > 1.4
+        s.helper.state = "ready"
+        s.reset()
+        assert dev.stems["on"] and dev.stems["delay"] == 1500 and not dev.stems[s.sel]["filters"]
+
+        for state, word in (("slow", "그래픽 카드"), ("error", "멈춰서"), ("loading", "준비하는 중")):
+            s.helper.state = state
+            s.show_status()
+            assert word in s.status_lb.text() and s.btn_model.isHidden() == (state != "error")
+        s.helper.state = "ready"
+        s.helper.stats = {"x": {"missed": 5, "flag": 1, "t": time.monotonic()}}
+        s.show_status()
+        assert "늦어서" not in s.status_lb.text()
+        s.helper.stats["x"]["missed"] = 900
+        s.show_status()
+        assert "계산이 늦어서" in s.status_lb.text()
+        w.setup.enabled = False                                  # 전역 EQ 를 잠깐 꺼도 프로그램은 그대로 (다시 켤 때 안 기다리게)
+        s.tick()
+        assert s.helper.want[0] and "꺼져 있어요" in s.status_lb.text() and s.delay_s() == 0
+        w.setup.enabled = True
+        s.chk_on.click()
+        assert not s.body.veil.isHidden() and not s.cards["bass"].knob.dial.isEnabled() and not s.btn_reset.isEnabled()
+        w.setup.main_chain().stems["on"] = False
+        s.tick()
+        assert s.helper.want == (False, []) and "StemSplit" not in chains.build_text(w.setup, CFG.parent)[0]
+        w.hide()
+        w.tray.shutdown()
+        s.shutdown()
+    finally:
+        stems.stem_exe, stems.model_ready, stems.Download, FAKE.installed, att = keep
+        FAKE.attached.clear()
+        FAKE.attached.update(att)
+
+
+def test_diagnose():
+    """설정 → 진단: 점검 결과 · 고치기 버튼 · 보고서 미리 보기와 저장."""
+    from app.core import diagnose
+    from app.ui import diagnose_dialog as dd
+    FAKE.attached.clear()
+    FAKE.installed = False
+    w = pw.ProcessorWindow()
+    _sync(w)
+    keep = diagnose.run, QFileDialog.getSaveFileName, w.update_engine
+    seen = []
+    result = [diagnose.Check("엔진", diagnose.WARN, "예전 버전", "업데이트하세요", "update"),
+              diagnose.Check("장치 연결", diagnose.BAD, "풀렸어요", "", "connect", DEV.id), diagnose.Check("가사", diagnose.OK, "돼요")]
+    try:
+        diagnose.run = lambda f, p=None: (seen.append(f), result)[1]
+        d = dd.DiagnoseDialog(w)
+        assert "문제 1개" in d.sum_lb.text() and [b.text() for b in d.fix_buttons] == ["엔진 업데이트", "장치 연결"]
+        assert seen[0].enabled and seen[0].stems == {} and seen[0].wallpaper == ""
+        calls = []
+        w.update_engine = lambda ask=True: calls.append(ask)
+        d.fix_buttons[0].click()
+        assert calls == [False] and len(seen) == 2, "고친 뒤에는 다시 점검"
+        d.fix_buttons[1].click()
+        assert DEV.id in FAKE.attached and len(seen) == 3
+        result[:] = [diagnose.Check("설정 적용", diagnose.WARN, "꺼짐", "", "enable")]
+        w.chk_on.setChecked(False)
+        d.start()
+        d.fix_buttons[0].click()
+        assert w.setup.enabled
+        out = TMP / "report.zip"
+        QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (str(out), ""))
+        n = len(seen)
+        r = dd.ReportDialog(w, None, d.checks)
+        assert len(seen) == n, "방금 점검한 것을 그대로 씀"
+        r.note.setPlainText("끊겨요")
+        r.save()
+        assert out.is_file() and "끊겨요" in r.view.toPlainText() and not r.btn_folder.isHidden()
+        r2 = dd.ReportDialog(w)
+        assert len(seen) == n + 1 and r2.btn_save.isEnabled()
+        s = sdlg.SettingsDialog(w)
+        opened = []
+        s.panel._open_dialog = lambda x: opened.append(type(x).__name__)
+        s.panel.btn_check.click()
+        s.panel.btn_report.click()
+        assert opened == ["DiagnoseDialog", "ReportDialog"]
+        # 개발자에게: 주소가 없으면 꺼져 있음, 보내기 → 실패하면 파일 저장이 나타나고 → 다시 보내면 접수 번호
+        from app.core import feedback
+        urls = feedback.SEND_URL, feedback.COFFEE_URL, feedback.send
+        try:
+            feedback.SEND_URL = feedback.COFFEE_URL = ""
+            s = sdlg.SettingsDialog(w)
+            assert not s.panel.btn_send.isEnabled() and s.panel.btn_coffee.isHidden()
+            feedback.SEND_URL, feedback.COFFEE_URL = "https://script.google.com/macros/s/x/exec", "https://buymeacoffee.com/x"
+            s = sdlg.SettingsDialog(w)
+            assert s.panel.btn_send.isEnabled() and not s.panel.btn_coffee.isHidden()
+            lay = s.panel.btn_send.parent().parent().layout()
+            cards = [x.title_lb.text() for x in (lay.itemAt(i).widget() for i in range(lay.count())) if hasattr(x, "title_lb")]
+            assert cards[-1] == "개발자에게" and "진단" in cards, cards
+            sent = []
+
+            def fake(data, note, contact, head):
+                sent.append((data[:2], note, contact, head))
+                if len(sent) == 1:
+                    raise feedback.SendError("인터넷 없음")
+                return "1218-AAAAAA"
+            feedback.send = fake
+            x = dd.SendDialog(w)
+            assert not x.chk_eq.isChecked() and "4_엔진설정" not in x.view.toPlainText() and x.btn_save.isHidden()
+            x.chk_eq.setChecked(True)
+            assert "4_엔진설정" in x.view.toPlainText()
+            x.note.setPlainText("끊겨요")
+            x.contact.setText("me")
+            x.btn_send.click()
+            assert "인터넷 없음" in x.err_lb.text() and not x.btn_save.isHidden() and x.btn_send.isEnabled() and feedback.sent_today() == 0
+            x.btn_send.click()
+            assert sent[1] == (b"PK", "끊겨요", "me", "주의 설정 적용") and "1218-AAAAAA" in x.done_lb.text()
+            assert not x.btn_send.isEnabled() and feedback.sent_today() == 1
+            for _ in range(feedback.PER_DAY):
+                feedback.count_sent()
+            x = dd.SendDialog(w)
+            assert not x.btn_send.isEnabled() and not x.btn_save.isHidden()
+        finally:
+            feedback.SEND_URL, feedback.COFFEE_URL, feedback.send = urls
+        # 닫은 뒤에 결과가 와도 괜찮음
+        late = []
+        w._run_bg = lambda fn, done: late.append(done)
+        d = dd.DiagnoseDialog(w)
+        d.deleteLater()
+        app.sendPostedEvents(d, 52)                               # DeferredDelete
+        late[0](result, None)
+        w.hide()
+        w.tray.shutdown()
+    finally:
+        diagnose.run, QFileDialog.getSaveFileName, w.update_engine = keep
+        FAKE.attached.clear()
+        FAKE.installed = False
+
+
+def test_untrusted_text_and_crash_hook():
+    """곡 제목 같은 바깥 글은 글자 그대로. 콘솔이 없는 exe 에서도 오류가 기록되고 창은 하나만."""
+    from app.ui import common, quiet_dialogs  # noqa: F401
+    evil = '<img src="file://example.invalid/x.png">'
+    for lb in (common.hint("x"), common.ElideLabel(), common.StatusLine("#000000"), common.AutoHideLabel("")):
+        assert lb.textFormat() == Qt.TextFormat.PlainText
+    assert "<img" not in common.plain_tip(evil) and common.plain_tip("R&B \"x\"") == "R&B \"x\""
+    import main as entry
+    from PySide6 import QtWidgets
+    keep = QtWidgets.QApplication, sys.excepthook, sys.__stderr__, QMessageBox.critical
+    shown = []
+
+    class Stop(Exception):
+        pass
+
+    def stop(*_a):
+        raise Stop
+    try:
+        QtWidgets.QApplication = stop
+        try:
+            entry.main()
+        except Stop:
+            pass
+        hook = sys.excepthook
+        sys.__stderr__ = None
+
+        def crit(*a):
+            shown.append(a[2])
+            hook(ValueError, ValueError("둘째"), None)             # 창이 떠 있는 동안 또 나는 오류
+        QMessageBox.critical = staticmethod(crit)
+        for _ in range(3):
+            hook(RuntimeError, RuntimeError("첫째"), None)
+    finally:
+        QtWidgets.QApplication, sys.excepthook, sys.__stderr__, QMessageBox.critical = keep
+    log = (TMP / "cfg" / "DDALKKAK_EQ" / "crash.log").read_text("utf-8")
+    assert len(shown) == 1 and "첫째" in shown[0] and log.count("첫째") == 1 and log.count("둘째") == 1, (shown, log)
+
+
+def test_guide_backup_and_device_preamp():
+    """첫 실행 안내 (설치 + 연결 한 번에 → 찾기 → 들어 보기) · 장치별 자동 프리앰프 · 예전 설정으로 되돌리기 · 깨진 설정 알림."""
+    import shutil
+    from app.core import setup_backup as sb, ui_prefs
+    from app.ui import first_guide
+    shutil.rmtree(CFG.parent, ignore_errors=True)
+    shutil.rmtree(sb.folder(), ignore_errors=True)
+    FAKE.installed, FAKE.asio = False, []
+    FAKE.attached.clear()
+    ui_prefs.put("guide_seen", False)
+    w = pw.ProcessorWindow()
+    _sync(w)
+    w.show()
+    assert w.maybe_guide() and not w.maybe_guide(), "한 번만"
+    g = w._guide
+    assert g.isVisible() and g.title_lb.text() == "엔진 설치" and g.btn_back.isHidden() and not g.btn_eq.isEnabled()
+    g.btn_next.click()
+    assert g.dev_cb.currentData() == SMSL.id and "EqualizerAPO" in g.dev_lb.text() and g.btn_next.text() == "건너뛰기"
+    n, q = len(FAKE.calls), len(LOG)
+    g.btn_connect.click()
+    assert len(FAKE.calls) == n + 1 and FAKE.calls[-1][0] == "install" and SMSL.id in FAKE.calls[-1] and len(LOG) == q, "한 번에, 되묻지 않고"
+    assert g.btn_next.text() == "다음" and not g.btn_connect.isEnabled() and "✓" in g.dev_lb.text()
+    g.btn_next.click()
+    seen = []
+
+    def fake_load():
+        seen.append(g.isVisible())
+        b = w._pick_ae()
+        b.params["ae"] = {"name": "X", "text": "Filter: ON PK Fc 1000 Hz Gain -2 dB Q 1"}
+    w.load_measurement = fake_load
+    assert g.btn_next.text() == "건너뛰기"
+    # 1.x 부터 쓰던 사람: 저장해 둔 프로필을 바로 (다시 고르면 겹치지 않고 바뀜)
+    assert g.prof_box.isHidden() == (not g.prof_cb.count())
+    real_names = pw.named_profile_text
+    pw.named_profile_text = lambda n: f"Preamp: -1 dB\n# {n}\n"
+    g.prof_cb.clear()
+    g.prof_cb.addItems(["A", "B"])
+    for nm in ("A", "B", "B"):
+        g.prof_cb.setCurrentText(nm)
+        g.use_profile()
+        assert [b.params["profile"] for b in chains.leaves(w._chain().blocks) if b.params.get("profile")] == [nm]
+    assert g.btn_next.text() == "다음"
+    w.remove_block()
+    pw.named_profile_text = real_names
+    g.refresh()
+    g.btn_find.click()
+    assert seen == [False] and g.isVisible() and g.btn_next.text() == "다음" and "✓" in g.eq_lb.text()
+    w.input_level = lambda: 0.0                                     # 이 PC 에서 실제로 나는 소리를 안 보게
+    g.btn_next.click()
+    assert g.btn_next.text() == "끝내기" and g._timer.isActive() and "음악을 틀면" in g.sound_lb.text()
+    w.input_level = lambda: 0.5
+    g._listen()
+    assert "거쳐" in g.sound_lb.text()
+    g.btn_eq.click()
+    assert not w.setup.enabled and "꺼짐" in g.btn_eq.text()
+    g.btn_eq.click()
+    g.btn_next.click()
+    assert g.isHidden() and not g._timer.isActive() and w.setup.enabled
+    ui_prefs.put("guide_seen", False)
+    assert not w.maybe_guide(), "엔진과 블록이 있으면 안 뜸"
+    assert first_guide.MORE and not sdlg.EnginePanel(w).btn_guide.isHidden()
+
+    # 장치별 자동 프리앰프: 노브는 고른 장치의 값
+    w.setup = chains.Setup(preamp_auto=True, chains=[chains.Chain(blocks=[chains.Block.new("peq", filters=[chains.new_filter(fc=1000, gain=2)])]),
+                                                     chains.Chain(SMSL.id, "SMSL", True, [chains.Block.new("peq", filters=[chains.new_filter(fc=1000, gain=6)])])])
+    w._fill_chains(select=0)
+    w.apply(quiet=True)
+    assert w.setup.preamp_db == -2 and w.setup.preamp_dev == {SMSL.id: -8} and w.pre_knob.value_lb.text() == "-2.0 dB"
+    w.chain_cb.setCurrentIndex(w._cb_index(1))
+    assert w.pre_knob.value_lb.text() == "-8.0 dB" and "Preamp: -6.00 dB" in chains_txt()
+    w.chk_pre_auto.setChecked(False)
+    assert w.setup.preamp_db == -8 and not w.setup.preamp_dev and "Preamp: -8.00 dB" in chains_txt()
+
+    # 되돌리기 창: 지금 설정은 남기고 예전 것으로
+    for p in sb.folder().glob("chains-*"):
+        p.unlink()
+    old = chains.Setup(chains=[chains.Chain(blocks=[chains.Block.new("geq"), chains.Block.new("basic")])])
+    sb._write(sb.folder() / "chains-20260101-120000.json", old.to_json().encode("utf-8"))
+    d = sdlg.BackupDialog(w)
+    assert d.list.count() == 1 and "블록 2개" in d.list.item(0).text() and "01월 01일 12:00" in d.list.item(0).text()
+    d.restore()
+    assert [b.kind for b in w.setup.main_chain().blocks] == ["geq", "basic"] and w.setup.preamp_db == 0
+    d = sdlg.BackupDialog(w)
+    assert d.list.count() == 2 and "SMSL" in d.list.item(0).text(), "바꾸기 전 설정도 목록에"
+    d.list.setCurrentRow(0)
+    d.restore()
+    assert w.setup.preamp_db == -8 and len(w.setup.chains) == 2
+
+    # 깨진 파일: 마지막 저장본으로 되살리고 바로 저장, 알림
+    (CFG.parent / "chains.json").write_bytes(b"\0" * 100)
+    q = len(LOG)
+    w.refresh()
+    app.processEvents()
+    assert w.setup.preamp_db == -8 and chains.load(w.info).preamp_db == -8 and not chains.load(w.info).rescued
+    assert LOG[q][0] == "info" and "되살렸어요" in LOG[q][1][0], LOG[q:]
+    w.hide()
+    w.tray.shutdown()
+    FAKE.attached.clear()
+    FAKE.installed = False
+
+
+if __name__ == "__main__":
+    n = 0
+    for name, fn in list(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            fn()
+            n += 1
+            print("  ok", name)
+    from app.ui import main_gc
+    main_gc.shutdown(app)
+    print(f"{n} passed")

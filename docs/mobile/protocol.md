@@ -46,7 +46,7 @@ PC 에서 '페어링 초기화'를 하면 id·토큰이 바뀌어서 예전 페�
 
 | 경로 | 내용 |
 |---|---|
-| `GET /v1/info` | `{format:"ddalkkak-link", version:1, pc_id, pc_name, profile:{name,kind,target}, created}` |
+| `GET /v1/info` | `{format:"ddalkkak-link", version:1, pc_id, pc_name, profile:{name,kind,target}, created, scope}` — `scope`(PC v2.0+, 가산적): PC 전역 적용에 켜진 것 `[{kind, name, where, why}]`, `kind` = profile·crossfeed·preset·vst·speaker, `where` = `phone`(묶음으로 감) · `builtin`(폰 앱 내장, 따로 켬) · `convertible`(PK·셸프만 있는 APO 프리셋 — PC 에서 프로필로 옮기면 폰에도) · `pc`(PC 에서만: VST·Copy·컨볼루션·스피커 모드 등). 앱은 모르면 무시 |
 | `GET /v1/bundle` | 묶음 JSON (§3) |
 | `GET /v1/ir/<rate>.wav` | IR (32bit float 스테레오 WAV). 경로는 묶음의 `convolution[].path` |
 | `POST /v1/upload[?overwrite=1]` | 폰 → PC 프리셋 (아래). 200 `{ok, name, overwritten}` · 같은 이름이 있으면 409 (폰이 덮어쓰기/새 이름을 물어봄) · 형식 오류 400 · 256KB 넘으면 413 |

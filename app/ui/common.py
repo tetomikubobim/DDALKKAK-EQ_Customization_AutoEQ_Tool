@@ -3,18 +3,45 @@ from __future__ import annotations
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, QPointF
-from PySide6.QtGui import QPainter, QPixmap
+from PySide6.QtCore import QPointF, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QPainter, QPixmap
 from PySide6.QtWidgets import (QLabel, QFrame, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
-                               QVBoxLayout, QHBoxLayout, QWidget)
+                               QVBoxLayout, QHBoxLayout, QWidget, QMessageBox, QApplication, QSizePolicy)
 
+import html
 import weakref
 
 from ..core import ui_prefs
 from ..core.fr import GRID
 from . import theme
 
-pg.setConfigOptions(antialias=True, background="w", foreground=theme.TEXT2)
+pg.setConfigOptions(antialias=True, background=theme.PLOT_BG, foreground=theme.TEXT2)
+_PLOTS: "weakref.WeakSet" = weakref.WeakSet()       # 테마가 바뀌면 다시 칠할 그래프
+_COLORED: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()   # 색 글자 → (색 이름, 굵게)
+
+
+def _retheme():
+    pg.setConfigOptions(background=theme.PLOT_BG, foreground=theme.TEXT2)
+    for p in list(_PLOTS):
+        p.apply_theme()
+    for lb, (name, bold) in list(_COLORED.items()):
+        lb.setStyleSheet(f"color: {getattr(theme, name)};" + (" font-weight: 600;" if bold else ""))
+
+
+theme.on_change(_retheme)
+
+
+def refresh_plot_backgrounds():
+    for p in list(_PLOTS):
+        p.apply_background()
+
+
+def theme_color_name(color: str) -> str | None:
+    """지금 팔레트에서 이 색의 이름 (테마가 바뀌면 같은 이름의 새 색으로)."""
+    for k, v in (theme.DARK if theme.DARK_MODE else theme.LIGHT).items():
+        if v.lower() == str(color).lower():
+            return k
+    return None
 
 FREQ_TICKS = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 15000, 20000]
 X_PAD_DEC = 0.005             # 20Hz·20kHz 눈금선이 그래프 테두리에 묻히지 않게 아주 조금 넓힘
@@ -28,7 +55,7 @@ class PointEditViewBox(pg.ViewBox):
     """
     점 편집을 받는 ViewBox. editor 가 None 이면 보통 ViewBox 와 같음.
     editor 가 갖출 것: points_xy() -> [(log10 Hz, dB)], on_add(hz), on_drag(i, hz, db, finish),
-    on_menu(i 또는 None, hz, 화면 좌표)
+    on_menu(i 또는 None, hz, 화면 좌표). 있으면 더: on_add_at(hz, db) (두 번 누른 높이까지), on_wheel(i, 칸 수)
     """
     HIT_PX = 9
 
@@ -74,9 +101,21 @@ class PointEditViewBox(pg.ViewBox):
             if ev.button() == Qt.MouseButton.LeftButton and ev.double():
                 ev.accept()
                 if self._hit(ev.scenePos()) is None:
-                    self.editor.on_add(self._hz_db(ev.scenePos())[0])
+                    if hasattr(self.editor, "on_add_at"):
+                        self.editor.on_add_at(*self._hz_db(ev.scenePos()))
+                    else:
+                        self.editor.on_add(self._hz_db(ev.scenePos())[0])
                 return
         super().mouseClickEvent(ev)
+
+    def wheelEvent(self, ev, axis=None):
+        if self.editor is not None and axis is None and hasattr(self.editor, "on_wheel"):
+            i = self._hit(ev.scenePos())
+            if i is not None:                         # 점 위에서 굴리면 그래프 확대 대신 그 점
+                ev.accept()
+                self.editor.on_wheel(i, ev.delta() / 120)
+                return
+        super().wheelEvent(ev, axis)
 
     def hoverEvent(self, ev):
         if self.editor is None or self._drag is not None:
@@ -114,6 +153,51 @@ class _FreqAxis(pg.AxisItem):
         return r.adjusted(-self.LABEL_OVERFLOW_PX, 0, self.LABEL_OVERFLOW_PX, 0)
 
 
+def confirm_refit(parent, state) -> bool:
+    """손으로 고친 기기 보정 필터가 있으면 AutoEQ 전에 물어봄. 새로 계산해도 되면 True."""
+    if not getattr(state, "hand_edited", False):
+        return True
+    ok = QMessageBox.question(parent, "손으로 고친 필터가 있어요",
+                              "필터를 새로 계산하면 손으로 고친 기기 보정 필터가 사라져요.\n\n"
+                              "새로 계산할까요? ('아니요' = 고친 필터 유지)") == QMessageBox.StandardButton.Yes
+    state.hand_edited, state.edits_kept = not ok, not ok
+    return ok
+
+
+class EditGuard:
+    """취향 · 개인화 필터를 손으로 고친 프로필에서 취향 · 개인화 값을 다시 바꾸면 한 번 물어봄 (마우스를 뗀 뒤)."""
+
+    def __init__(self, win, state):
+        self.win, self.state = win, state
+        self.timer = QTimer(win)
+        self.timer.setSingleShot(True)
+        self.timer.setInterval(300)
+        self.timer.timeout.connect(self.check)
+        state.subscribe(self._on)
+
+    def _on(self, what):
+        if what in ("ear", "pref_live", "tilt", "target") and self.state.rest_manual is not None:
+            self.timer.start()
+
+    def check(self):
+        st = self.state
+        if not st.rest_changed():
+            return
+        if st.edits_kept:
+            st.keep_rest_edits()
+            return
+        if QApplication.mouseButtons() != Qt.MouseButton.NoButton:
+            self.timer.start()
+            return
+        if QMessageBox.question(self.win, "손으로 고친 필터가 있어요",
+                                "취향 · 개인화 값이 바뀌었는데, 이 필터들을 전에 손으로 고쳐 뒀어요.\n\n"
+                                "새 값으로 계산할까요? ('아니요' = 손으로 고친 필터를 계속 씀 — 새 값은 소리에 안 들어가요)") \
+                == QMessageBox.StandardButton.Yes:
+            st.drop_rest_edits()
+        else:
+            st.keep_rest_edits()
+
+
 class FRPlot(pg.PlotWidget):
     """로그 주파수 축 그래프. y_range 를 안 주면 앱 전체 '세로 범위' 설정을 따름 (바꾸면 같이 바뀜)."""
 
@@ -128,11 +212,11 @@ class FRPlot(pg.PlotWidget):
 
     def __init__(self, parent=None, y_range=None, y_label="dB"):
         super().__init__(parent, viewBox=PointEditViewBox(), axisItems={"bottom": _FreqAxis("bottom")})
+        self.setStyleSheet("QGraphicsView { background: transparent; }")    # 바탕은 apply_background 가 칠함
         self.setLogMode(x=True, y=False)
         self.showGrid(x=True, y=True, alpha=0.3)
-        for ax in ("left", "bottom"):
-            self.getAxis(ax).setPen(pg.mkPen("#B4B4BC"))   # 격자도 이 색을 씀
-            self.getAxis(ax).setTextPen(pg.mkPen(theme.TEXT2))
+        self.apply_theme()
+        _PLOTS.add(self)
         self.setXRange(np.log10(20) - X_PAD_DEC, np.log10(20000) + X_PAD_DEC, padding=0)
         if y_range is None:
             y_range = span_range(y_span())
@@ -149,6 +233,30 @@ class FRPlot(pg.PlotWidget):
         self._bands: dict = {}
         self._wm: QPixmap | None = None
         self._wm_opacity = 0.12
+
+    def showEvent(self, e):  # noqa: N802
+        super().showEvent(e)
+        self.apply_background()                # 나중에 만든 그래프도 창 배경 설정대로
+
+    def apply_background(self):
+        """창 배경(월페이퍼)을 깐 창에서는 카드가 비치게 투명."""
+        self.setBackground(QColor(0, 0, 0, 0) if self.window().property("glass") else theme.PLOT_BG)
+
+    def apply_theme(self):
+        self.apply_background()
+        for ax in ("left", "bottom"):
+            self.getAxis(ax).setPen(pg.mkPen(theme.PLOT_AXIS))   # 격자도 이 색을 씀
+            self.getAxis(ax).setTextPen(pg.mkPen(theme.TEXT2))
+        tip = self.__dict__.get("_tip")
+        if tip is not None:
+            tip.fill = pg.mkBrush(theme.PLOT_BG)
+            tip.setColor(theme.TEXT)
+        lg = self.__dict__.get("legend")
+        if lg is not None:
+            try:
+                lg.setLabelTextColor(theme.TEXT2)
+            except Exception:  # noqa: BLE001
+                pass
 
     def set_watermark(self, path, opacity: float = 0.12, scale: float = 0.3, margin: int = 10):
         """그래프 영역 왼쪽 아래에 반투명 그림을 작게 깔아 둠 (곡선보다 뒤). 파일이 없으면 조용히 생략.
@@ -223,7 +331,7 @@ class FRPlot(pg.PlotWidget):
         x, y = np.asarray(x, float), np.asarray(y, float)
         if it is None:
             it = pg.PlotDataItem(x, y, pen=None, symbol="o", symbolSize=size,
-                                 symbolBrush=pg.mkBrush(color), symbolPen=pg.mkPen("w", width=1.5))
+                                 symbolBrush=pg.mkBrush(color), symbolPen=pg.mkPen(theme.PLOT_BG, width=1.5))
             it.setZValue(20)
             self.addItem(it)
             self._curves[key] = it
@@ -234,7 +342,7 @@ class FRPlot(pg.PlotWidget):
         """그래프 위 작은 글씨 (점 끌 때 값 표시). text=None 이면 숨김."""
         tip = self.__dict__.get("_tip")
         if tip is None:
-            tip = pg.TextItem(color=theme.TEXT, anchor=(0.5, 1.6), fill=pg.mkBrush(255, 255, 255, 220))
+            tip = pg.TextItem(color=theme.TEXT, anchor=(0.5, 1.6), fill=pg.mkBrush(theme.PLOT_BG))
             tip.setZValue(30)
             self.addItem(tip, ignoreBounds=True)
             self._tip = tip
@@ -287,7 +395,7 @@ def toast(widget, text: str, ms: int = 2200):
     win = widget.window() if hasattr(widget, "window") else widget
     lb = getattr(win, "_toast_lb", None)
     if lb is None:
-        lb = QLabel(win)
+        lb = plain(QLabel(win))
         lb.setObjectName("toast")
         lb.setStyleSheet("QLabel#toast { background: rgba(28, 28, 30, 225); color: white; border-radius: 9px; "
                          "padding: 6px 14px; font-size: 12px; }")
@@ -310,6 +418,17 @@ def toast(widget, text: str, ms: int = 2200):
     lb._timer.start(ms)
 
 
+def plain(lb: QLabel) -> QLabel:
+    """글자 그대로 (곡 제목 · 기기 이름처럼 바깥에서 온 글에 <img …> 가 있어도 HTML 로 읽지 않게)."""
+    lb.setTextFormat(Qt.TextFormat.PlainText)
+    return lb
+
+
+def plain_tip(text: str) -> str:
+    """바깥에서 온 글을 도움말(툴팁)에 글자 그대로."""
+    return "<qt>" + html.escape(text).replace("\n", "<br>") + "</qt>" if "<" in text else text
+
+
 def heading(text: str) -> QLabel:
     lb = QLabel(text)
     return theme.role(lb, "heading")
@@ -320,6 +439,7 @@ class AutoHideLabel(QLabel):
 
     def __init__(self, text: str = "", parent=None):
         super().__init__(text, parent)
+        plain(self)
         self.setVisible(bool(text))
 
     def setText(self, text):
@@ -328,7 +448,7 @@ class AutoHideLabel(QLabel):
 
 
 def hint(text: str, autohide: bool = False) -> QLabel:
-    lb = AutoHideLabel(text) if autohide else QLabel(text)
+    lb = AutoHideLabel(text) if autohide else plain(QLabel(text))
     lb.setWordWrap(True)
     return theme.role(lb, "hint")
 
@@ -338,12 +458,77 @@ def status_label(color: str, bold: bool = True) -> QLabel:
     lb = AutoHideLabel("")
     lb.setWordWrap(True)
     lb.setStyleSheet(f"color: {color};" + (" font-weight: 600;" if bold else ""))
+    name = theme_color_name(color)
+    if name:
+        _COLORED[lb] = (name, bold)
     return lb
+
+
+class StatusLine(QLabel):
+    """늘 한 줄인 상태 글 — 글이 바뀌어도 칸 높이가 안 변함. 길거나 여러 줄이면 … 로 줄이고 전체는 마우스를 올리면."""
+
+    def __init__(self, color: str, bold: bool = False):
+        super().__init__("")
+        plain(self)
+        self._full = ""
+        self.setStyleSheet(f"color: {color};" + (" font-weight: 600;" if bold else ""))
+        name = theme_color_name(color)
+        if name:
+            _COLORED[self] = (name, bold)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+
+    def text(self) -> str:
+        return self._full
+
+    def setText(self, text: str):  # noqa: N802
+        self._full = str(text or "")
+        self._fit()
+
+    def _fit(self):
+        one = "   ·   ".join(x for x in self._full.splitlines() if x.strip())
+        shown = self.fontMetrics().elidedText(one, Qt.TextElideMode.ElideRight, max(0, self.width() - 2))
+        self.setToolTip(plain_tip(self._full) if shown != self._full else "")
+        super().setText(shown)
+
+    def resizeEvent(self, e):  # noqa: N802
+        super().resizeEvent(e)
+        self._fit()
+
+    def sizeHint(self):  # noqa: N802
+        return QSize(0, self.fontMetrics().height() + 2)
+
+    minimumSizeHint = sizeHint
+
+
+class ElideLabel(QLabel):
+    """칸보다 길면 … 로 줄이는 이름 (오른쪽 연필 · 표시가 밀려나지 않게)."""
+
+    def __init__(self):
+        super().__init__()
+        plain(self)
+        self._full = ""
+
+    def set_full(self, text: str):
+        self._full = text
+        self._fit()
+
+    def _fit(self):
+        self.setText(self.fontMetrics().elidedText(self._full, Qt.TextElideMode.ElideRight, max(0, self.width())))
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._fit()
+
+    def sizeHint(self):
+        return QSize(self.fontMetrics().horizontalAdvance(self._full) + 2, super().sizeHint().height())
+
+    def minimumSizeHint(self):
+        return QSize(0, super().minimumSizeHint().height())
 
 
 def muted_label(text: str) -> QLabel:
     """입력칸 앞 이름표 (옅은 회색, 작게)."""
-    return theme.role(QLabel(text), "muted")
+    return theme.role(plain(QLabel(text)), "muted")
 
 
 def section(text: str) -> QLabel:

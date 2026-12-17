@@ -137,10 +137,12 @@ def recipe_from_state(st) -> dict | None:
     """
     만드는 법 (docs/mobile/protocol.md §3.1): 측정(GRID, 채널별) · 타겟(곡선 포함) · 틸트 · 점 편집 · AutoEQ 설정 ·
     기기 보정 필터 · 취향 · 개인화(값·옮긴 위치·기록) · DF. 폰은 state.py 와 같은 식으로 최종 필터를 다시 계산함.
-    측정이나 타겟이 없으면 None (필터만 보냄).
+    측정이나 타겟이 없거나 취향·개인화 필터를 손으로 고쳤으면 None (필터만 보냄).
     """
     if st.target is None or st.base_curve is None:
         return None
+    if getattr(st, "rest_manual", None) is not None:
+        return None                     # 취향·개인화 필터를 손으로 고침 → 폰이 값에서 다시 계산하면 달라지니 최종 필터만
     chans = list(st.measurement_channels) or ([st.measurement] if st.measurement is not None else [])
     if not chans:
         return None

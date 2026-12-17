@@ -35,12 +35,12 @@ from ..audio.loudness import LISTEN_LEVELS
 from ..audio.sources import load_signal
 from ..core.balance import BAL_BANDS, BAL_MODES, BAL_LIMIT, BAL_WARN, band_value
 from ..core.calibration import CAL_STEPS, Staircase, AIR_PREAMP_NOTE_DB
-from ..core.bandmatch import (BandStaircase, PairedBandStaircase, predicted_offset_db, pair_signal, pulse_signal, REF_BELOW_LISTEN_DB,
+from ..core.bandmatch import (PairedBandStaircase, predicted_offset_db, pair_signal, pulse_signal, REF_BELOW_LISTEN_DB,
                               REF_DBFS)
 from ..core import sweep
 from ..core.filters import chain_response_db
 from ..core import ui_prefs
-from .common import heading, hint, page_header, callout, Card, button_row, muted_label
+from .common import hint, page_header, callout, Card, button_row, muted_label
 from . import theme
 from .theme import role
 

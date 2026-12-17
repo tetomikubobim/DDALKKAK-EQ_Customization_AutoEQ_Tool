@@ -1,4 +1,4 @@
-"""메인 창."""
+"""개인화 보정 창: 기기 보정 → 개인화 → 취향 → 내보내기. 메인(처리 체인) 창에서 버튼으로 띄움."""
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer
@@ -21,17 +21,17 @@ from .tab_calibration import CalibrationTab
 from .tab_preference import PreferenceTab
 from .tab_export import ExportTab
 from .music import MusicStore
-from .updater import UpdateController
 from . import theme
 from .theme import role
 
 
-class MainWindow(QMainWindow):
-    def __init__(self):
+class CalibrationWindow(QMainWindow):
+    def __init__(self, state: AppState | None = None):
         super().__init__()
-        self.setWindowTitle(paths.APP_TITLE)
+        self.setWindowTitle(f"{paths.APP_TITLE} — 개인화 보정")
         self.resize(1500, 900)
-        self.state = AppState()
+        self.state = state or AppState()
+        self.on_saved = []                 # 프로필을 저장하면 부름 (메인 창이 체인을 다시 만듦)
         self.engine = AudioEngine()
         self.pb = Playback(self.engine, self)
         self.pb.channel_provider = lambda: self.state.channel_sos()     # 좌우 밸런스는 모든 재생에
@@ -62,10 +62,6 @@ class MainWindow(QMainWindow):
         for w_ in (t, sub, nh, self.nav):
             sl.addWidget(w_)
         sl.setStretchFactor(self.nav, 1)
-        # 사이드바 아래: 업데이트 확인 (상단 바에서 옮김 — 자주 안 누름)
-        self.btn_update = QPushButton("업데이트 확인")
-        role(self.btn_update, "ghost")
-        sl.addWidget(self.btn_update)
         root.addWidget(side)
 
         # ---- 오른쪽: 상단 바 + 본문 ----
@@ -162,7 +158,8 @@ class MainWindow(QMainWindow):
         self.pref_tab = PreferenceTab(self.state, self.pb, self.music)
         self.export_tab = ExportTab(self.state, self.pb, self.music)
         self.cal_tab.get_music = self.music.get
-        pages = ((self.device_tab, "1. EQ (기기 보정)", "①  기기 보정"), (self.cal_tab, "2. 개인화", "②  개인화"),
+        # 측정 · AutoEQ 도 이 창에서 처음부터 (메인 창의 Auto EQ 블록과는 따로 — 서로 안 바꿈)
+        pages = ((self.device_tab, "1. 기기 보정", "①  기기 보정"), (self.cal_tab, "2. 개인화", "②  개인화"),
                  (self.pref_tab, "3. 취향", "③  취향"), (self.export_tab, "4. 내보내기", "④  내보내기"))
         self._nav_names = []
         for page, tab_name, nav_name in pages:
@@ -205,7 +202,10 @@ class MainWindow(QMainWindow):
         act_delete.triggered.connect(self._delete_profile)
         self.export_tab.on_save = self.save_profile
         self.state.subscribe(self._on_state)
-        self.engine.on_error = lambda msg: print("audio error:", msg)
+        from .common import EditGuard
+        self.edit_guard = EditGuard(self, self.state)
+        self._audio_err = ""                             # 재생 스레드에서 난 오류 — 화면 타이머(_tick)가 보여 줌
+        self.engine.on_error = lambda msg: setattr(self, "_audio_err", self._audio_err or msg)
         self._vol(self.vol.value())
         self._clip_seen = 0
         self._clip_until = 0.0
@@ -213,8 +213,6 @@ class MainWindow(QMainWindow):
         self._meter.setInterval(100)
         self._meter.timeout.connect(self._update_meter)
         self._meter.start()
-        self.updater = UpdateController(self, self.btn_update)
-        self.updater.auto_check_later()
 
     @staticmethod
     def _shrinkable(cb: QComboBox, chars: int):
@@ -242,6 +240,10 @@ class MainWindow(QMainWindow):
         self.vol_lb.setText(f"{v} dB")
 
     def _update_meter(self):
+        if self._audio_err:
+            from .common import toast
+            toast(self, f"소리를 내다가 문제가 생겼어요: {self._audio_err}", 5000)
+            self._audio_err = ""
         n = self.engine.clip_count
         now = time.monotonic()
         if n != self._clip_seen:
@@ -276,7 +278,10 @@ class MainWindow(QMainWindow):
             self._update_title()
 
     def _update_title(self):
-        self.setWindowTitle(f"{paths.APP_TITLE} — {self.state.profile_name}{' *' if self._dirty else ''}")
+        self.setWindowTitle(f"{paths.APP_TITLE} — 개인화 보정 — {self.state.profile_name}{' *' if self._dirty else ''}")
+
+    def current_path(self) -> str | None:
+        return self._current_path
 
     def _recent_file(self) -> Path:
         return paths.user_dir() / "profiles_recent.json"
@@ -363,6 +368,8 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"프로필 저장: {path}", 5000)
         from .common import toast
         toast(self, f"저장했어요 · {Path(path).stem}")
+        for fn in list(self.on_saved):
+            fn(Path(path).stem)
         return True
 
     def _load_profile(self):
@@ -384,7 +391,7 @@ class MainWindow(QMainWindow):
         self._update_title()
         st = self.state
         if st.measurement is None:
-            meas = "측정치 없음 (이 프로필은 측정치를 올리기 전에 저장됐어요 — FR 업로드 후 다시 저장하세요)"
+            meas = "측정치 없음 (이 프로필은 측정치를 올리기 전에 저장됐어요 — 측정 불러오기 후 다시 저장하세요)"
         else:
             names = ", ".join(Path(f).name for f in st.measurement_files) or "저장된 값"
             meas = f"측정치 {names}"
@@ -457,12 +464,37 @@ class MainWindow(QMainWindow):
             it.setText(f"{'✓' if done else self.NAV_NUMS[i]}  {self._nav_names[i]}")
             it.setToolTip("완료" if done else "")
 
+    def open_profile_path(self, path: str) -> bool:
+        """메인 창에서 고른 프로필을 이 창에서 열기 (저장 안 한 변경이 있으면 물어봄)."""
+        if self._current_path and Path(self._current_path) == Path(path):
+            return True
+        if not self._confirm_discard():
+            return False
+        try:
+            self.pb.stop()
+            self.state.apply_profile(load_profile(path))
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "불러오기 실패", str(e))
+            return False
+        self._current_path = path
+        self._dirty = False
+        self._fill_profiles()
+        self._update_title()
+        return True
+
     def closeEvent(self, e):
-        # 프로필 파일이 없는 상태(새 프로필·지운 프로필)면 지킬 파일이 없으니 묻지 않고 닫음
-        if self._current_path is not None and not self._confirm_discard():
-            e.ignore()
-            return
+        """창만 닫음 — 프로그램은 메인 창·트레이에서 계속 돌고, 고치던 내용도 그대로 남음 (종료할 때 물어봄)."""
         self.pb.stop()
-        self.updater.apply_on_close()          # 다시 시작해서 업데이트를 골랐으면 새 버전이 이어받음
-        self.updater.shutdown()
         super().closeEvent(e)
+
+    def confirm_quit(self) -> bool:
+        """프로그램을 끝낼 때: 프로필 파일이 있는데 저장 안 한 변경이 있으면 물어봄."""
+        if self._current_path is None:
+            return True
+        return self._confirm_discard()
+
+    def shutdown(self):
+        self.pb.stop()
+
+
+MainWindow = CalibrationWindow       # 예전 이름 (테스트·스크립트)
