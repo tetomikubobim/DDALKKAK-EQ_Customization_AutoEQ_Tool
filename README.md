@@ -65,6 +65,13 @@ Windows 10 · 11 (64비트) · 무료 · 다른 EQ 프로그램 필요 없음
 
 Special thanks to Dr. Sean Olive and Squiglink
 
+### 참고한 프로젝트
+
+자체 엔진을 만들 때 설계를 참고했어요. 코드는 가져오지 않고 새로 짰어요.
+
+- [Equalizer APO](https://sourceforge.net/projects/equalizerapo/) — Windows 시스템 전체 EQ 의 원조
+- [EqualizerAPO-XT](https://github.com/115dkk/EqualizerAPO-XT) — VST 보호 · ASIO 등을 더한 Equalizer APO 확장판
+
 ---
 
 ## English
@@ -87,3 +94,5 @@ Coming from 1.x? Install, then delete the old folder. Your profiles are kept.
 Also included: AI EQ, DSP effects (clarity, crossfeed, reverb, loudness), real-time stem EQ (dedicated GPU required), synced lyrics with kinetic typography, and an [Android companion app](https://github.com/tetomikubobim/DDALKKAK-EQ-Mobile).
 
 **License:** [GPLv3](LICENSE), with exceptions in [NOTICE](NOTICE.md). Any program you distribute that includes this code must also be released under GPLv3 with its source. Code published as 1.x remains under MIT.
+
+**Reference projects:** the engine's design was informed by [Equalizer APO](https://sourceforge.net/projects/equalizerapo/) and [EqualizerAPO-XT](https://github.com/115dkk/EqualizerAPO-XT). No code was copied; the engine is written from scratch.
