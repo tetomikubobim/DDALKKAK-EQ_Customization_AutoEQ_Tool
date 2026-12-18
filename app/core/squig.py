@@ -100,6 +100,9 @@ class Cache:
 
 
 # ---------------- 사이트 / DB ----------------
+IEM_WORDS = ("iem", "earbud", "earphone", "in-ear")
+
+
 @dataclass(frozen=True)
 class SquigDB:
     site: str           # 사이트 이름 (예: "Earphones Archive (IEMs)")
@@ -116,15 +119,18 @@ class SquigDB:
         t, f = self.type.lower(), self.folder.lower()
         if "headphone" in t or "headphone" in f or f.strip("/") in ("hp", "over-ear", "overear"):
             return "HP"
+        if "headphone" in self.site.lower() and not any(w in f"{t} {f}" for w in IEM_WORDS):
+            return "HP"                                 # 분류 칸이 '5128' 뿐이고 사이트 이름에 (headphones)
         return "IEM"
 
     @property
     def known_kind(self) -> str | None:
         """사이트가 종류를 적어 둔 것만 IEM / HP. 모르면 None (kind 는 모르면 이어폰으로 봄)."""
-        s = f"{self.type} {self.folder}".lower()
         if self.kind == "HP":
             return "HP"
-        return "IEM" if any(w in s for w in ("iem", "earbud", "earphone", "in-ear")) else None
+        s = f"{self.type} {self.folder}".lower()
+        site = self.site.lower().replace("earphones archive", "")   # 'Earphones Archive' 는 사이트 이름일 뿐 (헤드폰 목록도 있음)
+        return "IEM" if any(w in f"{s} {site}" for w in IEM_WORDS) else None
 
     @property
     def rig(self) -> str | None:

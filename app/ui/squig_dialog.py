@@ -113,6 +113,8 @@ class SquigDialog(QDialog):
         bot.addWidget(self.btn_load)
         bot.addWidget(self.btn_close)
         lay.addLayout(bot)
+        for b in (self.btn_reload, self.btn_local, self.btn_load, self.btn_close):
+            b.setAutoDefault(False)                     # 검색 칸에서 Enter = 검색 (전엔 '목록 새로 받기'가 눌려 목록이 비었음)
 
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)

@@ -763,6 +763,28 @@ def test_autoeq_blocks_own_measurement():
     pw.list_profiles, pw.named_profile_text = global_list, global_text
 
 
+def test_squig_enter():
+    """측정 검색 칸에서 Enter = 검색 (전엔 기본 단추 '목록 새로 받기'가 눌려 목록이 비었음)."""
+    from types import SimpleNamespace as NS
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from app.core.squig import SquigDB, SquigPhone
+    from app.ui.squig_dialog import SquigDialog
+    db = SquigDB("Earphones Archive (IEMs)", "u", "5128", "/", "https://x/")
+    phones = [SquigPhone(db, "Moondrop", "Blessing 3", "Moondrop Blessing 3", key="moondropblessing3")]
+    forced = []
+    ix = NS(blocked=set(), cache=TMP, dbs=[db], failed=[], mark_blocked=lambda d: None, phones=lambda: phones,
+            progress=lambda: (1, 1, 0, True), start=lambda force=False: forced.append(force), version=1)
+    d = SquigDialog(None, "5128", None, index=ix)
+    d.show()
+    d.search_ed.setText("blessing")
+    QTest.keyClick(d.search_ed, Qt.Key.Key_Return)
+    app.processEvents()
+    assert d.table.rowCount() == 1 and True not in forced and d.isVisible(), (d.table.rowCount(), forced)
+    assert d.table.item(0, 3).text() == "이어폰", "사이트 이름의 (IEMs) 로 종류를 앎"
+    d.close()
+
+
 def test_target_after_measurement():
     """측정을 불러온 다음 타겟: 이어폰 = Harman 2025 MoA, 헤드폰 · 모름 = 5128 DF. 고른 대로 · 다시 불러오면 쓰던 타겟."""
     from types import SimpleNamespace as NS
@@ -770,6 +792,9 @@ def test_target_after_measurement():
     from app.ui import tab_device as td
     db = lambda t: SquigDB("s", "u", t, "/", "https://x/")
     assert [db(t).known_kind for t in ("IEMs", "Headphones", "Earbuds", "5128", "")] == ["IEM", "HP", "IEM", None, None]
+    site = lambda s, f="/": SquigDB(s, "u", "5128", f, "https://x/")   # 분류 칸이 '5128' 뿐 → 사이트 이름으로
+    assert [site("Earphones Archive (IEMs)").known_kind, site("Earphones Archive (headphones)", "/headphones/").known_kind,
+            site("Earphones Archive (headphones)").known_kind, site("listener", "/5128/").known_kind] == ["IEM", "HP", "HP", None]
     w = pw.ProcessorWindow()
     _sync(w)
     w.setup = chains.Setup()
