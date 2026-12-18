@@ -1591,7 +1591,8 @@ class ProcessorWindow(QMainWindow):
         if isinstance(self.chain_cb.itemData(i), int):
             self.chain_cb.setItemText(i, self._chain_title(c))
 
-    MENU_GROUPS = (("peq", "basic", "geq"), ("preset", "vst", "convolution"), ("room", "text"))     # 크로스피드 등은 DSP 탭에서
+    # 크로스피드 등은 DSP 탭에서. 방 보정(room)은 아직 안 내놓음 (12-18 사용자 결정): 메뉴에만 없고, 이미 있는 블록 · 1.x 에서 옮긴 것은 그대로 작동
+    MENU_GROUPS = (("peq", "basic", "geq"), ("preset", "vst", "convolution"), ("text",))
 
     def show_add_menu(self):
         self._add_menu().exec(self.btn_add.mapToGlobal(self.btn_add.rect().bottomLeft()))

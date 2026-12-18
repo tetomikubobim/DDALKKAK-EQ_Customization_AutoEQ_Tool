@@ -1332,6 +1332,7 @@ def test_loudness_block_and_dither():
         w._fill_chains(select=0)
         w.show()
         assert "loudness" not in sum(w.MENU_GROUPS, ()) and w.tabs.tabText(w._dsp_tab) == "DSP"
+        assert "room" not in sum(w.MENU_GROUPS, ()), "방 보정은 아직 메뉴에 안 내놓음"
         w.show_dsp()
         d = w.dsp
         assert not d.loudness.isEnabled() and not d.checks["loudness"].isChecked()
