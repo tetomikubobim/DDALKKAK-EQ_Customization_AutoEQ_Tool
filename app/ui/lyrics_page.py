@@ -1,7 +1,9 @@
 """
 '가사' 탭: 지금 재생 중인 곡(core/now_playing.py)의 싱크 가사(core/lyrics.py)를 보여 줌.
 기본 화면 = lyrics_view.py, 키네틱 타이포그래피 = lyrics_stage.py (켜면 이 탭에서는 월페이퍼가 쉼 — wallpaper_page.tab_changed).
-탭이 보일 때만 곡을 보고 가사를 찾음. 설정은 앱 설정(ui_prefs)의 "lyrics" 하나에: pron · trans · size · art.
+작은 창 = lyrics_mini.py. 탭이나 작은 창이 보일 때만 곡을 보고 가사를 찾음.
+자동 싱크 = core/lyrics_sync.py (늘 다른 가사와 비교 · 보기 메뉴에서 켜면 스템EQ 의 보컬로, 기본 끔). 곡마다 한 번, 직접 맞춘 곡은 안 건드림.
+설정은 앱 설정(ui_prefs)의 "lyrics" 하나에: pron · trans · size · art · mini · vocal_sync.
 """
 from __future__ import annotations
 
@@ -13,15 +15,17 @@ from PySide6.QtGui import QActionGroup, QColor, QFontMetrics, QImage, QKeySequen
 from PySide6.QtWidgets import (QCheckBox, QDialog, QFrame, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPushButton,
                                QStackedWidget, QVBoxLayout, QWidget)
 
-from ..core import llm, lyrics as ly, lyrics_llm, now_playing, ui_prefs
+from ..core import llm, lyrics as ly, lyrics_llm, lyrics_sync, now_playing, ui_prefs
 from . import theme
 from .common import ElideLabel, button_row, hint, muted_label, plain_tip, toast
+from .lyrics_mini import MiniLyrics
 from .lyrics_motion import NAMES
 from .lyrics_stage import LyricsStage
 from .lyrics_view import SIZES, LyricsView, cover_palette
 from .theme import role
 
-DEFAULTS = {"pron": False, "trans": True, "size": 1, "art": False}
+DEFAULTS = {"pron": False, "trans": True, "size": 1, "art": False, "mini": {}, "vocal_sync": False}
+VOCAL_EVERY_S = 3.0             # 보컬로 맞추기: 모은 것을 이만큼마다 다시 봄
 SETTLE_S = 0.15                 # 곡이 바뀐 직후엔 제목 · 가수가 따로 오므로 잠깐 기다렸다 찾음
 OFFSET_STEP = 0.5
 SOURCES = {"alsong": "알송", "lrclib": "LRCLIB"}
@@ -228,6 +232,10 @@ class LyricsPage(QWidget):
         self._look_asked = False
         self._cover_of: tuple | None = None
         self.picker: LyricsPicker | None = None
+        self.mini: MiniLyrics | None = None
+        self._shown = False                               # 탭이 보이는지 (최소화하면 False)
+        self._img: QImage | None = None
+        self._sync = self._sync_state("")                 # 이 곡에서 자동 싱크가 한 일
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -271,6 +279,9 @@ class LyricsPage(QWidget):
         self.btn_pick = QPushButton("가사 고르기…")
         self.btn_pick.setToolTip("다른 가사로 바꾸거나 직접 검색해요")
         self.btn_tr = QPushButton("번역")
+        self.btn_mini = QPushButton("작은 창")
+        self.btn_mini.setCheckable(True)
+        self.btn_mini.setToolTip("가사만 작은 창으로 띄워요. 배경이 비치고 늘 맨 위에 있어요")
         self.btn_show = QPushButton("보기 ▾")
         menu = self.show_menu = QMenu(self.btn_show)
         self.act_pron = menu.addAction("발음 줄")
@@ -288,6 +299,15 @@ class LyricsPage(QWidget):
             a.setChecked(i == size)
             group.addAction(a)
             self.size_acts.append(a)
+        menu.addSeparator()
+        self.act_vocal = menu.addAction("보컬 듣고 싱크 맞추기 (스템 필요)")
+        self.act_vocal.setToolTip("스템EQ 가 켜져 있으면, 보컬이 시작되는 곳을 듣고 가사 줄과 맞춰요 (곡마다 한 번).\n"
+                                  "소리는 PC 밖으로 나가지 않아요. 직접 +/− 로 맞춘 곡은 건드리지 않아요.\n"
+                                  "(이것과 별개로, 같은 곡의 다른 가사들과 비교해서 맞추는 것은 늘 해요)")
+        self.act_vocal.setCheckable(True)
+        self.act_vocal.setChecked(bool(d["vocal_sync"]))
+        self.act_vocal.toggled.connect(lambda on: (put(vocal_sync=on), self._show_offset()))
+        menu.setToolTipsVisible(True)
         menu.addSeparator()
         sub = self.theme_menu = menu.addMenu("키네틱 테마 (이 곡)")
         group2 = QActionGroup(sub)
@@ -308,9 +328,9 @@ class LyricsPage(QWidget):
         bar = self.bar = QFrame()
         bar.setObjectName("card")
         bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        bl = button_row(self.cover, names, *self.keys.values(), theme.SP3, muted_label("싱크"), self.btn_late, self.offset_lb, self.btn_early, theme.SP2,
-                        self.btn_tr, self.btn_pick, self.btn_show, theme.SP2, self.chk_art, stretch=False)
-        bl.setStretch(1, 1)
+        bl = button_row(self.cover, *self.keys.values(), names, theme.SP3, muted_label("싱크"), self.btn_late, self.offset_lb, self.btn_early, theme.SP2,
+                        self.btn_tr, self.btn_pick, self.btn_mini, self.btn_show, theme.SP2, self.chk_art, stretch=False)
+        bl.setStretch(bl.indexOf(names), 1)             # 단추는 곡명 앞: 제목 길이가 바뀌어도 자리가 안 움직임
         self.seek_bar = SeekBar()
         self.seek_bar.seek.connect(lambda t: self.watcher.seek(t + self.win.stems.delay_s()))
         col = QVBoxLayout(bar)
@@ -328,12 +348,13 @@ class LyricsPage(QWidget):
         QShortcut(QKeySequence(Qt.Key.Key_PageDown), self, activated=lambda: self.nudge(-OFFSET_STEP))
         self.btn_pick.clicked.connect(lambda: self.open_picker())
         self.btn_tr.clicked.connect(lambda: self.translate())
+        self.btn_mini.clicked.connect(lambda: self.toggle_mini())
         self.btn_show.clicked.connect(lambda: self.show_menu.popup(
             self.btn_show.mapToGlobal(QPoint(0, -self.show_menu.sizeHint().height() - 4))))
         self.act_pron.toggled.connect(lambda on: (put(pron=on), self._show_lines()))
         self.act_trans.toggled.connect(lambda on: (put(trans=on), self._show_lines()))
         for i, a in enumerate(self.size_acts):
-            a.triggered.connect(lambda _c=False, i=i: (put(size=i), self.view.set_scale(SIZES[i][1])))
+            a.triggered.connect(lambda _c=False, i=i: (put(size=i), [v.set_scale(SIZES[i][1]) for v in self.views()]))
         self.chk_art.toggled.connect(lambda on: self.set_art(on))
         self._poll = QTimer(self)
         self._poll.setInterval(100)
@@ -341,18 +362,131 @@ class LyricsPage(QWidget):
         self._show_song()
         self._show_lines()
 
-    # ---------- 탭이 보일 때만 ----------
+    # ---------- 탭이나 작은 창이 보일 때만 ----------
     def showEvent(self, e):  # noqa: N802
         super().showEvent(e)
-        self.watcher.start()
-        self._poll.start()
+        self._shown = True
+        self._run_state()
 
     def hideEvent(self, e):  # noqa: N802
         super().hideEvent(e)
-        self._poll.stop()
-        self.watcher.stop()
+        self._shown = False
+        self._run_state()
+
+    def mini_on(self) -> bool:
+        return self.mini is not None and self.mini.isVisible()
+
+    def live(self) -> bool:
+        return self._shown or self.mini_on()
+
+    def wants_levels(self) -> bool:
+        """앱 창이 안 보여도 레벨이 필요한지 (작은 창의 키네틱)."""
+        return self.mini_on() and self.mini.art
+
+    def views(self) -> list[LyricsView]:
+        return [self.view] + ([self.mini.view] if self.mini is not None else [])
+
+    def stages(self) -> list[LyricsStage]:
+        return [self.stage] + ([self.mini.stage] if self.mini is not None else [])
+
+    def _run_state(self):
+        if self.live():
+            self.watcher.start()
+            self._poll.start()
+        else:
+            self._poll.stop()
+            self.watcher.stop()
+
+    # ---------- 자동 싱크 ----------
+    @staticmethod
+    def _sync_state(key: str) -> dict:
+        now = time.monotonic()
+        return {"key": key, "asked": False, "a": "", "heard": [], "since": None, "last": now, "seen": now, "v": "", "v_done": False}
+
+    def _sync_apply(self, track: ly.Track, off: float, how: str):
+        if self.track is not None and track.key == self.track.key:
+            self.offset = off
+        self.finder.store.set_offset(track, off, by=how)
+        self._show_offset()
+
+    def _sync_poll(self):
+        got = self.finder.poll_sync()
+        while got is not None:                               # 다른 가사와 비교 결과 (곡이 바뀐 뒤에 올 수도 있음)
+            track, off, votes, n = got
+            store = self.finder.store
+            store.set_sync_checked(track)
+            if off is not None and off != 0 and store.offset_by(track) in ("", "auto"):
+                self._sync_apply(track, off, "auto")
+            if self.track is not None and track.key == self._sync["key"]:
+                self._sync["a"] = f"다른 가사 {votes}개가 같은 값이에요" if off is not None else f"다른 가사와 비교했지만 모르겠어요 ({n}개)"
+                self._show_offset()
+            got = self.finder.poll_sync()
+        t, r = self.track, self.result
+        if t is None or r is None or not r.ok:
+            return
+        if self._sync["key"] != t.key:
+            self._sync = self._sync_state(t.key)
+        st, by = self._sync, self.finder.store.offset_by(t)
+        if by in ("user", "vocal"):
+            return
+        if not st["asked"] and not self.finder.store.sync_checked(t):
+            st["asked"] = True
+            self.finder.check_sync(t, r)
+        if not self.act_vocal.isChecked() or st["v_done"]:
+            return
+        s, delay, now = self.watcher.state, self.win.stems.delay_s(), time.monotonic()
+        if delay <= 0 or s is None or not s.playing or s.id != t.id:
+            return
+        for at, db in list(self.win.stems.helper.vocal):    # 이미 들린 것만: 그때의 곡 위치 (스템을 나누면 그만큼 늦게 들림)
+            if st["seen"] < at <= now:
+                st["heard"].append((s.position(at) - delay, db))
+                st["seen"] = at
+                st["since"] = st["since"] or now
+        if now - st["last"] < VOCAL_EVERY_S:
+            return
+        st["last"] = now
+        off, n = lyrics_sync.vocal_offset(r.lines, st["heard"])
+        if off is not None:
+            st["v_done"], st["v"] = True, f"보컬로 맞췄어요 (가사 {n}줄)"
+            self._sync_apply(t, off, "vocal")
+        elif st["since"] is not None and now - st["since"] > lyrics_sync.GIVE_UP_S:
+            st["v_done"], st["v"] = True, "보컬로는 모르겠어요 (이 곡은 그만 들어요)"
+            self._show_offset()
+
+    # ---------- 작은 창 ----------
+    def toggle_mini(self):
+        if self.mini_on():
+            self.mini.close()
+            return
+        if self.mini is None:
+            keys = {k: TransportButton(k, b.toolTip()) for k, b in self.keys.items()}
+            for k, b in keys.items():
+                b.clicked.connect(lambda _c=False, k=k: self.press(k))
+            m = self.mini = MiniLyrics(self.clock, keys, prefs()["mini"], lambda d: put(mini=d))
+            m.view.scale = self.view.scale
+            m.changed.connect(lambda: self._mini_changed())
+            m.open_app.connect(lambda: self._open_app())
+            m.stage.set_theme(self.stage.want, self.stage.hot)
+            self._show_song(self._img)
+            self._show_lines()
+            self._show_keys(self.watcher.state)
+        self.mini.show()
+
+    def _mini_changed(self):
+        self.btn_mini.setChecked(self.mini_on())
+        self._run_state()
+        self.win.run_meter()
+        self._auto_look()
+
+    def _open_app(self):
+        self.win.tabs.setCurrentIndex(self.win._lyrics_tab)
+        self.win.tray.show_window()
 
     def shutdown(self):
+        if self.mini is not None:
+            self.mini.close()
+            self.mini.deleteLater()
+            self.mini = None
         self._poll.stop()
         self.finder.cancel()
         self.watcher.stop(2.0)
@@ -375,9 +509,11 @@ class LyricsPage(QWidget):
 
     def set_levels(self, peaks, bands=None):
         """엔진의 레벨 미터 · 대역별 크기 (None = 소리 없음 · 엔진 없음)."""
-        if self.stage.isVisible():
-            self.stage.beat = self._beat.push(max(peaks) if peaks else None)
-            self.stage.spec.push(bands)
+        on = [s for s in self.stages() if s.isVisible()]
+        beat = self._beat.push(max(peaks) if peaks else None) if on else 0.0
+        for s in on:
+            s.beat = beat
+            s.spec.push(bands)
 
     # ---------- 시간 ----------
     def clock(self) -> float:
@@ -390,17 +526,18 @@ class LyricsPage(QWidget):
         self.watcher.press(what)
 
     def _show_keys(self, s):
-        for k, b in self.keys.items():
-            ok = s is not None and getattr(s, "can_" + k)
-            if b.isEnabled() != ok:
-                b.setEnabled(ok)
-        self.keys["toggle"].set_playing(s is not None and s.playing)
+        for keys in [self.keys] + ([self.mini.keys] if self.mini is not None else []):
+            for k, b in keys.items():
+                ok = s is not None and getattr(s, "can_" + k)
+                if b.isEnabled() != ok:
+                    b.setEnabled(ok)
+            keys["toggle"].set_playing(s is not None and s.playing)
 
     def nudge(self, d: float):
         if self.track is None or self.result is None or not self.result.ok:
             return
         self.offset = max(-ly.MAX_OFFSET, min(ly.MAX_OFFSET, round(self.offset + d, 1)))
-        self.finder.store.set_offset(self.track, self.offset)
+        self.finder.store.set_offset(self.track, self.offset)     # 직접 맞춘 곡: 자동 싱크는 손 뗌
         self._show_offset()
 
     # ---------- 곡 · 가사 ----------
@@ -417,7 +554,8 @@ class LyricsPage(QWidget):
                 self._pending = (s.id, time.monotonic())
             elif time.monotonic() - self._pending[1] >= SETTLE_S:
                 self._set_track(ly.Track(s.title, s.artist, s.album, s.app, s.duration))
-        self.stage.playing = s is not None and s.playing
+        for v in self.stages():
+            v.playing = s is not None and s.playing
         self.view.can_seek = s is not None and s.can_seek
         self._show_keys(s)
         self.seek_bar.set_state(self.song.position(s) - self.win.stems.delay_s() if s else 0.0, s.duration if s else 0.0, self.view.can_seek)
@@ -436,6 +574,7 @@ class LyricsPage(QWidget):
             else:
                 self._use_look(look[1])
             self._look_asked = False
+        self._sync_poll()
         c = self.watcher.cover
         if c is not None and self.track is not None and c[0] == self.track.id and c is not self._cover_of:
             self._cover_of = c
@@ -460,7 +599,7 @@ class LyricsPage(QWidget):
     def ai_changed(self):
         """AI 설정을 바꾼 뒤."""
         r = self.result
-        if self.isVisible() and r is not None and r.ok and llm.prefs()["auto_tr"] and lyrics_llm.available() and lyrics_llm.needs_translation(r.lines):
+        if self.live() and r is not None and r.ok and llm.prefs()["auto_tr"] and lyrics_llm.available() and lyrics_llm.needs_translation(r.lines):
             self.finder.translate(self.track, r)
         self._auto_look()
         self._show_tr()
@@ -503,7 +642,8 @@ class LyricsPage(QWidget):
 
     # ---------- 키네틱 테마 ----------
     def _use_look(self, look: dict):
-        self.stage.set_theme(look.get("theme", ""), look.get("words", ()))
+        for s in self.stages():
+            s.set_theme(look.get("theme", ""), look.get("words", ()))
 
     def _show_theme(self):
         ok, any_, busy = self.result is not None and self.result.ok, self.track is not None and self.result is not None, self.track is not None and self.track.key in self.finder._look_busy
@@ -539,7 +679,7 @@ class LyricsPage(QWidget):
     def _auto_look(self):
         """설정에서 켰으면, 키네틱 화면을 볼 때 곡마다 한 번 AI 에 물음."""
         r = self.result
-        if r is not None and r.ok and self.track is not None and self.chk_art.isChecked() and self.isVisible() \
+        if r is not None and r.ok and self.track is not None and (self.chk_art.isChecked() and self._shown or self.wants_levels()) \
                 and llm.prefs()["auto_look"] and lyrics_llm.available() and not self.finder.store.look(self.track):
             self.finder.ask_look(self.track, r, auto=True)
 
@@ -577,8 +717,9 @@ class LyricsPage(QWidget):
         ok = self.result is not None and self.result.ok
         lines = self.result.lines if ok else []
         dur = self.track.duration if self.track else 0.0
-        self.stage.waiting = self.track is not None and self.result is None
-        for v in (self.view, self.stage):
+        for s in self.stages():
+            s.waiting = self.track is not None and self.result is None
+        for v in self.views() + self.stages():
             v.set_lines(lines, self.act_pron.isChecked(), self.act_trans.isChecked(), dur, self._message())
         t = self.track
         sub = [t.artist] if t and t.artist else []
@@ -595,11 +736,25 @@ class LyricsPage(QWidget):
     def _show_offset(self):
         ok = self.result is not None and self.result.ok
         self.offset_lb.setText(f"{self.offset:+.1f}초" if self.offset else "0초")
+        tip = "이 곡의 싱크 보정 (곡마다 기억해요)"
+        t, by = self.track, self.finder.store.offset_by(self.track) if ok else ""
+        if ok and by == "user":
+            tip += "\n직접 맞춘 곡이라 자동 싱크는 쉬어요"
+        elif ok:
+            st = self._sync if self._sync["key"] == t.key else self._sync_state("")
+            if by == "vocal":
+                tip += "\n자동 싱크: " + (st["v"] or "보컬로 맞춘 값이에요")
+            elif self.act_vocal.isChecked():
+                tip += "\n보컬 싱크: " + (st["v"] or ("보컬을 듣는 중…" if self.win.stems.delay_s() > 0 else "스템EQ 를 켜면 보컬을 듣고 맞춰요"))
+            if by != "vocal":
+                tip += "\n다른 가사와 비교: " + (st["a"] or ("비교 중…" if st["asked"] else "이미 비교한 곡이에요" if self.finder.store.sync_checked(t)
+                                                          else "가사를 찾으면 비교해요"))
+        self.offset_lb.setToolTip(tip)
         self.btn_early.setEnabled(ok)
         self.btn_late.setEnabled(ok)
 
     def _show_song(self, img: QImage | None = None):
-        t = self.track
+        t, self._img = self.track, img
         self.title_lb.set_full(t.title if t else "재생 중인 곡이 없어요")
         self.title_lb.setToolTip(plain_tip(t.title) if t else "")
         dpr = self.devicePixelRatioF()
@@ -619,9 +774,12 @@ class LyricsPage(QWidget):
         p.end()
         pm.setDevicePixelRatio(dpr)
         self.cover.setPixmap(pm)
-        self.view.pal = cover_palette(img)
-        self.view.update()
-        self.stage.set_song(t.title if t else "", t.artist if t else "", self.view.pal)
+        pal = cover_palette(img)
+        for v in self.views():
+            v.pal = pal
+            v.update()
+        for s in self.stages():
+            s.set_song(t.title if t else "", t.artist if t else "", pal)
 
     # ---------- 직접 고르기 ----------
     def open_picker(self):

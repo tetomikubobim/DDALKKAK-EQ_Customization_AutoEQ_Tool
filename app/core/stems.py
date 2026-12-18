@@ -18,6 +18,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -304,6 +305,7 @@ class Helper:
         self.gpu = self.error = ""
         self.ms = 0.0
         self.stats: dict[str, dict] = {}   # 장치 id → {"ms", "worst", "ahead", "missed", "flag", "delay", "t"}
+        self.vocal: deque = deque(maxlen=4000)   # (들리는 때 monotonic, 보컬 dB) 50 ms 마다 — 가사 자동 싱크용 (최근 200초)
 
     def running(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
@@ -376,6 +378,10 @@ class Helper:
                 self.error = w[1] if len(w) > 1 else ""
                 if self.state == "loading":
                     self.state = "error"
+            elif w[0] == "voc":                        # 장치 · 앞ms · 간격ms · dB×10 ...
+                at, step = time.monotonic() + float(w[2]) / 1000, float(w[3]) / 1000
+                for i, v in enumerate(w[4].split()):
+                    self.vocal.append((at + i * step, int(v) / 10))
             elif w[0] == "stat":
                 self.ms = float(w[2])
                 self.stats[w[1]] = {"ms": float(w[2]), "worst": float(w[3]), "ahead": float(w[5]), "missed": int(w[6]),

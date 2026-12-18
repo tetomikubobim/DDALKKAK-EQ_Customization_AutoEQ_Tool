@@ -448,8 +448,8 @@ def test_group_blocks():
     hp.children[0].enabled = False
     text, _ = chains.build_text(s, d)
     assert "Filter" not in text and "(off) PEQ" in text
+    spk.enabled, hp.children[0].enabled = True, True
     if CHECK.is_file():                                   # 엔진도 그대로 읽음
-        spk.enabled, hp.children[0].enabled = True, True
         text, _ = chains.build_text(s, d)
         (d / "config.txt").write_text(text, "utf-8")
         db, err = ar.engine_response(d / "config.txt", GRID, "", 2, exe=CHECK)

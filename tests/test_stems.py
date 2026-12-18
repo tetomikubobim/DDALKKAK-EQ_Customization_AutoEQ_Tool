@@ -209,6 +209,18 @@ def test_helper():
     assert n[0] == 3 and h.error, "몇 번 다시 켜 보고 그만"
 
 
+
+def test_vocal_levels():
+    """DdkStem 의 voc 줄: 보컬 크기를 들리는 때와 함께 모음 (가사 자동 싱크용)."""
+    import time
+    h = stems.Helper(command=lambda folder: ["없음"])
+    a = time.monotonic()
+    h._line(["voc", "dev", "500", "50", "-200 -315 -1200"])
+    h._line(["voc", "dev", "x", "50", "1"])                 # 깨진 줄은 무시
+    v = list(h.vocal)
+    assert [d for _t, d in v] == [-20.0, -31.5, -120.0]
+    assert a + 0.5 <= v[0][0] <= time.monotonic() + 0.5 and abs(v[1][0] - v[0][0] - 0.05) < 1e-9
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

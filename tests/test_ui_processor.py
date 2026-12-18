@@ -1841,6 +1841,46 @@ def test_lyrics_page():
         p.keys["next"].click()
         assert p.watcher._todo == "next"
         p.bar.grab()
+        # 자동 싱크: 다른 가사와 비교는 곡마다 한 번, 보컬(스템)이 있으면 그것이 우선, 직접 맞춘 곡은 손 뗌
+        from app.core import lyrics_sync as ls_
+        assert not hasattr(p, "act_sync") and not p.act_vocal.isChecked() and "스템 필요" in p.act_vocal.text(), "보컬은 기본 끔"
+        p.act_vocal.setChecked(True)
+        asked, old_check, old_vo, old_delay = [], p.finder.check_sync, ls_.vocal_offset, w.stems.delay_s
+        p.finder.check_sync = lambda t, r: asked.append(t.key)
+        try:
+            p.finder.store.set_offset(p.track, 0.0, by="")
+            p._sync = p._sync_state("")
+            p.poll()
+            p.poll()
+            assert asked == [p.track.key], "한 번만 물음"
+            assert "비교 중" in p.offset_lb.toolTip() and "스템EQ 를 켜면" in p.offset_lb.toolTip()
+            p.finder._sync_out.append((p.track, 1.2, 3, 4))
+            p.poll()
+            assert p.offset == 1.2 and p.finder.store.offset_by(p.track) == "auto" and p.finder.store.sync_checked(p.track)
+            assert "3개" in p.offset_lb.toolTip()
+            # 보컬: 스템이 나누는 중이고 재생 중이면 들은 것을 모아서 맞춤
+            heard = []
+            ls_.vocal_offset = lambda lines, h: (heard.append(list(h)), (0.4, 7))[1]
+            w.stems.delay_s = lambda: 0.5
+            state(20.0, playing=True)
+            now = time.monotonic()
+            w.stems.helper.vocal.extend([(now - 0.2, -20.0), (now + 5, -20.0)])    # 아직 안 들린 것은 안 씀
+            p._sync["last"], p._sync["seen"] = 0.0, now - 1    # 곡이 나오기 전 것은 원래 안 씀
+            p.poll()
+            assert heard and len(heard[0]) == 1 and abs(heard[0][0][0] - 19.3) < 0.2, heard
+            assert p.offset == 0.4 and p.finder.store.offset_by(p.track) == "vocal" and "보컬로 맞췄어요" in p.offset_lb.toolTip()
+            p.finder._sync_out.append((p.track, 2.0, 3, 3))
+            p.poll()
+            assert p.offset == 0.4, "보컬로 맞춘 곡은 비교 결과로 안 바꿈"
+            p.nudge(0.5)
+            assert p.finder.store.offset_by(p.track) == "user" and "직접 맞춘 곡" in p.offset_lb.toolTip()
+        finally:
+            p.finder.check_sync, ls_.vocal_offset, w.stems.delay_s = old_check, old_vo, old_delay
+            w.stems.helper.vocal.clear()
+            p.act_vocal.setChecked(False)
+        state(11.0)
+        p.offset = 0.0
+        p.finder.store.set_offset(p.track, 0.0, by="")
         # 싱크 보정은 곡마다 기억
         p.nudge(3.5)
         v.tick()
@@ -2032,6 +2072,40 @@ def test_lyrics_page():
         assert w.backdrop.here and not p.watcher.running, "다른 탭은 그대로"
         w.tabs.setCurrentIndex(w._lyrics_tab)
         p.chk_art.setChecked(False)
+        # 작은 창: 같은 가사 · 색, 앱 창을 숨겨도 계속. 키네틱일 때만 레벨을 씀
+        from PySide6.QtCore import QRect
+        from app.ui import lyrics_mini as lmini
+        p.btn_mini.click()
+        m = p.mini
+        assert m.isVisible() and p.btn_mini.isChecked() and [r.text for r in m.view.rows] == [r.text for r in v.rows] and m.view.pal is v.pal
+        assert m.view.isVisible() and not m.stage.isVisible() and m.keys["next"].isEnabled()
+        m.keys["next"].click()
+        assert p.watcher._todo == "next"
+        m.bg.setValue(0)
+        m.grab()
+        m.bg.setValue(70)
+        w.hide()
+        assert p.watcher.running and p._poll.isActive() and not w._meter_timer.isActive()
+        m.chk_art.setChecked(True)
+        assert m.stage.isVisible() and not m.view.isVisible() and not m.bg.isEnabled() and w._meter_timer.isActive() and not p.chk_art.isChecked()
+        p.set_theme("neon")
+        assert m.stage.look.name == "neon" == p.stage.look.name
+        p.chk_art.setChecked(False)
+        m.grab()
+        m.setGeometry(40, 50, 500, 160)
+        assert m.edges_at(QPoint(2, 2)) == Qt.Edge.LeftEdge | Qt.Edge.TopEdge and not m.edges_at(QPoint(250, 80))
+        m.btn_close.click()
+        assert not p.watcher.running and not w._meter_timer.isActive() and not p.btn_mini.isChecked()
+        assert lp.prefs()["mini"] == {"rect": [40, 50, 500, 160], "bg": 70, "art": True}
+        w.show()
+        p.btn_mini.click()
+        assert p.mini is m and m.isVisible()
+        m.chk_art.setChecked(False)
+        m.close()
+        sc = [QRect(0, 0, 1920, 1040)]
+        assert lmini.place([100, 100, 500, 200], sc) == QRect(100, 100, 500, 200)
+        for bad in (None, [5000, 100, 500, 200], ["x"], [0, 0, 0, 0]):
+            assert sc[0].contains(lmini.place(bad, sc)), bad
         # 못 찾은 곡 · 곡이 없어짐
         FakeFinder.found = False
         state(0, "다른 곡")

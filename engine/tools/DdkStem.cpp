@@ -4,6 +4,7 @@
 //   DdkStem file <모델 폴더> <in.f32> <out.f32> <rate> <delay ms>   파일로 실시간 흉내 (시험용, 인터리브 2채널 → 12채널)
 // 표준 입력: "devices id,id"  (바꾸기) · "quit"
 // 표준 출력 (UTF-8, 탭 구분): gpu 이름 MB · loading · ready ms · stat 장치 ms 최대ms 간격ms 앞보기ms 늦은프레임 켜짐 늦춤ms · slow ms · unsupported 이름 · error 글
+//   · voc 장치 앞ms 간격ms "dB×10 ..."  (보컬 크기, 첫 값이 지금부터 앞ms 뒤에 들림 — 앱의 가사 자동 싱크용)
 //
 // --six = 여섯 갈래 모델(htdemucs_6s). 없으면 네 갈래(htdemucs), 기타 · 피아노 자리는 0.
 // 모델 = HTDemucs (Meta, MIT). 7.8초 창을 조금씩 밀면서 창의 끝부분만 씀 → 늦춤 = 간격 + 앞보기 + 계산 시간.
@@ -569,6 +570,30 @@ bool WarmUp(Separator& sep, double& ms, std::wstring& err)
 	return true;
 }
 
+// 방금 쓴 스템 [from, to) 의 보컬(네 번째 갈래, 채널 6 · 7) 크기를 50 ms 마다. 엔진이 원음을 늦추는 중이면 그만큼 늦게 들림
+void VocalLevels(Device& d, int64_t from, int64_t to, uint32_t rate)
+{
+	StemShm* s = d.shm;
+	const int step = static_cast<int>(rate / 20);
+	if (to - from < step || to - from > kStemRing / 2)
+		return;
+	const int64_t w = static_cast<int64_t>(s->writePos.load(std::memory_order_acquire));
+	const int64_t delay = s->active.load() ? static_cast<int64_t>(s->delayFrames.load()) : 0;
+	std::wstring line = L"voc\t" + d.id + L"\t" + Ms(static_cast<double>(from + delay - w) * 1000.0 / rate) + L"\t" + Ms(step * 1000.0 / rate) + L"\t";
+	for (int64_t k = from; k + step <= to; k += step)
+	{
+		double sq = 0;
+		for (int64_t i = k; i < k + step; i++)
+			for (int c = 6; c < 8; c++)
+			{
+				const double v = s->stem[c][i & (kStemRing - 1)];
+				sq += v * v;
+			}
+		line += std::to_wstring(std::lround(100 * std::log10(sq / (2.0 * step) + 1e-12))) + (k + 2 * step <= to ? L" " : L"");
+	}
+	Out(line);
+}
+
 int RunLive(Separator& sep, double runMs)
 {
 	std::vector<std::unique_ptr<Device>> devs;
@@ -632,6 +657,7 @@ int RunLive(Separator& sep, double runMs)
 				continue;
 			const double a = NowMs();
 			int64_t pos = 0;
+			const int64_t was = static_cast<int64_t>(s->stemPos.load());
 			std::wstring err;
 			if (!d->stream.Run(sep, plan, [&](int c, int64_t i, float v) { s->stem[c][i & (kStemRing - 1)] = std::isfinite(v) ? v : 0.0f; }, pos, err))
 			{
@@ -648,6 +674,7 @@ int RunLive(Separator& sep, double runMs)
 			failures = 0;
 			s->stemPos.store(static_cast<uint64_t>(pos), std::memory_order_release);
 			s->helperTick.store(GetTickCount64());
+			VocalLevels(*d, was, pos, rate);
 			const double ms = NowMs() - a;
 			if (ms > 15)   // 조용해서 안 돌린 것은 빼고
 				runMs += (ms - runMs) * (ms > runMs ? 0.3 : 0.05);   // 느려지면 빨리, 빨라지면 천천히 따라감

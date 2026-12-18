@@ -10,7 +10,7 @@ import json
 import re
 from typing import Callable
 
-from .lyrics_sources import Line, Query
+from .lyrics_sources import Line, Query, clean_artist, looks_like_channel
 
 Ask = Callable[[str, str, int, float], str]
 _ask: Ask | None = None
@@ -125,7 +125,10 @@ THEMES = {
     "retro": "햇살과 무지개 줄무늬, 따뜻하고 흥겨운 노래", "mono": "흑백 기하 도형, 차갑고 세련되거나 담담한 노래",
     "fire": "타오르는 불꽃, 뜨겁고 격한 노래 · 록 · 투지", "water": "물속의 빛과 물결, 시원하거나 맑고 몽환적인 노래 · 여름",
     "holo": "무지갯빛 홀로그램, 세련된 아이돌 · 전자 팝", "comic": "만화 집중선과 폭발, 신나고 익살스러운 노래 · 애니메이션",
-    "sakura": "흩날리는 벚꽃, 봄 · 설렘 · 이별", "space": "은하와 별 사이 비행, 웅장하거나 그리운 노래"}
+    "sakura": "흩날리는 벚꽃, 봄 · 설렘 · 이별", "space": "은하와 별 사이 비행, 웅장하거나 그리운 노래",
+    "rain": "빗줄기와 흐린 빛망울, 잔잔하고 쓸쓸한 발라드 · 비 · 그리움", "synth": "노을 속 야자수와 도시, 시티팝 · 신스웨이브 · 드라이브",
+    "grunge": "찢어 붙인 포스터와 스프레이, 거친 록 · 펑크 · 반항", "circuit": "회로와 떨어지는 픽셀, 보컬로이드 · 전자음악 · 게임",
+    "snow": "내리는 눈과 반짝임, 겨울 · 크리스마스 · 포근한 노래"}
 LOOK_SYSTEM = "당신은 가사 영상 디자이너입니다. 설명 없이 JSON 한 개만 출력합니다."
 LOOK_PROMPT = """노래 "{title}" ({artist}) 의 가사를 읽고, 움직이는 가사 화면의 테마와 크게 강조할 낱말을 고르세요.
 
@@ -181,15 +184,19 @@ FIX_PROMPT = """미디어 플레이어(유튜브, 스포티파이 등)가 알려
 - candidates: 검색에 쓸 후보를 가능성 높은 순으로 최대 3개. 각각 {{"title": "", "artist": ""}}.
   같은 곡의 다른 표기(원어 / 한국어에서 쓰는 표기 / 영어)가 있으면 후보로 넣는다.
 - 지어내지 않는다. 확실하지 않으면 입력을 정리만 해서 쓴다.
+- lang: 노래의 언어 (ja, ko, en, zh, other).
+- korean: 일본 노래(ja)이고 가수를 알 때만 채우고, 아니면 빈 배열. 한국 사람이 올린 한글 제목으로 최대 3개, 이 순서로:
+  한국에서 알려진 제목이나 자연스러운 한국어 번역 (예: 夜に駆ける -> 밤을 달리다), 다른 흔한 번역, 한글 발음 (예: 요루니 카케루).
+  artist 는 가수의 한글 표기 (예: YOASOBI -> 요아소비).
 
-출력 형식: {{"is_music": true, "candidates": [{{"title": "", "artist": ""}}]}}"""
+출력 형식: {{"is_music": true, "lang": "", "candidates": [{{"title": "", "artist": ""}}], "korean": [{{"title": "", "artist": ""}}]}}"""
 
 
 def fix_query(title: str, artist: str) -> list[Query] | None:
     """못 찾은 곡의 다른 검색어. None = 음악이 아님. 응답을 못 읽으면 ValueError."""
     if _ask is None:
         return []
-    text = _ask(FIX_SYSTEM, FIX_PROMPT.format(title=title[:200], artist=artist[:120] or "(없음)"), 400, 0.1)
+    text = _ask(FIX_SYSTEM, FIX_PROMPT.format(title=title[:200], artist=artist[:120] or "(없음)"), 600, 0.1)
     at = (text or "").find("{")
     try:
         d = json.JSONDecoder().raw_decode(text[at:])[0] if at >= 0 else None
@@ -199,10 +206,22 @@ def fix_query(title: str, artist: str) -> list[Query] | None:
         raise ValueError("LLM 응답을 읽지 못했어요")
     if str(d.get("is_music", True)).strip().lower() in ("false", "no", "0"):
         return None
+
+    def pairs(key):
+        rows = d.get(key)
+        return [tuple(str(c.get(k) or "").strip() for k in ("title", "artist")) for c in (rows if isinstance(rows, list) else [])
+                if isinstance(c, dict)]
     out = []
-    for c in d.get("candidates") if isinstance(d.get("candidates"), list) else []:
-        t, a = (str(c.get(k) or "").strip() for k in ("title", "artist")) if isinstance(c, dict) else ("", "")
+    for t, a in pairs("candidates"):
         for q in (Query(t, a, a), Query(t, "", a)):
             if t and q not in out:
                 out.append(q)
-    return out[:6]
+    out = out[:6]
+    if str(d.get("lang") or "").strip().lower() != "ja" and not re.search("[\u3040-\u30ff]", title + artist):
+        return out
+    known = ["" if looks_like_channel(artist) else clean_artist(artist)] + [a for _t, a in pairs("candidates")]
+    for t, a in pairs("korean")[:3]:                        # 일본 곡: 알송에 한국어 제목으로 올라온 것 (가수 표기는 제각각이라 다 봐 줌)
+        names = tuple(dict.fromkeys(x for x in [a, *known] if x))
+        if names and re.search("[\uac00-\ud7a3]", t):
+            out += [Query(t, n, names=names) for n in names[:2]]
+    return out

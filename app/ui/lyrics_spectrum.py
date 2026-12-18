@@ -172,7 +172,8 @@ STYLES = {"bars": _bars, "mirror": _mirror, "pulse": _pulse, "wave": _wave, "led
 THEMES = {"poster": ("bars", "ring", "pulse"), "neon": ("ring", "mirror", "wave"), "paper": ("pulse", "wave", "ring"), "night": ("wave", "ring", "mirror"),
           "glitch": ("led", "bars", "mirror"), "bubble": ("dots", "ring", "wave"), "retro": ("led", "ring", "bars"), "mono": ("pulse", "bars", "ring"),
           "fire": ("bars", "pulse", "ring"), "water": ("wave", "dots", "mirror"), "holo": ("ring", "wave", "led"), "comic": ("bars", "dots", "led"),
-          "sakura": ("wave", "pulse", "ring"), "space": ("ring", "mirror", "dots")}
+          "sakura": ("wave", "pulse", "ring"), "space": ("ring", "mirror", "dots"), "rain": ("wave", "dots", "pulse"), "synth": ("mirror", "ring", "bars"),
+          "grunge": ("bars", "led", "pulse"), "circuit": ("led", "mirror", "bars"), "snow": ("dots", "wave", "ring")}
 
 
 def style_at(theme: str, b: int, seed: int) -> str:

@@ -107,7 +107,7 @@ class Look:
 
 NAMES = {"poster": "포스터", "neon": "네온", "paper": "종이와 먹", "night": "밤하늘", "glitch": "글리치", "bubble": "버블",
          "retro": "레트로", "mono": "흑백 도형", "fire": "불꽃", "water": "물결", "holo": "홀로그램", "comic": "만화 효과음",
-         "sakura": "벚꽃", "space": "우주"}
+         "sakura": "벚꽃", "space": "우주", "rain": "빗방울", "synth": "신스웨이브", "grunge": "그런지", "circuit": "회로", "snow": "눈"}
 
 
 def make_look(name: str, pal: Palette, seed: int) -> Look:
@@ -206,6 +206,40 @@ def make_look(name: str, pal: Palette, seed: int) -> Look:
                     ("sans", "heavy"), ("galaxy", "warp", "planets", "galaxy"), ("road", "orbit", "spiral", "center", "focus", "arc"),
                     ("streak", "gather", "dust", "turn", "zoom"), ("implode", "dust", "zoom", "scatter"), ("", "ring", "rays", ""), ("iris", "blinds"),
                     "holo", 2, ("drift", "float"))
+    if name == "rain":
+        c1, lamp = 0.58 + (h1 - 0.5) * 0.10, hsv(0.10 if gray else h2, 0.45, 1)      # 흐린 푸른 밤 + 표지 색 가로등
+        return Look(name, (scheme(hsv(c1, 0.35, 0.16), white, lamp, hsv(c1, 0.25, 0.85)), scheme(hsv(c1, 0.20, 0.30), white, hsv(c1, 0.15, 0.95), lamp),
+                           scheme(hsv(c1 + 0.03, 0.10, 0.88), hsv(c1, 0.6, 0.22), hsv(c1, 0.55, 0.55), lamp)),
+                    ("serif", "sans", "round"), ("rain", "bokeh", "rain", "bokeh"), ("center", "column", "stairs", "focus", "wavy", "giant"),
+                    ("rise", "dust", "gather", "type", "swing"), ("melt", "fade", "dust", "wind"), ("", "", "circle", ""), ("wave", "iris", "ink"),
+                    "halo", 3, ("drift", "float"))
+    if name == "synth":
+        pk, cy, sun = hsv(0.90 + (h1 - 0.5) * 0.08, 0.70, 1), hsv(0.52 + (h2 - 0.5) * 0.06, 0.65, 1), hsv(0.08, 0.75, 1)
+        return Look(name, (scheme(hsv(0.75, 0.80, 0.16), white, pk, sun), scheme(hsv(0.83, 0.75, 0.22), white, cy, pk), scheme(hsv(0.68, 0.85, 0.10), white, sun, cy)),
+                    ("heavy", "sans", "pop"), ("palms", "skyline", "grid", "palms"), ("road", "center", "stack", "tilt", "arc", "giant", "focus"),
+                    ("streak", "zoom", "slide", "stretch", "turn"), ("zoom", "split", "turn", "scatter"), ("", "rays", "marquee", "ring"),
+                    ("blinds", "iris", "bars"), "extrude", 2, ("float", "wave"))
+    if name == "grunge":
+        hot, off, dirt = hsv(0.0, 0.85, 0.9) if gray else hsv(h1, 0.85, 0.95), hsv(0.12, 0.10, 0.90), hsv(0.08, 0.25, 0.22)
+        return Look(name, (scheme(black, off, hot, off), scheme(off, black, hot, dirt), scheme(hot, black, black, off), scheme(dirt, off, hot, hsv(h2, 0.6, 0.9))),
+                    ("heavy", "pop", "sans"), ("torn", "spray", "halftone", "torn"), ("tilt", "giant", "mix", "stack", "stairs", "focus"),
+                    ("shards", "slide", "drop", "glitch", "stretch", "zoom"), ("shatter", "fall", "split", "dust"), ("half", "", "wall", "band", "splash"),
+                    ("slash", "bars", "ink"), "flat", 1, ("shiver", "hop"))
+    if name == "circuit":
+        c = 0.47 if gray else h1                                 # 무채색 표지면 청록
+        n1, n2 = hsv(c, 0.70, 1), hsv(c + 0.5, 0.55, 1)
+        return Look(name, (scheme(hsv(c, 0.6, 0.09), white, n1, n2), scheme(QColor(8, 12, 14), white, n1, n2),
+                           scheme(hsv(c, 0.12, 0.95), hsv(c, 0.8, 0.22), hsv(c, 0.85, 0.55), hsv(c + 0.5, 0.7, 0.55))),
+                    ("sans", "heavy"), ("circuit", "pixels", "scan", "circuit"), ("stack", "road", "giant", "focus", "mix", "column", "center"),
+                    ("type", "glitch", "streak", "slide", "gather", "zoom"), ("glitch", "dust", "split", "scatter"), ("", "marquee", "band", "ring"),
+                    ("bars", "blinds"), "glow", 1, ("shiver", "float"))
+    if name == "snow":
+        ice, warm = hsv(0.56 + (h1 - 0.5) * 0.06, 0.30, 1), hsv(0.02 if gray else h2, 0.6, 0.95)
+        return Look(name, (scheme(hsv(0.62, 0.65, 0.20), white, ice, warm), scheme(hsv(0.58, 0.08, 0.97), hsv(0.62, 0.7, 0.28), hsv(0.60, 0.65, 0.6), warm),
+                           scheme(hsv(0.66, 0.55, 0.12), white, warm, ice)),
+                    ("round", "serif", "sans"), ("snow", "sparkle", "snow", "bokeh"), ("center", "column", "stairs", "wavy", "arc", "focus", "orbit"),
+                    ("dust", "rise", "gather", "swing", "pop"), ("dust", "fade", "wind", "rise"), ("", "ring", "", "circle"), ("iris", "wave"),
+                    "halo", 3, ("drift", "float"))
     acc, light = hsv(h1, 0.85, 0.92), QColor(244, 243, 240)
     return Look("mono", (scheme(light, black, acc, QColor(150, 150, 156)), scheme(black, light, acc, QColor(120, 120, 128)),
                          scheme(QColor(206, 206, 210), black, acc, white)),
@@ -223,19 +257,19 @@ def choose(pal: Palette, pace: float, seed: int) -> str:
             pts[n] += k
     if pace > 0:
         slow = pace < 2.6
-        add(1.6, *(("paper", "night", "sakura", "water") if slow else ("poster", "retro", "bubble", "mono", "neon", "holo") if pace < 5
-                   else ("glitch", "poster", "neon", "comic", "fire")))
+        add(1.6, *(("paper", "night", "sakura", "water", "rain", "snow") if slow else ("poster", "retro", "bubble", "mono", "neon", "holo", "synth") if pace < 5
+                   else ("glitch", "poster", "neon", "comic", "fire", "grunge", "circuit")))
         if slow:
-            add(0.6, "retro", "mono", "space")
-            add(-9.0, "glitch", "comic", "fire")
+            add(0.6, "retro", "mono", "space", "synth")
+            add(-9.0, "glitch", "comic", "fire", "grunge", "circuit")
     if pal.sat < 0.12:
-        add(1.2, "mono", "glitch", "paper", "space")
+        add(1.2, "mono", "glitch", "paper", "space", "grunge", "rain")
     else:
-        add(1.1, *(("bubble", "paper", "retro", "holo", "sakura") if pal.light > 0.62 else ("neon", "night", "glitch", "space", "fire") if pal.light < 0.3
-                   else ("poster", "retro", "bubble", "comic", "water")))
+        add(1.1, *(("bubble", "paper", "retro", "holo", "sakura", "snow") if pal.light > 0.62 else ("neon", "night", "glitch", "space", "fire", "rain", "circuit", "synth")
+                   if pal.light < 0.3 else ("poster", "retro", "bubble", "comic", "water", "grunge", "synth")))
         h = pal.a.hsvHueF()
-        add(0.5, *(("retro", "poster", "fire", "comic") if h < 0.17 or h > 0.97 else ("night", "neon", "water", "space") if 0.48 < h < 0.78
-                   else ("sakura", "bubble", "holo") if h > 0.78 else ("bubble", "water")))
+        add(0.5, *(("retro", "poster", "fire", "comic", "grunge", "synth") if h < 0.17 or h > 0.97 else ("night", "neon", "water", "space", "rain", "snow")
+                   if 0.48 < h < 0.78 else ("sakura", "bubble", "holo", "synth") if h > 0.78 else ("bubble", "water", "circuit")))
     r = random.Random(seed ^ 0xA11)
     pts = {n: v + r.random() * 4.0 for n, v in pts.items()}
     return max(pts, key=pts.get)
@@ -779,11 +813,257 @@ def _planets(p, w, h, t, beat, s, r):
         p.restore()
 
 
+# ---- 빗방울 · 신스웨이브 · 그런지 · 회로 · 눈 (12-18) ----
+def _bokeh(p, w, h, t, beat, s, r):
+    for i in range(22):                                          # 흐린 빛망울
+        a, b, c, d = r[i * 4:i * 4 + 4]
+        x = w * ((a + t * 0.006 * (0.5 + b)) % 1.2 - 0.1)
+        y = h * (0.12 + 0.76 * c + 0.03 * math.sin(t * 0.3 + d * 9))
+        q = h * (0.04 + 0.11 * d) * (1 + 0.15 * beat)
+        al = (0.16 + 0.22 * b) * (0.6 + 0.4 * math.sin(t * (0.4 + c) + a * 20))
+        col = s.a if i % 3 else s.b
+        g = QRadialGradient(QPointF(x, y), q)
+        g.setColorAt(0, _c(col, al))
+        g.setColorAt(0.75, _c(col, al * 0.8))
+        g.setColorAt(1, _c(col, 0))
+        p.setBrush(g)
+        p.drawEllipse(QPointF(x, y), q, q)
+
+
+def _rain(p, w, h, t, beat, s, r):
+    L = h * 0.07
+    p.setPen(QPen(_c(s.a, 0.30 + 0.15 * beat), max(1.0, h * 0.0022), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    for i in range(60):                                          # 내리는 빗줄기
+        a, b, c = r[i * 3:i * 3 + 3]
+        y = h * ((a + t * (0.9 + 0.8 * b)) % 1.2 - 0.1)
+        x = w * c + y * 0.12
+        x = x % (w * 1.05)
+        p.drawLine(QPointF(x, y), QPointF(x - L * 0.12, y + L * (0.6 + 0.6 * b)))
+    p.setPen(Qt.PenStyle.NoPen)
+    for i in range(14):                                          # 유리창을 타고 내려오는 물방울
+        a, b, c, d = r[180 + i * 4:184 + i * 4]
+        f = (a + t * (0.02 + 0.05 * b)) % 1.0
+        x, y, q = w * (0.04 + 0.92 * c) + w * 0.003 * math.sin(t * 2 + d * 9), h * (f * 1.1 - 0.05), h * (0.008 + 0.012 * d)
+        trail = QLinearGradient(0, y - h * 0.10 * (0.3 + b), 0, y)       # 지나온 자국: 위로 갈수록 옅게
+        trail.setColorAt(0, _c(s.b, 0.0))
+        trail.setColorAt(1, _c(s.b, 0.14))
+        p.setBrush(trail)
+        p.drawRoundedRect(QRectF(x - q * 0.3, y - h * 0.10 * (0.3 + b), q * 0.6, h * 0.10 * (0.3 + b)), q * 0.3, q * 0.3)
+        p.setBrush(_c(s.b, 0.45))
+        p.drawEllipse(QPointF(x, y), q * 0.8, q)
+        p.setBrush(_c(QColor(255, 255, 255), 0.35))
+        p.drawEllipse(QPointF(x - q * 0.25, y - q * 0.3), q * 0.22, q * 0.28)
+
+
+def _palm(p, x, base, hgt, lean, sway, col):
+    top = QPointF(x + lean * hgt * 0.25, base - hgt)
+    trunk = QPainterPath(QPointF(x - hgt * 0.025, base))
+    trunk.quadTo(QPointF(x + lean * hgt * 0.05, base - hgt * 0.5), QPointF(top.x() - hgt * 0.012, top.y()))
+    trunk.lineTo(QPointF(top.x() + hgt * 0.012, top.y()))
+    trunk.quadTo(QPointF(x + lean * hgt * 0.05 + hgt * 0.03, base - hgt * 0.5), QPointF(x + hgt * 0.025, base))
+    trunk.closeSubpath()
+    for k in range(7):                                           # 잎: 위로 펼쳐졌다 끝이 처짐
+        ang = math.radians(-172 + k * 27) + sway
+        L = hgt * (0.38 + 0.08 * math.sin(k * 1.7))
+        end = _at(top.x(), top.y(), L, ang)
+        end.setY(end.y() + L * 0.35)
+        up, down = _at(top.x(), top.y(), L * 0.62, ang - 0.20), _at(top.x(), top.y(), L * 0.5, ang + 0.14)
+        up.setY(up.y() - L * 0.12)
+        trunk.moveTo(top)
+        trunk.quadTo(up, end)
+        trunk.quadTo(down, top)
+    p.fillPath(trunk, col)
+
+
+def _palms(p, w, h, t, beat, s, r):
+    hor = h * 0.66
+    g = QLinearGradient(0, 0, 0, hor)                            # 노을 하늘
+    g.setColorAt(0, _c(s.b, 0.0))
+    g.setColorAt(1, _c(s.a, 0.32))
+    p.fillRect(QRectF(0, 0, w, hor), g)
+    R, cx = h * (0.26 + 0.02 * beat), w * (0.5 + 0.12 * (r[0] - 0.5))
+    cy = hor - R * 0.35
+    sun, cut, sky = QPainterPath(), QPainterPath(), QPainterPath()
+    sun.addEllipse(QPointF(cx, cy), R, R)
+    gap = R * 0.15
+    for k in range(8):                                           # 아래쪽 가로줄이 위로 올라감
+        yy = cy + R * 0.02 + k * gap - (t * R * 0.05) % gap
+        cut.addRect(QRectF(cx - R, yy, 2 * R, gap * (0.12 + 0.07 * k)))
+    sky.addRect(QRectF(0, 0, w, hor))
+    sg = QLinearGradient(0, cy - R, 0, cy + R)
+    sg.setColorAt(0, _c(s.b, 0.85))
+    sg.setColorAt(1, _c(s.a, 0.85))
+    p.fillPath(sun.subtracted(cut).intersected(sky), sg)
+    p.fillRect(QRectF(0, hor, w, h - hor), _c(QColor(0, 0, 0), 0.28))
+    p.setPen(QPen(_c(s.a, 0.45), max(1.0, h * 0.0025)))           # 바닥 격자
+    for k in range(10):
+        f = ((k + t * 0.8) % 10) / 10
+        y = hor + (h - hor) * f * f
+        p.drawLine(QPointF(0, y), QPointF(w, y))
+    for k in range(-8, 9):
+        p.drawLine(QPointF(w / 2 + k * w * 0.02, hor), QPointF(w / 2 + k * w * 0.16, h))
+    p.setPen(Qt.PenStyle.NoPen)
+    dark = _c(QColor(10, 6, 18), 0.88)
+    sway = 0.06 * math.sin(t * 0.7)
+    _palm(p, w * 0.08, hor + h * 0.02, h * 0.62, 0.5, sway, dark)
+    _palm(p, w * 0.17, hor + h * 0.02, h * 0.42, 0.9, sway * 1.3, dark)
+    _palm(p, w * 0.91, hor + h * 0.02, h * 0.56, -0.6, -sway, dark)
+
+
+def _skyline(p, w, h, t, beat, s, r):
+    for k in range(2):                                           # 뒤 · 앞 두 겹이 다른 빠르기로 흐름
+        n = 12 + 6 * k
+        bw = w / n * 1.3
+        pos = t * w * (0.006 + 0.010 * k) / bw
+        i0, frac = math.floor(pos), pos - math.floor(pos)
+        body = _c(mix(s.bg, QColor(0, 0, 0), 0.55), 0.55 + 0.35 * k)
+        for j in range(n + 2):
+            idx = i0 + j
+            z = r[(idx * 7 + k * 31) % 240]
+            H = h * ((0.30 + 0.32 * z) if k == 0 else (0.14 + 0.24 * z))
+            x, bwi = (j - frac) * bw, bw * (0.78 + 0.18 * r[(idx * 11 + 5) % 240])
+            p.fillRect(QRectF(x, h - H, bwi, H), body)
+            if k == 1:                                           # 앞 건물 창문
+                q = h * 0.022
+                for row in range(int(H / (q * 1.8))):
+                    for col in range(max(1, int(bwi / (q * 1.6)))):
+                        z2 = r[(idx * 13 + row * 5 + col * 3) % 240]
+                        if z2 > 0.58 - 0.12 * beat:
+                            p.fillRect(QRectF(x + q * 0.4 + col * q * 1.6, h - H + q * 0.6 + row * q * 1.8, q * 0.8, q), _c(s.a if z2 > 0.9 else s.b, 0.75))
+
+
+def _torn(p, w, h, t, beat, s, r):
+    for i in range(5):                                           # 찢어 붙인 종이띠 + 테이프
+        a, b, c, d = r[i * 4:i * 4 + 4]
+        p.save()
+        p.translate(w * (0.1 + 0.8 * a), h * (0.1 + 0.8 * b) + h * 0.01 * math.sin(t * 0.5 + i))
+        p.rotate((c - 0.5) * 50 + 3 * math.sin(t * 0.3 + d * 6))
+        L, H = w * (0.35 + 0.3 * d), h * (0.08 + 0.07 * c) * (1 + 0.1 * beat)
+        path, m = QPainterPath(QPointF(-L / 2, -H / 2)), 18
+        for j in range(1, m + 1):
+            path.lineTo(QPointF(-L / 2 + L * j / m, -H / 2 + H * 0.14 * (r[(i * 37 + j) % 240] - 0.5)))
+        for j in range(m, -1, -1):
+            path.lineTo(QPointF(-L / 2 + L * j / m, H / 2 + H * 0.20 * (r[(i * 53 + j * 3) % 240] - 0.5)))
+        path.closeSubpath()
+        p.fillPath(path, _c(s.a if i % 2 else s.b, 0.5))
+        p.rotate(-8)
+        p.fillRect(QRectF(-L / 2 - H * 0.25, -H * 0.3, H * 0.75, H * 0.45), _c(QColor(245, 240, 225), 0.35))
+        p.restore()
+
+
+def _spray(p, w, h, t, beat, s, r):
+    cyc = 9.0
+    for i in range(4):                                           # 뿌리고 흘러내리고 사라짐
+        u = (t + i * cyc / 4) / cyc
+        n, f = math.floor(u), u - math.floor(u)
+        rr = _rnd(n * 31 + i * 7 + 3, 40)
+        cx, cy = w * (0.08 + 0.84 * rr[0]), h * (0.10 + 0.5 * rr[1])
+        p.setBrush(_c(s.a if (n + i) % 2 else s.b, 0.55 * min(1.0, f * 6) * (1 - max(0.0, (f - 0.8) / 0.2))))
+        R = h * (0.05 + 0.05 * rr[2]) * (1 + 0.1 * beat)
+        p.drawEllipse(QPointF(cx, cy), R, R)
+        for k in range(10):
+            q = R * (0.08 + 0.12 * rr[23 + k])
+            p.drawEllipse(_at(cx, cy, R * (1.1 + 0.9 * rr[13 + k]), rr[3 + k] * math.tau), q, q)
+        for k in range(4):
+            x, L = cx + R * (rr[27 + k] - 0.5) * 1.4, h * (0.05 + 0.25 * rr[31 + k]) * min(1.0, f * 1.6)
+            p.drawRoundedRect(QRectF(x - R * 0.06, cy, R * 0.12, L + R * 0.5), R * 0.06, R * 0.06)
+            p.drawEllipse(QPointF(x, cy + L + R * 0.5), R * 0.09, R * 0.09)
+
+
+def _along(pts, f):
+    """꺾은선 위의 f (0~1) 자리."""
+    seg = [math.hypot(b.x() - a.x(), b.y() - a.y()) for a, b in zip(pts, pts[1:])]
+    d = f * sum(seg)
+    for (a, b), L in zip(zip(pts, pts[1:]), seg):
+        if d <= L and L > 0:
+            k = d / L
+            return QPointF(a.x() + (b.x() - a.x()) * k, a.y() + (b.y() - a.y()) * k)
+        d -= L
+    return pts[-1]
+
+
+def _circuit(p, w, h, t, beat, s, r):
+    g = h / 18
+    for i in range(14):                                          # 가장자리에서 들어오는 회로선 + 지나가는 신호
+        a, b, c = r[i * 3:i * 3 + 3]
+        left = i % 2 == 0
+        x, y, dx = (0.0 if left else w), g * round((0.05 + 0.9 * a) * 18), (1 if left else -1)
+        pts = [QPointF(x, y)]
+        for k in range(3):
+            x += dx * g * (2 + int(5 * r[(i * 11 + k * 3 + 50) % 240]))
+            pts.append(QPointF(x, y))
+            dy = g * (1 + int(2 * r[(i * 7 + k * 5 + 90) % 240])) * (1 if r[(i * 13 + k + 130) % 240] > 0.5 else -1)
+            x, y = x + dx * abs(dy), y + dy
+            pts.append(QPointF(x, y))
+        col = s.a if i % 3 else s.b
+        p.setPen(QPen(_c(col, 0.32), max(1.2, h * 0.003)))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPolyline(QPolygonF(pts))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(_c(col, 0.55))
+        p.drawEllipse(pts[-1], g * 0.2, g * 0.2)
+        q = g * 0.16 * (1 + 0.8 * beat)
+        at = _along(pts, (t * 0.22 * (0.6 + b) + c) % 1.0)
+        p.setBrush(_c(s.b if i % 3 else s.a, 0.9))
+        p.drawEllipse(at, q, q)
+
+
+def _pixels(p, w, h, t, beat, s, r):
+    q = max(8.0, h / 28)
+    cols = int(w / q) + 1
+    for i in range(40):                                          # 떨어지는 픽셀 줄 (머리가 밝음)
+        a, b, c, d = r[i * 4:i * 4 + 4]
+        n = 3 + int(d * 6)
+        y0 = int(((c + t * (0.05 + 0.12 * b)) % 1.0) * (h / q + n))
+        for k in range(n):
+            y = (y0 - k) * q
+            if 0 <= y < h:
+                p.fillRect(QRectF(int(a * cols) * q, y, q * 0.86, q * 0.86), _c(s.b if k == 0 else s.a, (1 - k / n) * 0.5 * (0.7 + 0.3 * beat)))
+
+
+def _snow(p, w, h, t, beat, s, r):
+    for i in range(70):                                          # 멀고 가까운 눈송이
+        a, z, c = r[i * 3:i * 3 + 3]
+        y = h * ((a + t * (0.025 + 0.06 * z)) % 1.1 - 0.05)
+        x = w * ((c + 0.03 * math.sin(t * (0.5 + z) + a * 20) + t * 0.004) % 1.0)
+        q = h * (0.003 + 0.009 * z) * (1 + 0.3 * beat)
+        p.setBrush(_c(s.a if i % 4 else s.b, 0.35 + 0.5 * z))
+        p.drawEllipse(QPointF(x, y), q, q)
+    for i in range(6):                                           # 큰 결정 몇 개
+        a, b, c, d, e = r[210 + i * 5:215 + i * 5]
+        q = h * (0.025 + 0.03 * d)
+        p.save()
+        p.translate(w * (0.05 + 0.9 * c) + w * 0.02 * math.sin(t * 0.4 + e * 9), h * ((a + t * 0.02 * (0.6 + b)) % 1.2 - 0.1))
+        p.rotate(t * 20 * (1 if b > 0.5 else -1) + e * 60)
+        p.setPen(QPen(_c(s.a, 0.55), max(1.2, q * 0.08), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        for _k in range(6):
+            p.rotate(60)
+            p.drawLine(QPointF(0, 0), QPointF(0, -q))
+            p.drawLine(QPointF(0, -q * 0.55), QPointF(q * 0.22, -q * 0.78))
+            p.drawLine(QPointF(0, -q * 0.55), QPointF(-q * 0.22, -q * 0.78))
+        p.restore()
+    p.setPen(Qt.PenStyle.NoPen)
+
+
+def _sparkle(p, w, h, t, beat, s, r):
+    for i in range(26):                                          # 반짝이는 네 갈래 별
+        a, b, c, d = r[i * 4:i * 4 + 4]
+        tw = max(0.0, math.sin(t * (1.2 + 1.5 * b) + d * 30)) ** 3
+        if tw < 0.05:
+            continue
+        x, y, q = w * a, h * c, h * (0.012 + 0.03 * d) * tw * (1 + 0.4 * beat)
+        k = q * 0.18
+        p.setBrush(_c(s.a if i % 3 else s.b, 0.85 * tw))
+        p.drawPolygon(QPolygonF([QPointF(x, y - q), QPointF(x + k, y - k), QPointF(x + q, y), QPointF(x + k, y + k),
+                                 QPointF(x, y + q), QPointF(x - k, y + k), QPointF(x - q, y), QPointF(x - k, y - k)]))
+
+
 MOTIFS = {"stripes": _stripes, "halftone": _halftone, "shapes": _shapes, "burst": _burst, "grid": _grid, "rings": _rings, "tunnel": _tunnel,
           "bars": _bars, "ink": _ink, "petals": _petals, "ribbon": _ribbon, "stars": _stars, "waves": _waves, "scan": _scan,
           "barcode": _barcode, "bubbles": _bubbles, "confetti": _confetti, "arcs": _arcs, "flames": _flames, "embers": _embers, "sea": _sea,
           "caustic": _caustic, "facets": _facets, "sheen": _sheen, "speed": _speed, "pow": _pow, "blossom": _blossom, "galaxy": _galaxy,
-          "warp": _warp, "planets": _planets}
+          "warp": _warp, "planets": _planets, "bokeh": _bokeh, "rain": _rain, "palms": _palms, "skyline": _skyline, "torn": _torn,
+          "spray": _spray, "circuit": _circuit, "pixels": _pixels, "snow": _snow, "sparkle": _sparkle}
 _RND: dict[int, list[float]] = {}
 
 

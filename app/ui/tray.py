@@ -239,5 +239,6 @@ class Tray(QObject):
                 act(m, f"VST 바이패스\t{keys['toggle_bypass']}", self.toggle_bypass, s.vst_bypass)
         m.addSeparator()
         act(m, "개인화 보정 열기", lambda: self.w.open_calibration())
+        act(m, "가사 작은 창", self.w.lyrics.toggle_mini, self.w.lyrics.mini_on())
         act(m, "창 열기", self.show_window)
         act(m, "종료", self.quit)

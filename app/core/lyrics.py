@@ -9,9 +9,11 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import statistics
 import threading
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -21,7 +23,11 @@ from .lyrics_sources import Alsong, Item, Line, Lrclib, Query, build_queries, di
 BROWSER_RE = re.compile(r"chrome|msedge|edge|firefox|brave|opera|vivaldi|whale|browser|iexplore|safari", re.I)
 TR_RETRY_S = 600                 # 번역이 안 된 곡을 알아서 다시 묻기 전 쉬는 시간
 NOT_FOUND_TTL_S = 300            # 못 찾은 곡을 다시 찾기 전 쉬는 시간
-MAX_DETAIL = 3                   # 후보 중 본문까지 받아 볼 개수
+MAX_DETAIL = 5                   # 후보 중 본문까지 받아 볼 개수 (같은 곡으로 통과한 것만)
+MORE_DETAIL = 10                 # 받아 본 것이 다 일찍 끝나면 여기까지
+FETCH_WORKERS = 3                # 본문을 한꺼번에 받는 수
+COVER_TIE = 0.02                 # 곡을 덮는 정도가 이 안이면 비슷한 것 (곡의 2%)
+SHORT = 0.75                     # 마지막 가사가 곡의 이만큼도 안 되면 1절만 있는 가사일 수 있음
 MAX_OFFSET = 30.0
 MAX_CANDIDATES = 40
 
@@ -76,10 +82,20 @@ def dice(a: str, b: str) -> float:
     return 2 * n / (len(a) + len(b) - 2)
 
 
+def artist_score(a: str, b: str) -> float:
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 30.0
+    if a in b or b in a:
+        return 15.0
+    return 10 * dice(a, b) if dice(a, b) >= 0.5 else 0.0
+
+
 def score(it: Item, q: Query, strict: bool = False) -> tuple[float, bool]:
     """(점수, 써도 되는지). strict: 가수를 아는데 다르면 제목이 똑같아도 안 씀 (음악 앱이 알려 준 가수는 믿음)."""
     it_t, q_t = norm(it.title), norm(q.title)
-    it_a, q_a = norm(it.artist), norm(q.artist or q.ref)
+    it_a = norm(it.artist)
     exact = bool(it_t) and it_t == q_t
     title = 0.0
     if exact:
@@ -88,14 +104,11 @@ def score(it: Item, q: Query, strict: bool = False) -> tuple[float, bool]:
         title = 25
     elif dice(it_t, q_t) >= 0.7:
         title = 20 * dice(it_t, q_t)
-    artist = 0.0
-    if q_a and it_a:
-        if q_a == it_a:
-            artist = 30
-        elif q_a in it_a or it_a in q_a:
-            artist = 15
-        elif dice(it_a, q_a) >= 0.5:
-            artist = 10 * dice(it_a, q_a)
+    if q.names:                                              # 번역한 제목은 다른 곡과 잘 겹침 (밤을 달리다 = YOASOBI · 스피츠)
+        artist = max(artist_score(it_a, norm(a)) for a in q.names)
+        return title + artist, title > 0 and artist > 0
+    q_a = norm(q.artist or q.ref)
+    artist = artist_score(it_a, q_a)
     mismatch = bool(q_a and it_a) and artist == 0
     return title + artist - (10 if mismatch else 0), title > 0 and (not mismatch or (exact and not strict))
 
@@ -138,17 +151,45 @@ class Store:
 
     def put(self, track: Track, r: Result):
         old = self.get(track)
-        if old is not None and [x.text for x in old.lines] == [x.text for x in r.lines]:
+        same = old is not None and [x.text for x in old.lines] == [x.text for x in r.lines]
+        if same:
             r.offset = old.offset                            # 같은 가사를 다시 받은 것: 맞춰 둔 싱크 · 번역은 그대로
             for a, b in zip(r.lines, old.lines):
                 a.tr = a.tr or b.tr
+        by = self.offset_by(track) if old is not None and r.offset == old.offset else ""
         self._write(track.key, {"provider": r.provider, "title": r.title, "artist": r.artist, "item": r.item_id, "offset": r.offset,
-                                "chosen": r.chosen, "duration": track.duration, "lines": [x.to_json() for x in r.lines], "look": self.look(track)})
+                                "offset_by": by if r.offset else "", "chosen": r.chosen, "duration": track.duration, "lines": [x.to_json() for x in r.lines], "look": self.look(track),
+                                "checked": True, "sync_checked": same and self.sync_checked(track)})
 
-    def set_offset(self, track: Track, sec: float):
+    def checked(self, track: Track) -> bool:
+        """더 끝까지 있는 가사가 있는지 이미 비교해 본 것인지 (12-18 전에 저장한 것은 아님)."""
+        return bool((self.read(track.key) or {}).get("checked"))
+
+    def set_checked(self, track: Track):
         d = self.read(track.key)
         if d:
-            self._write(track.key, {**d, "offset": sec, "duration": track.duration or d.get("duration", 0)})
+            self._write(track.key, {**d, "checked": True})
+
+    def set_offset(self, track: Track, sec: float, by: str = "user"):
+        d = self.read(track.key)
+        if d:
+            self._write(track.key, {**d, "offset": sec, "offset_by": by, "duration": track.duration or d.get("duration", 0)})
+
+    def offset_by(self, track: Track) -> str:
+        """싱크를 누가 맞췄는지: user · auto (다른 가사와 비교) · vocal (보컬로) · "" (안 맞춤).
+        예전에 저장한 0 이 아닌 값은 사용자가 맞춘 것."""
+        d = self.read(track.key) or {}
+        by = d.get("offset_by")
+        return by if by in ("user", "auto", "vocal") else ("user" if float(d.get("offset") or 0) else "")
+
+    def sync_checked(self, track: Track) -> bool:
+        """다른 가사와 비교를 이미 해 봤는지 (가사를 바꾸면 다시)."""
+        return bool((self.read(track.key) or {}).get("sync_checked"))
+
+    def set_sync_checked(self, track: Track):
+        d = self.read(track.key)
+        if d:
+            self._write(track.key, {**d, "sync_checked": True})
 
     def look(self, track: Track) -> dict:
         """이 곡에 고른 키네틱 테마 {"theme", "words", "ai"}, 없으면 {} (알아서)."""
@@ -171,24 +212,56 @@ class Store:
 
 
 # ---------------- 찾기 ----------------
+def reach(lines: list[Line], duration: float) -> float:
+    """가사가 곡의 어디까지 있는지 (0~1, 곡 길이를 모르면 1). 곡보다 늦게 끝나면 넘친 만큼 뺌 (다른 버전)."""
+    last = max((x.t for x in lines if x.text), default=0.0)
+    if duration <= 0:
+        return 1.0
+    return max(0.0, min(1.0, (last if last <= duration + 5 else 2 * duration - last) / duration))
+
+
+def carry_offset(old: list[Line], new: list[Line], offset: float) -> float | None:
+    """맞춰 둔 싱크를 다른 가사로 옮김: 같은 줄이 같은 때 나오게. 같은 줄이 적으면 None."""
+    at: dict[str, float] = {}
+    for x in new:
+        at.setdefault(norm(x.text), x.t)
+    seen, diff = set(), []
+    for x in old:
+        k = norm(x.text)
+        if k and k in at and k not in seen:
+            diff.append(at[k] - x.t)
+        seen.add(k)
+    return max(-MAX_OFFSET, min(MAX_OFFSET, round(offset + statistics.median(diff), 1))) if len(diff) >= 3 else None
+
+
 def pick_best(provider, items: list[Item], q: Query, duration: float, strict: bool) -> Result | None:
-    """후보 → 가장 맞는 가사. 길이와 마지막 가사 시각으로 다른 버전을 거름."""
+    """후보 → 가장 맞는 가사. 같은 곡인지는 이름(score)으로 거르고, 그중 곡 시간을 가장 많이 덮는 것
+    (곡보다 늦게 끝나면 다른 버전이라 덜 덮는 것으로 침). 덮는 정도가 COVER_TIE 안으로 비슷하면 이름 점수, 그래도 같으면 먼저 나온 것."""
     ranked = sorted(((s, i, it) for i, it in enumerate(items) for s, ok in [score(it, q, strict)] if ok), key=lambda x: (-x[0], x[1]))
-    best = None
-    for s, _i, it in [x for x in ranked if x[0] >= ranked[0][0] - 20][:MAX_DETAIL]:
+    pool = [x for x in ranked if x[0] >= ranked[0][0] - 20][:MORE_DETAIL]
+    got: list[tuple[int, float, float, Result]] = []
+
+    def one(x):
         try:
-            d = provider.fetch(it)
+            d = provider.fetch(x[2])
         except OSError:
-            continue
+            return None
         lines = parse_lrc(d.lyric) if d else []
         if not lines or (duration > 0 and lines[-1].t > duration + 30):
-            continue
-        if duration > 0 and d.playtime > 0:
-            s -= min(abs(d.playtime - duration), 30) * 0.8
-        if best is None or s > best[0]:
-            best = (s, Result(True, lines, provider.name, d.title, d.artist, d.id))
-    return best[1] if best else None
-
+            return None
+        s = x[0] - (min(abs(d.playtime - duration), 30) * 0.8 if duration > 0 and d.playtime > 0 else 0)
+        return s, reach(lines, duration), Result(True, lines, provider.name, d.title, d.artist, d.id)
+    with ThreadPoolExecutor(FETCH_WORKERS) as ex:                 # 알송은 하나씩 받으면 느리고, 한꺼번에 많이 받으면 끊김
+        for start in range(0, len(pool), MAX_DETAIL):
+            if start and got and max(g[2] for g in got) >= SHORT:
+                break                                             # 끝까지 있는 것이 있으면 더 안 받음 (다 짧을 때만 더)
+            for n, r in enumerate(ex.map(one, pool[start:start + MAX_DETAIL]), start):
+                if r is not None:
+                    got.append((n, *r))
+    if not got:
+        return None
+    full = max(g[2] for g in got)
+    return max((g for g in got if g[2] >= full - COVER_TIE), key=lambda g: (g[1], -g[0]))[3]
 
 class Finder:
     """곡 하나의 가사를 백그라운드에서 찾음. 화면: start(track) → poll() 이 (track, Result) 를 한 번 돌려줌."""
@@ -203,31 +276,60 @@ class Finder:
         self._tr_busy: set[str] = set()                      # 번역하는 중인 곡 (track.key)
         self._look_out: list[tuple[Track, dict | None, str]] = []
         self._look_busy: set[str] = set()
+        self._sync_out: list[tuple[Track, float | None, int, int]] = []
+        self._sync_busy: set[str] = set()
         self._look_fail: dict[str, float] = {}
         self._token = 0
         self._out: list[tuple[int, Track, Result]] = []
 
     def _search(self, queries: list[Query], track: Track, strict: bool, alive, errors: list) -> Result | None:
+        best = None
         for p in self.providers:
-            for q in queries[:p.max_queries]:
+            mine = [q for q in queries if not q.names][:p.max_queries]
+            if getattr(p, "korean", False):
+                mine += [q for q in queries if q.names]
+            for q in mine:
                 if not alive():
-                    return None
+                    return best
                 try:
                     items = p.search(q)
                 except (OSError, ValueError) as e:
                     errors.append(f"{p.label}: {e}")
                     continue
                 r = pick_best(p, items, q, track.duration, strict) if items else None
-                if r is not None:
-                    return r
-        return None
+                if r is None:
+                    continue
+                if best is None or reach(r.lines, track.duration) > reach(best.lines, track.duration) + 0.15:
+                    best = r
+                if reach(best.lines, track.duration) >= SHORT:
+                    return best
+                break                                        # 일찍 끝나는 가사뿐: 다음 곳과도 비교
+        return best
+
+    def _fuller(self, track: Track, saved: Result, strict: bool, alive) -> Result:
+        """예전에 1절짜리로 저장된 곡: 한 번만 다시 찾아서, 더 끝까지 있으면 바꿈."""
+        errors: list[str] = []
+        r = self._search(build_queries(track.title, track.artist), track, strict, alive, errors)
+        if not alive():
+            return saved
+        if r is not None and reach(r.lines, track.duration) > reach(saved.lines, track.duration) + 0.05:
+            off = carry_offset(saved.lines, r.lines, saved.offset) if saved.offset else 0.0
+            if off is not None:
+                r.offset = off
+                self.store.put(track, r)
+                return r
+        if not errors:
+            self.store.set_checked(track)
+        return saved
 
     def resolve(self, track: Track, force: bool = False, alive=lambda: True) -> Result:
         """기다리는 찾기 (스레드에서)."""
         if not force:
             saved = self.store.get(track)
             if saved is not None:
-                return saved
+                if saved.chosen or reach(saved.lines, track.duration) >= SHORT or self.store.checked(track):
+                    return saved
+                return self._fuller(track, saved, not BROWSER_RE.search(track.app), alive)
             until, why = self._miss.get(track.key, (0, ""))
             if until > time.monotonic():
                 return Result(False, reason=why)
@@ -372,6 +474,40 @@ class Finder:
         lines = parse_lrc(d.lyric) if d else []
         return Result(bool(lines), lines, it.provider, d.title if d else it.title, d.artist if d else it.artist, it.id, chosen=True,
                       reason="" if lines else "none")
+
+    # ---------- 자동 싱크: 다른 가사와 비교 ----------
+    def check_sync(self, track: Track, r: Result):
+        """같은 곡의 다른 업로드들과 비교해서 싱크 값을 짐작 (lyrics_sync.consensus). 결과는 poll_sync(), 저장은 화면이."""
+        if track.key in self._sync_busy:
+            return
+        self._sync_busy.add(track.key)
+
+        def work():
+            from . import lyrics_sync as S
+            try:
+                items, _err = self.candidates(track)
+                ups = []
+                for it, ok in items:
+                    if len(ups) >= S.MAX_UPLOADS:
+                        break
+                    if not ok or (it.provider, it.id) == (r.provider, r.item_id):
+                        continue
+                    try:
+                        got = self.fetch(it)
+                    except (OSError, ValueError):
+                        continue
+                    if got.ok:
+                        ups.append((got.lines, float(it.playtime or 0)))
+                self._sync_out.append((track, *S.consensus(r.lines, ups, track.duration)))
+            except Exception:  # noqa: BLE001 - 안 되면 그대로
+                self._sync_out.append((track, None, 0, 0))
+            finally:
+                self._sync_busy.discard(track.key)
+        threading.Thread(target=work, daemon=True).start()
+
+    def poll_sync(self) -> tuple[Track, float | None, int, int] | None:
+        """(곡, 고칠 값 · 0 = 맞음 · None = 모름, 같은 값을 가리킨 업로드 수, 비교한 수)."""
+        return self._sync_out.pop(0) if self._sync_out else None
 
     def choose(self, track: Track, r: Result):
         """직접 고른 가사를 이 곡의 것으로 저장."""

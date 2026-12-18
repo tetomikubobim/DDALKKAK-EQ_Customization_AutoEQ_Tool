@@ -5,11 +5,12 @@
 from __future__ import annotations
 
 import bisect
+import math
 import time
 from dataclasses import dataclass
 
-from PySide6.QtCore import QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QLinearGradient, QPainter, QPainterPath
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QLinearGradient, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import QWidget
 
 from ..core.lyrics_sources import Line
@@ -108,12 +109,17 @@ def make_rows(lines: list[Line], pron: bool, trans: bool, duration: float = 0.0)
     return rows
 
 
-def paint_panel(p: QPainter, r: QRectF, pal: Palette, glass: bool):
-    """가사 뒤 판: 표지 색 (월페이퍼 위에서는 반투명 검정)."""
+def paint_panel(p: QPainter, r: QRectF, pal: Palette, glass: bool, panel: float | None = None):
+    """가사 뒤 판: 표지 색 (월페이퍼 위에서는 반투명 검정). panel = 작은 창의 배경 진하기 0~1."""
     path = QPainterPath()
     path.addRoundedRect(r, theme.RADIUS_CARD, theme.RADIUS_CARD)
     if glass:
         p.fillPath(path, QColor(8, 8, 12, 120))
+        return
+    if panel is not None:
+        c = pal.base.darker(140)
+        c.setAlphaF(panel)
+        p.fillPath(path, c)
         return
     g = QLinearGradient(r.topLeft(), r.bottomRight())
     g.setColorAt(0, pal.base.lighter(150))
@@ -130,6 +136,8 @@ class LyricsView(QWidget):
         self.clock = clock
         self.pal = DEFAULT_PALETTE
         self.glass = False
+        self.mini = False                                 # 작은 창: 가운데 정렬 · 창 높이에 맞춘 글씨 · 어두운 테두리 (밝은 화면 위에서도 읽히게)
+        self.panel: float | None = None                   # 작은 창의 배경 진하기 0~1
         self.message = ""                                 # 가사가 없을 때 가운데 글
         self.can_seek = False
         self.scale = 1.0
@@ -168,14 +176,16 @@ class LyricsView(QWidget):
         return bisect.bisect_right(self._starts, t) - 1
 
     def _px(self) -> float:
+        if self.mini:
+            return max(16.0, min(54.0, self.width() / 17, self.height() / 5.6)) * self.scale
         return max(19.0, min(44.0, self.width() / 30)) * self.scale
 
     def _fonts(self) -> tuple[QFont, QFont]:
         px = self._px()
-        return font(px * (MAIN_K if any(r.subs for r in self.rows) else 1.0)), font(px * SUB_K, QFont.Weight.Medium)
+        return font(px * (MAIN_K if any(r.subs for r in self.rows) else 1.0)), font(px * SUB_K, QFont.Weight.DemiBold if self.mini else QFont.Weight.Medium)
 
     def _margin(self) -> float:
-        return max(26.0, self.width() * 0.06)
+        return max(16.0 if self.mini else 26.0, self.width() * (0.04 if self.mini else 0.06))
 
     def _text_width(self) -> float:
         return max(120.0, self.width() - 2 * self._margin())
@@ -192,11 +202,11 @@ class LyricsView(QWidget):
             y += r.h + px * 0.72
 
     def _target(self) -> float:
-        """지금 줄이 화면의 40 % 높이에 오는 스크롤 위치."""
+        """지금 줄이 화면의 40 % 높이 (작은 창은 가운데)에 오는 스크롤 위치."""
         if not self.rows:
             return 0.0
         r = self.rows[max(0, self.index)]
-        return r.y + r.h / 2 - self.height() * 0.40
+        return r.y + r.h / 2 - self.height() * (0.5 if self.mini else 0.40)
 
     def scroll_pos(self) -> float:
         u = min(1.0, (time.monotonic() - self._t0) / SCROLL_S)
@@ -274,11 +284,10 @@ class LyricsView(QWidget):
         p = QPainter(self)
         p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
         full = QRectF(self.rect())
-        paint_panel(p, full, self.pal, self.glass)
+        paint_panel(p, full, self.pal, self.glass, self.panel)
         if not self.rows:
             p.setFont(font(max(16.0, self._px() * 0.6), QFont.Weight.DemiBold))
-            p.setPen(QColor(255, 255, 255, 190))
-            p.drawText(full.adjusted(30, 20, -30, -20), int(Qt.AlignmentFlag.AlignCenter) | WRAP, self.message)
+            self._text(p, full.adjusted(30, 20, -30, -20), self.message, 190 / 255, self._px() * 0.6, int(Qt.AlignmentFlag.AlignCenter) | WRAP)
             return
         px, x, w, top, h = self._px(), self._margin(), self._text_width(), self.scroll_pos(), self.height()
         big, small = self._fonts()
@@ -288,25 +297,46 @@ class LyricsView(QWidget):
             if y + r.h < 0 or y > h:
                 continue
             d = i - self.index
-            a = 1.0 if d == 0 else 0.62 if self._hold or i == self._hover else 0.30 if d < 0 else 0.46
+            a = 1.0 if d == 0 else 0.62 if self._hold or i == self._hover else (0.50 if self.mini else 0.30) if d < 0 else (0.66 if self.mini else 0.46)
             mid = y + r.h / 2                                # 위아래 끝으로 갈수록 옅게
             a *= max(0.0, min(1.0, mid / (h * 0.16), (h - mid) / (h * 0.16)))
             if a <= 0.01:
                 continue
             if not r.text:
-                self._dots(p, x, y, px, r, a, d == 0)
+                self._dots(p, x + (w / 2 - px * 0.82 if self.mini else 0), y, px, r, a, d == 0)
                 continue
             p.setFont(big)
-            p.setPen(QColor(255, 255, 255, round(255 * a)))
-            p.drawText(QRectF(x, y, w, r.th + 2), WRAP, r.text)
+            self._text(p, QRectF(x, y, w, r.th + 2), r.text, a, px)
             y += r.th
             p.setFont(small)
-            p.setPen(QColor(255, 255, 255, round(255 * a * 0.85)))
             for s in r.subs:
                 y += px * 0.1
                 sh = fs.boundingRect(QRectF(0, 0, w, 1e5), WRAP, s).height()
-                p.drawText(QRectF(x, y, w, sh + 2), WRAP, s)
+                self._text(p, QRectF(x, y, w, sh + 2), s, a * 0.85, px * SUB_K)
                 y += sh
+
+    def _text(self, p, r: QRectF, text: str, a: float, px: float, flags: int = WRAP):
+        if not self.mini:
+            p.setPen(QColor(255, 255, 255, round(255 * a)))
+            p.drawText(r, flags, text)
+            return
+        d, dpr = max(1.0, px * 0.05), self.devicePixelRatioF()       # 테두리까지 그린 다음 통째로 옅게 (겹친 테두리가 뭉치지 않게)
+        pm = QPixmap(round((r.width() + 4 * d) * dpr), round((r.height() + 4 * d) * dpr))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        q = QPainter(pm)
+        q.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
+        q.setFont(p.font())
+        at, flags = QRectF(2 * d, 2 * d, r.width(), r.height()), flags | int(Qt.AlignmentFlag.AlignHCenter)
+        q.setPen(QColor(0, 0, 0, 120))
+        for k in range(8):
+            q.drawText(at.translated(d * math.cos(k * math.pi / 4), d * math.sin(k * math.pi / 4) + d * 0.3), flags, text)
+        q.setPen(QColor(255, 255, 255))
+        q.drawText(at, flags, text)
+        q.end()
+        p.setOpacity(a)
+        p.drawPixmap(QPointF(r.x() - 2 * d, r.y() - 2 * d), pm)
+        p.setOpacity(1.0)
 
     def _dots(self, p, x, y, px, r: Row, a: float, on: bool):
         """간주: 지난 만큼 차오르는 점 세 개."""

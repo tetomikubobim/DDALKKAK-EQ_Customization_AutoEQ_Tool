@@ -289,6 +289,7 @@ class ProcessorWindow(QMainWindow):
         self._meter_timer.setInterval(33)
         self._meter_timer.timeout.connect(self._tick_meter)
         self._meter_idle = 0
+        self._meter_shown = False
         self._engine_old = None                         # 설치된 엔진이 예전 버전인지 (처음 볼 때 한 번 확인)
         self.load_lb = QLabel("")                       # 엔진 CPU (오디오 서비스 안에서 잰 것)
         self.load_lb.setAlignment(Qt.AlignmentFlag.AlignHCenter)
@@ -3475,12 +3476,22 @@ class ProcessorWindow(QMainWindow):
     # ---------- 레벨 미터 ----------
     def showEvent(self, e):
         super().showEvent(e)
-        self._meter_timer.start()
+        self._meter_shown = True
+        self.run_meter()
 
     def hideEvent(self, e):
         super().hideEvent(e)
-        self._meter_timer.stop()
-        self._meter_reader.close()
+        self._meter_shown = False
+        self.run_meter()
+
+    def run_meter(self):
+        """창이 보이거나 가사 작은 창이 레벨을 쓸 때만."""
+        if self._meter_shown or self.lyrics.wants_levels():
+            if not self._meter_timer.isActive():
+                self._meter_timer.start()
+        else:
+            self._meter_timer.stop()
+            self._meter_reader.close()
 
     def _meter_device(self) -> str | None:
         """미터로 볼 장치: 고른 체인의 장치 → 기본 장치 → 엔진을 연결한 첫 장치."""

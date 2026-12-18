@@ -5,7 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.core import lyrics as L, lyrics_llm as llm, now_playing as N  # noqa: E402
+from app.core import lyrics as L, lyrics_llm as llm, lyrics_sync as S, now_playing as N  # noqa: E402
 from app.core.lyrics_sources import Item, Line, Query, _tag, build_queries, clean_title, direct_queries, parse_lrc  # noqa: E402
 
 LRC = "[00:01.00]夜に<br>[00:01.00]요루니<br>[00:01.00]밤에<br>[00:05.50]駆ける<br>[00:09]<br>[00:20.0]끝"
@@ -71,6 +71,49 @@ def test_pick():
     assert r.ok and r.provider == "LRCLIB"
 
 
+def test_fuller():
+    """1절만 있는 가사 대신 끝까지 있는 것. 원래 일찍 끝나는 곡은 그대로."""
+    def lrc(last, n=6, shift=0.0):
+        return "\n".join(f"[00:{i * last / (n - 1) + shift:05.2f}]줄{round(i * last / (n - 1))}" for i in range(n))
+    t = L.Track("곡", "가수", app="Spotify.exe", duration=60)
+    same = [("곡", "가수")] * 5
+    r = finder(Src("알송", same, [lrc(25), lrc(25), lrc(25), lrc(54), lrc(56)])).resolve(t)
+    assert r.lines[-1].t == 56, "짧은 것뿐이면 더 받아 보고, 곡을 가장 많이 덮는 것"
+    r = finder(Src("알송", same, [lrc(46), lrc(55), lrc(56), lrc(59), lrc(59)])).resolve(t)
+    assert r.lines[-1].t == 59, "같은 곡 중 곡을 가장 많이 덮는 것 (끝 몇 줄 빠진 것 말고)"
+    r = finder(Src("알송", same, [lrc(50)] + [lrc(59.5, shift=20)] * 4)).resolve(t)
+    assert r.lines[-1].t == 50, "곡보다 늦게 끝나는 것은 끝까지 있는 것으로 안 침"
+    b = Src("LRCLIB", [("곡", "가수")], lrc(55))
+    assert finder(Src("알송", same[:1], [lrc(25)]), b).resolve(t).provider == "LRCLIB"
+    b = Src("LRCLIB", [("곡", "가수")], lrc(30))
+    assert finder(Src("알송", same[:1], [lrc(25)]), b).resolve(t).provider == "알송" and len(b.asked) == 1
+    assert finder(Src("알송", same[:1], [lrc(25)]), Src("LRCLIB", [], fail=True)).resolve(t).ok
+    # 예전에 저장한 1절짜리: 한 번만 다시 찾고, 맞춰 둔 싱크는 같은 줄에 맞춰 옮김
+    import json
+
+    def old(f, text, **kv):
+        f.store.put(t, L.Result(True, parse_lrc(text), "알송", **kv))
+        file = f.store._file(t.key)
+        d = json.loads(file.read_text("utf-8"))
+        del d["checked"]
+        file.write_text(json.dumps(d), "utf-8")
+    full = "".join(f"[00:{i * 5 + 2:02d}.00]줄{i * 5}\n" for i in range(11))
+    a = Src("알송", same[:1], full)
+    f = finder(a)
+    old(f, lrc(25), offset=1.0)
+    r = f.resolve(t)
+    assert r.lines[-1].t == 52 and r.offset == 3.0 and f.resolve(t).offset == 3.0 and len(a.asked) == 1
+    for kv, n in (({"chosen": True}, 0), ({}, 1)):
+        a = Src("알송", same[:1], lrc(25))
+        f = finder(a)
+        old(f, lrc(25), **kv)
+        assert f.resolve(t).lines[-1].t == 25 == f.resolve(t).lines[-1].t and len(a.asked) == n, kv
+    a = Src("알송", same[:1], "[00:01.00]가\n[00:50.00]나")
+    f = finder(a)
+    old(f, lrc(25), offset=1.0)
+    assert f.resolve(t).lines[-1].t == 25, "같은 줄이 없으면 싱크를 못 옮기니 그대로"
+
+
 def test_miss():
     a = Src("알송", [])
     f = finder(a)
@@ -132,6 +175,27 @@ def test_llm():
                 return super().search(q) if q.title == "진짜 곡" else []
         f = finder(Only("알송", [("진짜 곡", "가수")]))
         assert f.resolve(L.Track("지저분한 제목", "채널", app="Brave")).ok, "못 찾으면 검색어를 고쳐서 다시"
+        # 일본 곡: 한국어 제목으로도 (알송만). 같은 제목의 다른 가수 곡은 안 씀
+        ja = ('{"is_music": true, "lang": "%s", "candidates": [{"title": "夜に駆ける", "artist": "YOASOBI"}],'
+              ' "korean": [{"title": "밤을 달리다", "artist": "요아소비"}]}')
+        llm.connect(lambda *a: ja % "ja")
+
+        class Ko(Src):
+            korean = True
+
+            def search(self, q, timeout=0):
+                return super().search(q) if q.title == "밤을 달리다" else []
+        t = L.Track("Yoru ni Kakeru", "YOASOBI", app="Brave")
+        for name in ("요아소비", "YOASOBI"):
+            r = finder(Ko("알송", [("밤을 달리다", "스피츠"), ("밤을 달리다", ""), ("밤을 달리다", name)])).resolve(t)
+            assert r.ok and r.artist == name, r
+        assert not finder(Ko("알송", [("밤을 달리다", "스피츠"), ("밤을 달리다", "")])).resolve(t).ok
+
+        class NoKo(Ko):
+            korean = False
+        assert not finder(NoKo("LRCLIB", [("밤을 달리다", "요아소비")])).resolve(t).ok
+        llm.connect(lambda *a: ja % "en")
+        assert not finder(Ko("알송", [("밤을 달리다", "요아소비")])).resolve(t).ok, "일본 곡만"
         # 화면 쪽: 가사 먼저, 번역은 다 되면
         f = finder(Src("알송", [("곡", "가수")], "[00:01.00]hello there\n[00:03.00]my old friend\n[00:05.00]good night"))
         llm.connect(lambda *a: "[0] 안녕\n[1] 친구\n[2] 잘 자")
@@ -195,6 +259,86 @@ def test_look():
     s.set_offset(tr, 1.5)
     s.put(tr, L.Result(True, ls))
     assert s.look(tr) == {"theme": "neon", "words": ["별"], "ai": True} and s.get(tr).offset == 1.5
+
+
+def test_sync():
+    """자동 싱크: 누가 맞췄는지 저장 · 다른 가사와 비교 · 보컬로 맞추기 · 비교 일 (인터넷은 안 씀)."""
+    import random, time
+    f = finder(Src("알송", [("곡", "가수")]))
+    t = L.Track("곡", "가수", duration=200)
+    f.resolve(t)
+    assert f.store.offset_by(t) == "" and not f.store.sync_checked(t)
+    f.store.set_offset(t, 0.8, by="auto")
+    f.store.set_sync_checked(t)
+    assert f.store.offset_by(t) == "auto" and f.store.get(t).offset == 0.8
+    f.store.put(t, L.Result(True, parse_lrc(LRC), "알송"))
+    assert f.store.offset_by(t) == "auto" and f.store.sync_checked(t), "같은 가사를 다시 받아도(번역 등) 그대로"
+    f.store.put(t, L.Result(True, [Line(1, "다른"), Line(2, "가사")], "알송"))
+    assert not f.store.sync_checked(t), "가사가 바뀌면 다시 비교"
+    f.store.set_offset(t, 1.0)
+    assert f.store.offset_by(t) == "user"
+    d = f.store.read(t.key)
+    d.pop("offset_by")
+    f.store._write(t.key, d)
+    assert f.store.offset_by(t) == "user", "예전에 저장한 값은 사용자가 맞춘 것"
+
+    words = ["가", "나", "다", "라", "마", "바", "사", "아", "자", "차", "카", "타"]
+    at = [5.0]
+    for g in (3.1, 2.4, 3.8, 2.9, 4.4, 2.2, 3.5, 2.7, 3.9, 2.5, 3.3):          # 실제 곡처럼 줄 간격이 들쭉날쭉
+        at.append(at[-1] + g)
+    mine = [Line(round(a, 2), f"{w}{w}줄 {i % 6}") for i, (a, w) in enumerate(zip(at, words))]
+
+    def moved(d, jitter=0.0, drop=0):
+        return [Line(x.t - d + random.uniform(-jitter, jitter), x.text) for x in mine[drop:]]
+    random.seed(1)
+    assert abs(S.shift(mine, moved(0.8, 0.1)) - 0.8) < 0.1
+    assert S.shift(mine, [Line(x.t - (0.8 if i < 6 else 3.0), x.text) for i, x in enumerate(mine)]) is None, "들쭉날쭉 = 다른 판"
+    assert S.shift(mine, moved(0.8)[:4]) is None, "맞는 줄이 적으면 모름"
+    assert S.shift(mine, moved(30)) is None, "너무 크게 다르면 다른 버전"
+    ups = [(moved(0.8, 0.05), 200), (moved(0.9, 0.05), 201), (moved(0.7, 0.05), 0), (moved(3.0), 200)]
+    off, votes, n = S.consensus(mine, ups, 200)
+    assert off == 0.8 and votes == 3 and n == 4, (off, votes, n)
+    assert S.consensus(mine, [ups[0]] * 3, 200)[0] is None, "베낀 것은 하나로"
+    assert S.consensus(mine, [(moved(0.8), 260), ups[0]], 200)[0] is None, "곡 길이가 다른 것은 뺌"
+    assert S.consensus(mine, ups[:2], 200)[0] == 0.8, "서로 다른 둘이 같으면 믿음"
+    assert S.consensus(mine, ups[:1] + [(moved(-1.0), 0)], 200)[0] is None, "둘이 다르면 모름"
+    assert S.consensus(mine, [(moved(0.1, 0.02), 0), (moved(0.0), 0), (moved(-0.1, 0.02), 0)], 200)[0] == 0.0, "작은 차이는 안 고침"
+    assert S.consensus(mine, ups[:2] + [(moved(-1.0), 0), (moved(-1.0, 0.05), 0)], 200)[0] is None, "반반이면 모름"
+
+    def heard(off, noise=1.5, gap=None):
+        """가사보다 off 초 일찍 부르는 보컬: 줄마다 1.8초 부르고 쉼."""
+        out = []
+        for k in range(int(45 / 0.05)):
+            h = 3 + k * 0.05
+            if gap and gap[0] <= h < gap[1]:
+                continue
+            on = any(0 <= h - (x.t - off) < 1.8 for x in mine)
+            out.append((h, (-20 if on else -45) + random.uniform(-noise, noise)))
+        return out
+    v = S.vocal_offset(mine, heard(0.6))
+    assert v[0] is not None and abs(v[0] - 0.6) <= 0.1 and v[1] >= 11, v
+    assert abs(S.vocal_offset(mine, heard(-1.2))[0] + 1.2) <= 0.1
+    assert abs(S.vocal_offset(mine, heard(0.6, gap=(20, 26)))[0] - 0.6) <= 0.1, "넘긴 곳은 빼고"
+    assert S.vocal_offset(mine, [(h, -30 + random.uniform(-2, 2)) for h, _ in heard(0)])[0] is None, "보컬이 없으면 모름"
+    assert S.vocal_offset(mine, heard(0.6)[:200])[0] is None, "줄이 적으면 모름"
+    even = [Line(5 + 3.1 * i, x.text) for i, x in enumerate(mine)]
+    mine, keep = even, mine
+    assert S.vocal_offset(even, heard(0.6))[0] is None, "줄 간격이 똑같으면 한 줄 밀린 것과 헷갈림 → 모름"
+    mine = keep
+
+    # 비교 일: 다른 업로드 셋이 0.8초 일찍 → 0.8
+    lrc = lambda d: "<br>".join(f"[{int((x.t - d) // 60):02d}:{(x.t - d) % 60:05.2f}]{x.text}" for x in mine)
+    src = Src("알송", [("곡", "가수")] * 4, lyric=[lrc(0), lrc(0.8), lrc(0.85), lrc(0.75)])
+    f = finder(src)
+    t = L.Track("곡", "가수")
+    r = f.resolve(t)
+    f.check_sync(t, r)
+    for _ in range(100):
+        got = f.poll_sync()
+        if got:
+            break
+        time.sleep(0.05)
+    assert got is not None and got[0] is t and got[1:] == (0.8, 3, 3), got
 
 
 if __name__ == "__main__":

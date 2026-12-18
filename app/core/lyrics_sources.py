@@ -130,6 +130,7 @@ class Query:
     title: str
     artist: str = ""
     ref: str = ""                   # 플레이어가 알려 준 가수: 제목만으로 찾아도 이 가수의 곡인지 확인
+    names: tuple[str, ...] = ()     # 일본 곡을 한국어 제목으로 찾을 때만: 같은 가수의 여러 표기. 하나는 꼭 맞아야 씀
 
 
 def direct_queries(text: str) -> list[Query]:
@@ -223,6 +224,7 @@ class Alsong:
     name = "alsong"
     label = "알송"
     max_queries = 8
+    korean = True                                           # 일본 곡이 한국어 제목으로도 올라와 있음
 
     def search(self, q: Query, timeout: float = TIMEOUT_S) -> list[Item]:
         xml = _alsong_call("GetResembleLyricList2", {"title": q.title, "artist": q.artist, "pageNo": "1"}, timeout)
