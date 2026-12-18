@@ -284,4 +284,6 @@ def pick_squig_measurement(parent, rig: str, kind: str | None, mode: str = "meas
     """창을 띄워 고르게 함 → (파일 경로들, SquigPhone 또는 None(PC 파일)) 또는 None(취소)."""
     dlg = SquigDialog(parent, rig, kind, mode=mode)
     dlg.exec()
-    return dlg.result
+    if dlg.result is None:
+        return None
+    return (*dlg.result, dlg.kind_cb.currentData())     # 셋째 = 창에서 거른 종류 (사이트가 안 적어 둔 측정에 씀)

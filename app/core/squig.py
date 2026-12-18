@@ -135,8 +135,11 @@ class SquigDB:
 
     @property
     def kind_label(self) -> str:
+        """목록 · 출처 글에 보이는 종류. 사이트가 안 적어 둔 건 '종류 모름' (타겟 창의 '모름'과 맞춤)."""
         if "earbud" in self.type.lower():
             return "이어버드"
+        if self.known_kind is None:
+            return "종류 모름"
         return "헤드폰" if self.kind == "HP" else "이어폰"
 
     @property

@@ -3229,6 +3229,7 @@ class ProcessorWindow(QMainWindow):
             p.set_curve("eq_l", None, theme.ACCENT)
             p.set_curve("eq_r", None, theme.BLUE)
             p.set_curve("eq", eq["L"], theme.ACCENT, 2, name="EQ")
+        self.points.merge_with(None if two else eq["L"])   # 고른 블록 선이 EQ 선과 같은 모양이면 EQ 선 하나로
         g = self._graph_measurement(c)
         self.btn_graph_clear.setVisible(g is not None)
         meas = None if g is None else np.asarray(g["meas"], float)

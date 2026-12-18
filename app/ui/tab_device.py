@@ -898,7 +898,7 @@ class DeviceTab(QWidget):
         got = self.open_squig(self, self.state.rig, self.state.kind, mode="target")
         if not got:
             return
-        files, phone = got
+        files, phone = got[:2]
         dest = paths.user_targets_dir() / self.state.rig / self.state.kind
         dest.mkdir(parents=True, exist_ok=True)
         if phone is None:
@@ -945,9 +945,10 @@ class DeviceTab(QWidget):
         got = self.open_squig(self, self._own_rig(), self.state.kind if self.personal else None, mode="meas")
         if not got:
             return
-        files, phone = got
+        files, phone, *picked = got
+        kind = (phone.db.known_kind if phone else None) or (picked[0] if picked else None)   # 사이트가 모르면 창에서 거른 종류
         self._load_files([str(f) for f in files], source=self._squig_source(phone) if phone else None,
-                         kind=phone.db.known_kind if phone else None, rig=phone.db.rig if phone else None)
+                         kind=kind, rig=phone.db.rig if phone else None)
 
     def _own_rig(self) -> str:
         """사용자가 쓰던 장비. 지금 장비가 앞서 불러온 측정 때문에 자동으로 바뀐 거면 바뀌기 전 것."""

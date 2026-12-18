@@ -795,6 +795,13 @@ def test_target_after_measurement():
     for x in ("5128", None):
         k, t = load(x)
         assert k[0] is None and t.is_df and not t.is_moa, (x, k, t.name)
+    assert db("5128").kind_label == "종류 모름" and db("IEMs").kind_label == "이어폰", "목록의 종류 = 타겟 창의 종류"
+    kinds.clear()                                       # 사이트가 안 적어 둔 측정 + 창에서 '이어폰'으로 거름 → 이어폰
+    dt.open_squig = lambda *a, **k: ([f], NS(db=db("5128")), "IEM")
+    w.setup = chains.Setup()
+    w._fill_chains(select=0)
+    w.add_block("profile")
+    assert kinds[0][0] == "IEM", kinds
     # 창에서 직접 고름 → 그 타겟 · 같은 종류로 측정만 바꾸면 쓰던 타겟을 먼저
     c2 = next(s for s in st.targets[("5128", "IEM")] if s.is_moa and "C2" in s.name)
     answer[0] = ("IEM", c2)
@@ -1242,8 +1249,24 @@ def test_graph_points():
     assert vb.editor is None and "edit" not in w.plot._curves
     b = w.add_block("peq", filters=[chains.new_filter(fc=1000.0, gain=3.0), chains.new_filter(type="HP", fc=30.0)])
     w.update_graph()
-    assert vb.editor is w.points and w.points.points_xy()[0] == (3.0, 3.0) and w.points.points_xy()[1][1] == 0.0
-    assert "edit" in w.plot._curves and len(w.plot._curves["pts"].xData) == 2
+    # 곡선에 영향을 주는 블록이 이것뿐 → 고른 블록 선 없이 EQ 선 하나, 점은 EQ 선 위 (프리앰프만큼 내려감)
+    off = w.points.offset
+    assert off is not None and "edit" not in w.plot._curves, off
+    assert vb.editor is w.points and w.points.points_xy()[0] == (3.0, 3.0 + off) and w.points.points_xy()[1][1] == off
+    w.points.merge_with(w.points._last - 2.5)            # 프리앰프 -2.5 dB 인 것처럼
+    off = w.points.offset
+    assert abs(off + 2.5) < 1e-9 and w.points.points_xy()[0][1] == 3.0 + off
+    w.points.on_add_at(5000, 1.0 + off)
+    assert b.params["filters"][2]["gain"] == 1.0, "EQ 선 높이에서 누르면 그만큼의 게인"
+    w.ed_peq.remove_filter(2)
+    # 다른 블록이 곡선을 바꾸면 고른 블록 선이 따로
+    w.add_block("peq", filters=[chains.new_filter(fc=200.0, gain=-4.0)])
+    w.block_list.setCurrentRow(w._row_of(b))
+    app.processEvents()
+    w.update_graph()
+    assert w.points.offset is None and "edit" in w.plot._curves
+    assert w.points.points_xy()[0] == (3.0, 3.0) and w.points.points_xy()[1][1] == 0.0
+    assert len(w.plot._curves["pts"].xData) == 2
     n = len(w._history)
     w.points.on_drag(0, 2000.4, 5.02)
     assert b.params["filters"][0]["fc"] == 2000.0 and b.params["filters"][0]["gain"] == 5.0
@@ -1274,7 +1297,7 @@ def test_graph_points():
     f = b.params["filters"][0]
     assert f["fc"] > 2500 and f["gain"] < 6.0, f
     w.undo()
-    assert len(w._chain().blocks) == 2
+    assert len(w._chain().blocks) == 3
     w.tray.shutdown()
 
 
