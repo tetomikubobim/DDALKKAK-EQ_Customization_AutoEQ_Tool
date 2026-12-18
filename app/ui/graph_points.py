@@ -26,9 +26,9 @@ class GraphPoints:
     def __init__(self, win, plot):
         self.win, self.plot = win, plot
         self.dragging = False
-        # 고른 블록 곡선과 EQ 선이 프리앰프만큼만 다르면 (곡선에 영향을 주는 블록이 이것뿐) 그 차이(dB).
-        # 이때는 고른 블록 선을 따로 안 그리고 점을 EQ 선 위에 올림. None = 따로 그림.
-        self.offset: float | None = None
+        # EQ 선 − 고른 블록 곡선 = 다른 블록 · 프리앰프가 더하는 양 (주파수마다, dB). 있으면 고른 블록 선은 안 그리고
+        # 점을 EQ 선 위에 올림 (점 높이 = 게인 + 그 주파수의 이 값). None = 좌우 EQ 가 달라서 고른 블록 선을 따로 그림.
+        self.rest = None
         self._last = None                               # 마지막으로 그린 고른 블록 곡선
         self.soon = QTimer(win)                         # 블록을 바꿔 고른 뒤 (표를 채우고 나서) 다시 그리기
         self.soon.setSingleShot(True)
@@ -59,28 +59,28 @@ class GraphPoints:
     def _y(f: dict) -> float:
         return float(f.get("gain", 0)) if f.get("type", "PK") in chains.GAIN_TYPES else 0.0
 
-    def _shift(self) -> float:
-        return self.offset or 0.0
-
-    MERGE_DB = 0.05
+    def _shift(self, hz: float) -> float:
+        if self.rest is None:
+            return 0.0
+        from ..core.fr import GRID
+        return float(np.interp(np.log10(max(hz, 1.0)), np.log10(GRID), self.rest))
 
     def merge_with(self, eq):
-        """EQ 선(한쪽, 좌우가 다르면 None)과 비교해 고른 블록 선을 합칠지 정하고 다시 그림. 끄는 중에는 그대로 (점이 튀지 않게)."""
+        """EQ 선(한쪽, 좌우가 다르면 None)을 받아 점을 그 위에 올리고 다시 그림. 끄는 중에는 그대로 (점이 튀지 않게)."""
         if self.dragging:
             return
-        off = None
+        rest = None
         if eq is not None and self._last is not None and self.editor() is not None and len(eq) == len(self._last):
-            d = np.asarray(eq, float) - self._last
-            if float(np.ptp(d)) < self.MERGE_DB:
-                off = float(np.mean(d))
-        if off != self.offset:
-            self.offset = off
+            rest = np.asarray(eq, float) - self._last
+        same = (rest is None) == (self.rest is None) and (rest is None or np.allclose(rest, self.rest, atol=1e-3))
+        self.rest = rest
+        if not same:
             self.draw()
 
     # ---------- PointEditViewBox 가 부름 ----------
     def points_xy(self) -> list[tuple[float, float]]:
-        s = self._shift()
-        return [(float(np.log10(max(10.0, float(f.get("fc", 1000))))), self._y(f) + s) for f in self.filters()]
+        return [(float(np.log10(max(10.0, float(f.get("fc", 1000))))), self._y(f) + self._shift(float(f.get("fc", 1000))))
+                for f in self.filters()]
 
     def on_drag(self, i: int, hz: float, db: float, finish: bool = False):
         ed = self.editor()
@@ -91,7 +91,7 @@ class GraphPoints:
         hz = float(np.clip(hz, 20, 20000))
         kw = {"fc": round(hz, 1) if hz < 200 else float(round(hz))}
         if f.get("type", "PK") in chains.GAIN_TYPES:
-            kw["gain"] = round(float(np.clip(db - self._shift(), -30, 30)), 1)
+            kw["gain"] = round(float(np.clip(db - self._shift(hz), -30, 30)), 1)
         ed.set_values(i, **kw)
         self.dragging = not finish
         self.draw()
@@ -101,7 +101,7 @@ class GraphPoints:
             ed.on_change("")
             return
         self.plot.set_tip(hz_text(kw["fc"]) + (f"  {kw['gain']:+.1f} dB" if "gain" in kw else ""), kw["fc"],
-                          self._y(f) + self._shift())
+                          self._y(f) + self._shift(kw["fc"]))
         if not self._live.isActive():
             self._live.start()
 
@@ -116,7 +116,7 @@ class GraphPoints:
     def on_add_at(self, hz: float, db: float):
         ed = self.editor()
         if ed is not None:
-            ed.add_filter(fc=float(round(np.clip(hz, 20, 20000))), gain=round(float(np.clip(db - self._shift(), -30, 30)), 1))
+            ed.add_filter(fc=float(round(np.clip(hz, 20, 20000))), gain=round(float(np.clip(db - self._shift(hz), -30, 30)), 1))
 
     def on_wheel(self, i: int, steps: float):
         ed = self.editor()
@@ -152,16 +152,16 @@ class GraphPoints:
         on = [f for f in fs if f.get("on", True)]
         off = [f for f in fs if not f.get("on", True)]
         if ed is None:
-            self.offset = None
-        self._last = self._curve(on) if ed is not None and on else (None if ed is None else self._flat())
-        if self.offset is not None and self._last is not None:
-            p.set_curve("edit", None, theme.BLUE)        # EQ 선과 같은 모양 → EQ 선만 (끄는 동안에도 EQ 선이 따라 움직임)
-            p.set_curve("eq", self._last + self.offset, theme.ACCENT, 2, name="EQ")
+            self.rest = None
+        self._last = (self._curve(on) if on else self._flat()) if ed is not None else None
+        if self.rest is not None and self._last is not None:
+            p.set_curve("edit", None, theme.BLUE)        # EQ 선만 (끄는 동안에도 EQ 선이 따라 움직임)
+            p.set_curve("eq", self._last + self.rest, theme.ACCENT, 2, name="EQ")
         else:
             p.set_curve("edit", self._last if on and ed is not None else None, theme.BLUE, 1.2, name=self.CURVE)
-        s = self._shift()
         for key, lst, color in (("pts", on, theme.BLUE), ("pts_off", off, theme.TEXT_OFF)):
-            p.set_markers(key, [float(f.get("fc", 1000)) for f in lst], [self._y(f) + s for f in lst], color)
+            hz = [float(f.get("fc", 1000)) for f in lst]
+            p.set_markers(key, hz, [self._y(f) + self._shift(h) for f, h in zip(lst, hz)], color)
 
     @staticmethod
     def _flat():

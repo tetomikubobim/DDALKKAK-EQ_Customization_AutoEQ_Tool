@@ -1249,37 +1249,39 @@ def test_graph_points():
     assert vb.editor is None and "edit" not in w.plot._curves
     b = w.add_block("peq", filters=[chains.new_filter(fc=1000.0, gain=3.0), chains.new_filter(type="HP", fc=30.0)])
     w.update_graph()
-    # 곡선에 영향을 주는 블록이 이것뿐 → 고른 블록 선 없이 EQ 선 하나, 점은 EQ 선 위 (프리앰프만큼 내려감)
-    off = w.points.offset
-    assert off is not None and "edit" not in w.plot._curves, off
-    assert vb.editor is w.points and w.points.points_xy()[0] == (3.0, 3.0 + off) and w.points.points_xy()[1][1] == off
+    # 고른 블록 선은 없이 EQ 선 하나, 점은 EQ 선 위 (점 높이 = 게인 + 그 주파수에서 다른 블록 · 프리앰프가 더하는 양)
+    sh = w.points._shift
+    assert w.points.rest is not None and "edit" not in w.plot._curves
+    assert vb.editor is w.points and w.points.points_xy()[0] == (3.0, 3.0 + sh(1000)) and w.points.points_xy()[1][1] == sh(30)
     w.points.merge_with(w.points._last - 2.5)            # 프리앰프 -2.5 dB 인 것처럼
-    off = w.points.offset
-    assert abs(off + 2.5) < 1e-9 and w.points.points_xy()[0][1] == 3.0 + off
-    w.points.on_add_at(5000, 1.0 + off)
+    assert abs(sh(1000) + 2.5) < 1e-9 and w.points.points_xy()[0][1] == 3.0 - 2.5
+    w.points.on_add_at(5000, 1.0 - 2.5)
     assert b.params["filters"][2]["gain"] == 1.0, "EQ 선 높이에서 누르면 그만큼의 게인"
     w.ed_peq.remove_filter(2)
-    # 다른 블록이 곡선을 바꾸면 고른 블록 선이 따로
+    # 다른 블록이 곡선을 바꿔도 EQ 선 하나 · 점은 그 위
     w.add_block("peq", filters=[chains.new_filter(fc=200.0, gain=-4.0)])
     w.block_list.setCurrentRow(w._row_of(b))
     app.processEvents()
     w.update_graph()
-    assert w.points.offset is None and "edit" in w.plot._curves
-    assert w.points.points_xy()[0] == (3.0, 3.0) and w.points.points_xy()[1][1] == 0.0
+    assert w.points.rest is not None and "edit" not in w.plot._curves and sh(200) < -3.5
+    import numpy as np
+    eqc = w.plot._curves["eq"]
+    y_eq = float(np.interp(3.0, eqc.xData if eqc.xData.max() < 10 else np.log10(eqc.xData), eqc.yData))
+    assert abs(w.points.points_xy()[0][1] - y_eq) < 0.3, "1 kHz 점이 EQ 선 위"
     assert len(w.plot._curves["pts"].xData) == 2
     n = len(w._history)
-    w.points.on_drag(0, 2000.4, 5.02)
+    w.points.on_drag(0, 2000.4, 5.02 + sh(2000.4))
     assert b.params["filters"][0]["fc"] == 2000.0 and b.params["filters"][0]["gain"] == 5.0
     assert w.ed_peq.row_w[0]["fc"].value() == 2000.0 and w.points.dragging
     w.points._send_live()
     assert len(w._history) == n and "Fc 2000 Hz Gain 5" in (TMP / "pts" / "config" / "chains.txt").read_text("utf-8"), "끄는 중에도 들림"
-    w.points.on_drag(0, 2500, 6, True)
+    w.points.on_drag(0, 2500, 6 + sh(2500), True)
     assert not w.points.dragging and len(w._history) == n + 1 and b.params["filters"][0]["gain"] == 6.0
     w.points.on_drag(1, 60, 9, True)
     assert b.params["filters"][1]["fc"] == 60.0 and b.params["filters"][1]["gain"] == 0.0, "로우컷은 좌우로만"
     w.points.on_wheel(0, 2)
     assert b.params["filters"][0]["q"] == 1.25
-    w.points.on_add_at(400, -2.04)
+    w.points.on_add_at(400, -2.04 + sh(400))
     assert b.params["filters"][2]["fc"] == 400.0 and b.params["filters"][2]["gain"] == -2.0 and len(w.ed_peq.row_w) == 3
     # 실제 마우스로 끌기
     w.resize(1400, 860)
