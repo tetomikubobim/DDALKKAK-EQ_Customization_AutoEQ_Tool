@@ -125,11 +125,17 @@ public:
 			return E_POINTER;
 		if (cbDataSize >= sizeof(APOInitSystemEffects))
 		{
-			auto* init = reinterpret_cast<APOInitSystemEffects*>(pbyData);
-			IPropertyStore* store = init->pAPOEndpointProperties;
-			ctx_.deviceGuid = ReadStringProp(store, kPkeyEndpointGuid);
-			ctx_.connectionName = ReadStringProp(store, kPkeyDeviceDesc);
-			ctx_.deviceName = ReadStringProp(store, kPkeyInterfaceName);
+			try
+			{
+				auto* init = reinterpret_cast<APOInitSystemEffects*>(pbyData);
+				IPropertyStore* store = init->pAPOEndpointProperties;
+				ctx_.deviceGuid = ReadStringProp(store, kPkeyEndpointGuid);
+				ctx_.connectionName = ReadStringProp(store, kPkeyDeviceDesc);
+				ctx_.deviceName = ReadStringProp(store, kPkeyInterfaceName);
+			}
+			catch (...)   // 이름은 상태 표시용이라 못 읽어도 계속
+			{
+			}
 		}
 		ctx_.stage = preMix_ ? L"pre-mix" : L"post-mix";
 		EnterCriticalSection(&m_CritSec);
@@ -161,7 +167,20 @@ public:
 				: ctx.outputChannels == 8 ? 0x63F : 0;
 		channels_ = ctx.outputChannels;
 		const int maxFrames = nIn > 0 ? static_cast<int>(in[0]->u32MaxFrameCount) : 4096;
-		host_.Start(ctx, maxFrames > 0 ? maxFrames : 4096, ConfigPath());
+		try
+		{
+			host_.Start(ctx, maxFrames > 0 ? maxFrames : 4096, ConfigPath());
+		}
+		catch (...)   // 예외가 COM 경계를 넘으면 audiodg 가 죽음 → 엔진 없이 원음으로
+		{
+			try
+			{
+				host_.Stop();
+			}
+			catch (...)
+			{
+			}
+		}
 		return S_OK;
 	}
 

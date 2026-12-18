@@ -88,6 +88,10 @@ class Probe:
     def load(self, guid: str, info):
         return engine_ctl.read_load(guid, info=info, keep_stale=True)
 
+    def plugin_crashes(self, info) -> list[str]:
+        """엔진이 남긴 VST 가 터진 기록 (줄마다: 시각 · 플러그인 · 예외 코드 · 터진 모듈 · 덤프 · 프로세스)."""
+        return [x for x in _read(engine_ctl.status_dir(info) / "crash" / "crash.log", 30_000).splitlines() if x.strip()]
+
     def listen(self, devices, seconds: float = LISTEN_S) -> dict[str, dict]:
         """장치마다 {"peak": Windows 가 본 크기, "engine": 엔진에 들어온 크기(None = 엔진이 안 돎), "out", "clips"}."""
         from . import volume
@@ -293,6 +297,26 @@ def check_load(p: Probe, devs, info) -> Check:
     return Check(t, OK, f"{when}끊김 없음 · 평균 {ld.avg_pct:.0f}% · 가장 높을 때 {ld.max_pct:.0f}%")
 
 
+CRASH_DAYS = 7
+CRASH_KINDS = {"0xC0000005": "메모리 오류", "0xC00000FD": "스택 넘침", "0xE06D7363": "처리 못 한 오류"}
+
+
+def check_plugins(p: Probe, info) -> Check:
+    """엔진이 막아 낸 VST 고장 (플러그인만 빠지고 소리는 계속 남)."""
+    t = "VST"
+    since = time.strftime("%Y-%m-%d", time.localtime(time.time() - CRASH_DAYS * 86400))
+    rows = [x.split("\t") for x in p.plugin_crashes(info)]
+    rows = [r for r in rows if len(r) >= 3 and r[0][:10] >= since]
+    if not rows:
+        return Check(t, OK, "최근에 터진 VST 가 없어요.")
+    names = list(dict.fromkeys(r[1] for r in rows))
+    last = rows[-1]
+    kind = CRASH_KINDS.get(last[2].upper().replace("0X", "0x"), last[2])
+    return Check(t, WARN, f"최근 {CRASH_DAYS}일에 VST 가 {len(rows)}번 멈춰서 빠졌어요: {', '.join(names[:3])}"
+                          + (f" 외 {len(names) - 3}개" if len(names) > 3 else "") + f" (마지막 {last[0]}, {kind})",
+                 "소리는 그 VST 만 빼고 계속 나요. 그 VST 를 업데이트하거나 블록에서 빼 보세요. 계속되면 '로그 보내기'로 알려 주세요.")
+
+
 def check_stems(f: Facts) -> Check:
     t, s = "스템EQ", f.stems
     if not s:
@@ -380,6 +404,7 @@ def run(f: Facts, p: Probe | None = None) -> list[Check]:
         add("소리 길", lambda: check_sound(f, devs, sound))
         add("크기", lambda: check_level(devs, sound))
         add("성능", lambda: check_load(p, devs, info))
+        add("VST", lambda: check_plugins(p, info))
     add("스템EQ", lambda: check_stems(f))
     add("가사", lambda: check_lyrics(f, p))
     add("AI", lambda: check_ai(f, p))
@@ -518,6 +543,9 @@ def report(checks: list[Check], note: str = "", info=None, devs=None, words: lis
     out.append(("5_엔진상태.txt", "\n\n".join(parts) or "(없음)"))
     parts = [f"===== {name} =====\n{t}" for name, n in (("crash.log", 30_000), ("fault.prev.log", 20_000), ("fault.log", 20_000), ("update.log", 5_000))
              for t in [_read(ud / name, n)] if t]
+    t = _read(engine_ctl.status_dir(info) / "crash" / "crash.log", 20_000)   # 엔진이 막아 낸 VST 고장 (덤프 파일은 안 보냄)
+    if t:
+        parts.append(f"===== 엔진 VST crash.log =====\n{t}")
     out.append(("6_오류기록.txt", "\n\n".join(parts) or "(없음)"))
     words = private_words() if words is None else words
     return [(n, mask(t, words)) for n, t in out]

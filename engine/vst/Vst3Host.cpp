@@ -17,6 +17,8 @@
 #include "pluginterfaces/vst/vstspeaker.h"
 
 #include <algorithm>
+#include "PluginGuard.h"
+
 #include <atomic>
 #include <cstring>
 #include <functional>
@@ -369,6 +371,7 @@ struct Module
 	HMODULE dll = nullptr;
 	IPluginFactory* factory = nullptr;
 	int users = 0;
+	bool tainted = false;   // 이 DLL 의 플러그인이 터진 적 있음 → 내리지 않음
 };
 std::mutex g_modMutex;
 std::map<std::wstring, Module> g_modules;
@@ -400,31 +403,6 @@ std::wstring ModulePath(const std::wstring& path)
 		}
 	}
 	return path;
-}
-
-// SEH 를 쓰는 작은 함수들 (C++ 객체 풀기가 없는 곳에서만 __try 가능)
-bool SafeProcess(IAudioProcessor* p, ProcessData* data)
-{
-	__try
-	{
-		return p->process(*data) == kResultOk;
-	}
-	__except (EXCEPTION_EXECUTE_HANDLER)
-	{
-		return false;
-	}
-}
-
-IPluginFactory* SafeGetFactory(GetFactoryProc f)
-{
-	__try
-	{
-		return f();
-	}
-	__except (EXCEPTION_EXECUTE_HANDLER)
-	{
-		return nullptr;
-	}
 }
 
 std::wstring Wide(const char* s)
@@ -481,6 +459,7 @@ int Count(SpeakerArrangement a)
 struct Vst3Plugin::Impl
 {
 	std::wstring modPath;
+	std::wstring path;   // 불러온 경로 (기록용)
 	IPluginFactory* factory = nullptr;
 	IComponent* comp = nullptr;
 	IAudioProcessor* proc = nullptr;
@@ -507,7 +486,7 @@ struct Vst3Plugin::Impl
 
 Vst3Plugin::Vst3Plugin() : d_(new Impl()) {}
 
-Vst3Plugin::~Vst3Plugin()
+void Vst3Plugin::ReleaseObjects()
 {
 	Impl& d = *d_;
 	CloseEditor();
@@ -541,23 +520,112 @@ Vst3Plugin::~Vst3Plugin()
 	for (auto* o : std::initializer_list<FUnknown*>{d.host, d.handler, d.changes, d.outChanges, d.events})
 		if (o)
 			o->release();
+}
+
+Vst3Plugin::~Vst3Plugin()
+{
+	Impl& d = *d_;
+	if (!Crashed())
+		Call([&] { ReleaseObjects(); });   // 터진 플러그인은 정리 코드도 안 부름 (남은 것은 그대로 둠)
 	if (!d.modPath.empty())
 	{
 		std::lock_guard<std::mutex> lk(g_modMutex);
 		auto it = g_modules.find(d.modPath);
-		if (it != g_modules.end() && --it->second.users == 0)
+		if (it != g_modules.end() && --it->second.users == 0 && !Crashed() && !it->second.tainted)
 		{
-			if (it->second.factory)
-				it->second.factory->release();
-			if (auto ex = reinterpret_cast<ExitProc>(GetProcAddress(it->second.dll, "ExitDll")))
-				ex();
-			FreeLibrary(it->second.dll);
-			g_modules.erase(it);
+			Module m = it->second;
+			bool ok = !m.factory || GuardedCall([&] { m.factory->release(); }, Who());
+			if (ok)
+				if (auto ex = reinterpret_cast<ExitProc>(GetProcAddress(m.dll, "ExitDll")))
+					ok = static_cast<bool>(GuardedCall([&] { ex(); }, Who()));
+			if (ok)
+			{
+				FreeLibrary(m.dll);
+				g_modules.erase(it);
+			}
+			else
+				it->second.tainted = true;
 		}
+		else if (it != g_modules.end() && Crashed())
+			it->second.tainted = true;   // 터진 적 있는 DLL 은 내리지 않음
 	}
 }
 
+const wchar_t* Vst3Plugin::Who() const
+{
+	return !name_.empty() ? name_.c_str() : d_->path.c_str();
+}
+
+template <class F>
+bool Vst3Plugin::Call(F&& f)
+{
+	if (Crashed())
+		return false;
+	if (GuardedCall(std::forward<F>(f), Who()))
+		return true;
+	MarkCrashed();
+	return false;
+}
+
 bool Vst3Plugin::Load(const std::wstring& path, std::wstring& err)
+{
+	bool ok = false;
+	d_->path = path;   // 이름을 알기 전 기록용
+	if (!Call([&] { ok = LoadImpl(path, err); }))
+	{
+		err = L"plug-in crashed while loading: " + path;
+		return false;
+	}
+	return ok;
+}
+
+bool Vst3Plugin::SetState(const std::vector<uint8_t>& data, std::wstring& err)
+{
+	bool ok = false;
+	if (!Call([&] { ok = SetStateImpl(data, err); }))
+	{
+		err = L"plug-in crashed while restoring ChunkData";
+		return false;
+	}
+	return ok;
+}
+
+bool Vst3Plugin::GetState(std::vector<uint8_t>& data)
+{
+	bool ok = false;
+	return Call([&] { ok = GetStateImpl(data); }) && ok;
+}
+
+std::vector<std::wstring> Vst3Plugin::ParamNames()
+{
+	std::vector<std::wstring> out;
+	Call([&] { out = ParamNamesImpl(); });
+	return out;
+}
+
+bool Vst3Plugin::SetParam(const std::wstring& key, double value, std::wstring& err)
+{
+	bool ok = false;
+	if (!Call([&] { ok = SetParamImpl(key, value, err); }))
+	{
+		err = L"plug-in crashed while setting " + key;
+		return false;
+	}
+	return ok;
+}
+
+bool Vst3Plugin::Prepare(double fs, int maxFrames, int inCh, int outCh, std::wstring& err)
+{
+	bool ok = false;
+	if (!Call([&] { ok = PrepareImpl(fs, maxFrames, inCh, outCh, err); }))
+	{
+		err = L"plug-in crashed while getting ready";
+		return false;
+	}
+	return ok;
+}
+
+bool Vst3Plugin::LoadImpl(const std::wstring& path, std::wstring& err)
 {
 	Impl& d = *d_;
 	std::wstring mp = ModulePath(path);
@@ -573,10 +641,21 @@ bool Vst3Plugin::Load(const std::wstring& path, std::wstring& err)
 				err = L"cannot load plug-in " + mp + L" (error " + std::to_wstring(GetLastError()) + L")";
 				return false;
 			}
+			bool initOk = true;
 			if (auto init = reinterpret_cast<InitProc>(GetProcAddress(m.dll, "InitDll")))
-				init();
+				initOk = static_cast<bool>(GuardedCall([&] { init(); }, mp.c_str()));
 			auto gf = reinterpret_cast<GetFactoryProc>(GetProcAddress(m.dll, "GetPluginFactory"));
-			m.factory = gf ? SafeGetFactory(gf) : nullptr;
+			IPluginFactory* f = nullptr;
+			if (initOk && gf && !GuardedCall([&] { f = gf(); }, mp.c_str()))
+				f = nullptr;
+			m.factory = f;
+			if (!initOk)
+			{
+				g_modules.erase(mp);   // 터진 DLL 은 내리지 않음
+				MarkCrashed();
+				err = L"plug-in crashed while starting: " + mp;
+				return false;
+			}
 			if (!m.factory)
 			{
 				FreeLibrary(m.dll);
@@ -669,7 +748,7 @@ bool Vst3Plugin::Load(const std::wstring& path, std::wstring& err)
 	return true;
 }
 
-bool Vst3Plugin::SetState(const std::vector<uint8_t>& data, std::wstring& err)
+bool Vst3Plugin::SetStateImpl(const std::vector<uint8_t>& data, std::wstring& err)
 {
 	Impl& d = *d_;
 	if (!d.comp)
@@ -691,7 +770,7 @@ bool Vst3Plugin::SetState(const std::vector<uint8_t>& data, std::wstring& err)
 	return true;
 }
 
-bool Vst3Plugin::GetState(std::vector<uint8_t>& data)
+bool Vst3Plugin::GetStateImpl(std::vector<uint8_t>& data)
 {
 	Impl& d = *d_;
 	if (!d.comp)
@@ -704,7 +783,7 @@ bool Vst3Plugin::GetState(std::vector<uint8_t>& data)
 	return ok;
 }
 
-std::vector<std::wstring> Vst3Plugin::ParamNames()
+std::vector<std::wstring> Vst3Plugin::ParamNamesImpl()
 {
 	std::vector<std::wstring> out;
 	Impl& d = *d_;
@@ -720,7 +799,7 @@ std::vector<std::wstring> Vst3Plugin::ParamNames()
 	return out;
 }
 
-bool Vst3Plugin::SetParam(const std::wstring& key, double value, std::wstring& err)
+bool Vst3Plugin::SetParamImpl(const std::wstring& key, double value, std::wstring& err)
 {
 	Impl& d = *d_;
 	if (!d.ctrl)
@@ -747,7 +826,7 @@ bool Vst3Plugin::SetParam(const std::wstring& key, double value, std::wstring& e
 	return false;
 }
 
-bool Vst3Plugin::Prepare(double fs, int maxFrames, int inCh, int outCh, std::wstring& err)
+bool Vst3Plugin::PrepareImpl(double fs, int maxFrames, int inCh, int outCh, std::wstring& err)
 {
 	Impl& d = *d_;
 	if (!d.proc)
@@ -896,7 +975,11 @@ void Vst3Plugin::Process(const float* const* in, float* const* out, int frames)
 	pd.inputEvents = d.events;
 	pd.outputEvents = nullptr;
 	pd.processContext = &d.ctx;
-	if (!SafeProcess(d.proc, &pd))
+	bool processed = false;
+	IAudioProcessor* proc = d.proc;
+	if (!GuardedCall([&] { processed = proc->process(pd) == kResultOk; }, Who()))
+		MarkCrashed();
+	if (!processed)
 	{
 		// 한 번 실패(예외)하면 끔 — kResultFalse 도 실패로 봄
 		failed_ = true;

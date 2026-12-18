@@ -8,7 +8,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
+#include <new>
+#include <stdexcept>
 #include <set>
 
 namespace ddk
@@ -75,6 +78,48 @@ void EngineHost::Stop()
 }
 
 Engine* EngineHost::BuildEngine(std::vector<std::wstring>& files, std::vector<std::wstring>& regKeys)
+{
+	// audiodg 안이라 처리 못 한 C++ 예외 하나가 Windows 소리 전체를 멈춤 → 여기서 막고 원음으로.
+	// (아주 긴 IR · 큰 파일로 메모리가 모자랄 때 등. VST 고장은 PluginGuard 가 따로 막음)
+	std::wstring why;
+	try
+	{
+		return BuildEngineImpl(files, regKeys);
+	}
+	catch (const std::bad_alloc&)
+	{
+		why = L"not enough memory to load the configuration (very long convolution IR or large file?)";
+	}
+	catch (const std::exception& ex)
+	{
+		const char* w = ex.what();
+		why = L"could not load the configuration: " + std::wstring(w, w + strlen(w));
+	}
+	catch (...)
+	{
+		why = L"could not load the configuration";
+	}
+	try
+	{
+		Program p;
+		Diagnostic d;
+		d.file = configPath_;
+		d.message = why + L" - passing audio through unchanged";
+		p.diagnostics.push_back(d);
+		auto* e = new Engine();
+		e->Build(p, ctx_.sampleRate, maxFrames_);
+		if (files.empty())
+			files.push_back(configPath_);   // 그대로 지켜보다가 고치면 다시 읽음
+		WriteStatus(p, *e);
+		return e;
+	}
+	catch (...)
+	{
+		return nullptr;   // 이것도 안 되면 엔진 없이 (ProcessInner 가 원음을 그대로 보냄)
+	}
+}
+
+Engine* EngineHost::BuildEngineImpl(std::vector<std::wstring>& files, std::vector<std::wstring>& regKeys)
 {
 	Program p = LoadConfig(configPath_, ctx_);
 	auto* e = new Engine();

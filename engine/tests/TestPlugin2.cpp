@@ -1,10 +1,33 @@
 // 엔진 테스트용 작은 VST2 플러그인 (DdkTestGain2.dll). 입출력 2/2 고정.
-// 출력 = 입력 × 게인. 파라미터 0 "Gain" (값 × 2). 칭크 = [float 게인][int32 모드], 모드 1 이면 처리 중 접근 위반.
+// 출력 = 입력 × 게인. 파라미터 0 "Gain" (값 × 2). 칭크 = [float 게인][int32 모드], 모드는 아래 Misbehave (1 접근 위반 · 2 스택 넘침 · 3 MXCSR).
 #include "../vst/Vst2Abi.h"
+
+#include <xmmintrin.h>
 
 #include <cstring>
 
 using namespace ddk::v2;
+
+// 시험용 고장 (mode): 1 = 접근 위반, 2 = 스택 넘침, 3 = CPU 계산 설정(MXCSR)을 바꿔 놓고 안 돌려놓음, 4 = 준비(setActive)에서 터짐
+#pragma warning(disable : 4717)   // 2 는 일부러 끝없이 부름
+static int Recurse(int n)
+{
+	volatile char pad[2048];
+	pad[0] = static_cast<char>(n);
+	return Recurse(n + 1) + pad[0];
+}
+static void Misbehave(int mode)
+{
+	if (mode == 1)
+	{
+		volatile int* z = nullptr;
+		*z = 1;
+	}
+	else if (mode == 2)
+		Recurse(0);
+	else if (mode == 3)
+		_mm_setcsr((_mm_getcsr() & ~0x8040u) | 0x6000u);   // 아주 작은 수 처리 끔 + 반올림을 0 쪽으로
+}
 
 namespace
 {
@@ -62,11 +85,7 @@ float __cdecl GetParam(Effect* e, int32_t index) { return index == 0 ? Me(e)->ga
 void __cdecl Replacing(Effect* e, float** in, float** out, int32_t n)
 {
 	Plug* p = Me(e);
-	if (p->mode == 1)
-	{
-		volatile int* z = nullptr;
-		*z = 1;
-	}
+	Misbehave(p->mode);
 	for (int c = 0; c < 2; c++)
 		for (int32_t i = 0; i < n; i++)
 			out[c][i] = in[c][i] * p->gain;

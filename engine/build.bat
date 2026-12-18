@@ -10,7 +10,7 @@ set LINK=/Brepro
 if not exist out mkdir out
 if not exist out\obj mkdir out\obj
 set CFLAGS=/nologo /Brepro /O2 /EHsc /W4 /wd4324 /std:c++17 /utf-8 /Ithird_party\vst3 /DUNICODE /D_UNICODE /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /MT /Fo:out\obj\
-set VST=vst\Plugin.cpp vst\Vst2Host.cpp vst\Vst3Host.cpp vst\Vst3Iids.cpp third_party\vst3\pluginterfaces\base\funknown.cpp third_party\vst3\pluginterfaces\base\coreiids.cpp
+set VST=vst\Plugin.cpp vst\PluginGuard.cpp vst\Vst2Host.cpp vst\Vst3Host.cpp vst\Vst3Iids.cpp third_party\vst3\pluginterfaces\base\funknown.cpp third_party\vst3\pluginterfaces\base\coreiids.cpp
 set HOST=apo\EngineHost.cpp apo\StemLink.cpp
 set CORE=core\Text.cpp core\Expr.cpp core\Biquad.cpp core\Config.cpp core\Engine.cpp core\Fft.cpp core\Convolver.cpp core\Loudness.cpp core\Vital.cpp %VST%
 cl %CFLAGS% /LD tests\TestPlugin.cpp vst\Vst3Iids.cpp third_party\vst3\pluginterfaces\base\funknown.cpp third_party\vst3\pluginterfaces\base\coreiids.cpp /Fe:out\DdkTestGain.vst3 /link ole32.lib || exit /b 1

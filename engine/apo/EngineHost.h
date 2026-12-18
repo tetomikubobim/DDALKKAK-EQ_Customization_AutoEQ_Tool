@@ -44,7 +44,8 @@ public:
 private:
 	static DWORD WINAPI WatchThread(LPVOID self);
 	void Watch();
-	Engine* BuildEngine(std::vector<std::wstring>& files, std::vector<std::wstring>& regKeys);
+	Engine* BuildEngine(std::vector<std::wstring>& files, std::vector<std::wstring>& regKeys);       // 실패해도 원음 엔진을 돌려줌
+	Engine* BuildEngineImpl(std::vector<std::wstring>& files, std::vector<std::wstring>& regKeys);
 	void WriteStatus(const Program& p, const Engine& e);
 	void ProcessInner(const float* in, float* out, int frames);
 	std::wstring StatusPath(const wchar_t* suffix) const;

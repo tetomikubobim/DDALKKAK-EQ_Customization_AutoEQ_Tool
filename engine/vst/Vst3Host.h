@@ -27,6 +27,17 @@ public:
 	struct Impl;
 
 private:
+	// 겉 함수는 안쪽(…Impl)을 GuardedCall 로 감싸 부름 — 플러그인이 터지면 '터짐'으로 두고 false
+	template <class F>
+	bool Call(F&& f);
+	const wchar_t* Who() const;
+	bool LoadImpl(const std::wstring& path, std::wstring& err);
+	bool SetStateImpl(const std::vector<uint8_t>& data, std::wstring& err);
+	bool GetStateImpl(std::vector<uint8_t>& data);
+	bool SetParamImpl(const std::wstring& nameOrId, double normalized, std::wstring& err);
+	bool PrepareImpl(double sampleRate, int maxFrames, int inChannels, int outChannels, std::wstring& err);
+	std::vector<std::wstring> ParamNamesImpl();
+	void ReleaseObjects();
 	std::unique_ptr<Impl> d_;
 };
 }  // namespace ddk

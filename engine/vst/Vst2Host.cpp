@@ -1,5 +1,6 @@
 #include "Vst2Host.h"
 
+#include "PluginGuard.h"
 #include "Vst2Abi.h"
 
 #include <windows.h>
@@ -21,6 +22,7 @@ struct Vst2Plugin::Impl
 	int maxFrames = 512;
 	TimeInfo time = {};
 	Vst2Plugin* owner = nullptr;
+	std::wstring path;   // 이름을 알기 전 기록용
 	bool editorOpen = false;
 };
 
@@ -83,44 +85,54 @@ intptr_t __cdecl Host(Effect* fx, int32_t op, int32_t index, intptr_t value, voi
 	}
 }
 
-// SEH 래퍼 (C++ 객체 풀기가 없는 곳에서만 __try 가능)
-bool SafeReplacing(Effect* fx, float** in, float** out, int32_t frames)
+// 플러그인 부르기는 모두 GuardedCall (PluginGuard.h): 터지면 기록하고 그 플러그인을 '터짐'으로 둠
+const wchar_t* Who(Vst2Plugin::Impl& d)
 {
-	__try
-	{
-		fx->processReplacing(fx, in, out, frames);
-		return true;
-	}
-	__except (EXCEPTION_EXECUTE_HANDLER)
-	{
-		return false;
-	}
+	return d.owner && !d.owner->Name().empty() ? d.owner->Name().c_str() : d.path.c_str();
 }
 
-Effect* SafeEntry(EntryFn f, bool& crashed)
+bool SafeReplacing(Vst2Plugin::Impl& d, float** in, float** out, int32_t frames)
 {
-	__try
-	{
-		return f(&Host);
-	}
-	__except (EXCEPTION_EXECUTE_HANDLER)
-	{
-		crashed = true;
-		return nullptr;
-	}
+	Effect* fx = d.fx;
+	return static_cast<bool>(GuardedCall([&] { fx->processReplacing(fx, in, out, frames); }, Who(d)));
 }
 
-intptr_t SafeDispatch(Effect* fx, int32_t op, int32_t index, intptr_t value, void* ptr, float opt, bool& crashed)
+Effect* SafeEntry(EntryFn f, bool& crashed, const wchar_t* who)
 {
-	__try
+	Effect* fx = nullptr;
+	crashed = !GuardedCall([&] { fx = f(&Host); }, who);
+	return crashed ? nullptr : fx;
+}
+
+intptr_t SafeDispatch(Vst2Plugin::Impl& d, int32_t op, int32_t index, intptr_t value, void* ptr, float opt, bool& crashed)
+{
+	if (d.owner && d.owner->Crashed())
 	{
-		return fx->dispatcher(fx, op, index, value, ptr, opt);
-	}
-	__except (EXCEPTION_EXECUTE_HANDLER)
-	{
-		crashed = true;
+		crashed = true;   // 터진 플러그인은 다시 안 부름
 		return 0;
 	}
+	Effect* fx = d.fx;
+	intptr_t r = 0;
+	if (!GuardedCall([&] { r = fx->dispatcher(fx, op, index, value, ptr, opt); }, Who(d)))
+	{
+		crashed = true;
+		if (d.owner)
+			d.owner->MarkCrashed();
+		return 0;
+	}
+	return r;
+}
+
+bool SafeSetParam(Vst2Plugin::Impl& d, int32_t index, float value)
+{
+	if (d.owner && d.owner->Crashed())
+		return false;
+	Effect* fx = d.fx;
+	if (GuardedCall([&] { fx->setParameter(fx, index, value); }, Who(d)))
+		return true;
+	if (d.owner)
+		d.owner->MarkCrashed();
+	return false;
 }
 
 std::wstring FromAnsi(const char* s)
@@ -155,17 +167,17 @@ Vst2Plugin::~Vst2Plugin()
 	Impl& d = *d_;
 	bool crashed = false;
 	CloseEditor();
-	if (d.fx)
+	if (d.fx && !Crashed())
 	{
 		if (d.on)
 		{
-			SafeDispatch(d.fx, OpStopProcess, 0, 0, nullptr, 0, crashed);
-			SafeDispatch(d.fx, OpMainsChanged, 0, 0, nullptr, 0, crashed);
+			SafeDispatch(d, OpStopProcess, 0, 0, nullptr, 0, crashed);
+			SafeDispatch(d, OpMainsChanged, 0, 0, nullptr, 0, crashed);
 		}
 		if (d.opened)
-			SafeDispatch(d.fx, OpClose, 0, 0, nullptr, 0, crashed);   // 플러그인이 스스로 지움
+			SafeDispatch(d, OpClose, 0, 0, nullptr, 0, crashed);   // 플러그인이 스스로 지움
 	}
-	if (d.dll)
+	if (d.dll && !Crashed())   // 터진 플러그인의 DLL 은 내리지 않음 (망가진 상태에서 정리 코드가 돌다 다시 터질 수 있음)
 		FreeLibrary(d.dll);
 }
 
@@ -188,7 +200,10 @@ bool Vst2Plugin::Load(const std::wstring& path, std::wstring& err)
 	}
 	t_loading = &d;
 	bool crashedEntry = false;
-	d.fx = SafeEntry(entry, crashedEntry);
+	d.path = path;
+	d.fx = SafeEntry(entry, crashedEntry, path.c_str());
+	if (crashedEntry)
+		MarkCrashed();
 	t_loading = nullptr;
 	if (!d.fx || d.fx->magic != kMagic)
 	{
@@ -204,7 +219,7 @@ bool Vst2Plugin::Load(const std::wstring& path, std::wstring& err)
 		return false;
 	}
 	bool crashed = false;
-	SafeDispatch(d.fx, OpOpen, 0, 0, nullptr, 0, crashed);
+	SafeDispatch(d, OpOpen, 0, 0, nullptr, 0, crashed);
 	d.opened = true;
 	if (crashed)
 	{
@@ -212,9 +227,9 @@ bool Vst2Plugin::Load(const std::wstring& path, std::wstring& err)
 		return false;
 	}
 	char buf[256] = {};
-	SafeDispatch(d.fx, OpGetEffectName, 0, 0, buf, 0, crashed);
+	SafeDispatch(d, OpGetEffectName, 0, 0, buf, 0, crashed);
 	if (!buf[0])
-		SafeDispatch(d.fx, OpGetProductString, 0, 0, buf, 0, crashed);
+		SafeDispatch(d, OpGetProductString, 0, 0, buf, 0, crashed);
 	name_ = buf[0] ? FromAnsi(buf) : path.substr(path.find_last_of(L"\\/") + 1);
 	inCh_ = d.fx->numInputs;
 	outCh_ = d.fx->numOutputs;
@@ -233,7 +248,7 @@ bool Vst2Plugin::SetState(const std::vector<uint8_t>& data, std::wstring& err)
 	}
 	bool crashed = false;
 	std::vector<uint8_t> copy = data;   // 플러그인이 고쳐 쓸 수도 있으니 사본
-	SafeDispatch(d.fx, OpSetChunk, 0, static_cast<intptr_t>(copy.size()), copy.data(), 0, crashed);
+	SafeDispatch(d, OpSetChunk, 0, static_cast<intptr_t>(copy.size()), copy.data(), 0, crashed);
 	if (crashed)
 	{
 		failed_ = true;
@@ -250,7 +265,7 @@ bool Vst2Plugin::GetState(std::vector<uint8_t>& data)
 		return false;
 	bool crashed = false;
 	void* p = nullptr;
-	intptr_t n = SafeDispatch(d.fx, OpGetChunk, 0, 0, &p, 0, crashed);
+	intptr_t n = SafeDispatch(d, OpGetChunk, 0, 0, &p, 0, crashed);
 	if (crashed || !p || n <= 0)
 		return false;
 	data.assign(static_cast<uint8_t*>(p), static_cast<uint8_t*>(p) + n);
@@ -267,7 +282,7 @@ std::vector<std::wstring> Vst2Plugin::ParamNames()
 	for (int32_t i = 0; i < d.fx->numParams && !crashed; i++)
 	{
 		char buf[256] = {};
-		SafeDispatch(d.fx, OpGetParamName, i, 0, buf, 0, crashed);
+		SafeDispatch(d, OpGetParamName, i, 0, buf, 0, crashed);
 		out.push_back(std::to_wstring(i) + L"\t" + Trimmed(FromAnsi(buf)));
 	}
 	return out;
@@ -292,7 +307,7 @@ bool Vst2Plugin::SetParam(const std::wstring& key, double value, std::wstring& e
 		for (int32_t i = 0; i < d.fx->numParams && index < 0 && !crashed; i++)
 		{
 			char buf[256] = {};
-			SafeDispatch(d.fx, OpGetParamName, i, 0, buf, 0, crashed);
+			SafeDispatch(d, OpGetParamName, i, 0, buf, 0, crashed);
 			if (_wcsicmp(Trimmed(FromAnsi(buf)).c_str(), key.c_str()) == 0)
 				index = i;
 		}
@@ -302,7 +317,11 @@ bool Vst2Plugin::SetParam(const std::wstring& key, double value, std::wstring& e
 		err = L"unknown parameter " + key;
 		return false;
 	}
-	d.fx->setParameter(d.fx, index, static_cast<float>((std::min)(1.0, (std::max)(0.0, value))));
+	if (!SafeSetParam(d, index, static_cast<float>((std::min)(1.0, (std::max)(0.0, value)))))
+	{
+		err = L"plug-in crashed while setting " + key;
+		return false;
+	}
 	return true;
 }
 
@@ -319,8 +338,8 @@ bool Vst2Plugin::Prepare(double fs, int maxFrames, int inCh, int outCh, std::wst
 	d.sampleRate = fs;
 	d.maxFrames = maxFrames;
 	bool crashed = false;
-	SafeDispatch(d.fx, OpSetSampleRate, 0, 0, nullptr, static_cast<float>(fs), crashed);
-	SafeDispatch(d.fx, OpSetBlockSize, 0, maxFrames, nullptr, 0, crashed);
+	SafeDispatch(d, OpSetSampleRate, 0, 0, nullptr, static_cast<float>(fs), crashed);
+	SafeDispatch(d, OpSetBlockSize, 0, maxFrames, nullptr, 0, crashed);
 	if ((inCh > 0 && inCh != d.fx->numInputs) || (outCh > 0 && outCh != d.fx->numOutputs))
 	{
 		// 채널 수 바꾸기 부탁 (받는 플러그인만)
@@ -330,7 +349,7 @@ bool Vst2Plugin::Prepare(double fs, int maxFrames, int inCh, int outCh, std::wst
 		a.numChannels = (std::min)(ni, 32);
 		b.type = no == 1 ? kArrangementMono : no == 2 ? kArrangementStereo : kArrangementUser;
 		b.numChannels = (std::min)(no, 32);
-		SafeDispatch(d.fx, OpSetSpeakerArrangement, 0, reinterpret_cast<intptr_t>(&a), &b, 0, crashed);
+		SafeDispatch(d, OpSetSpeakerArrangement, 0, reinterpret_cast<intptr_t>(&a), &b, 0, crashed);
 		if ((inCh > 0 && inCh != d.fx->numInputs) || (outCh > 0 && outCh != d.fx->numOutputs))
 		{
 			err = L"plug-in does not accept " + std::to_wstring(ni) + L" in / " + std::to_wstring(no) + L" out (it offers " +
@@ -338,8 +357,8 @@ bool Vst2Plugin::Prepare(double fs, int maxFrames, int inCh, int outCh, std::wst
 			return false;
 		}
 	}
-	SafeDispatch(d.fx, OpMainsChanged, 0, 1, nullptr, 0, crashed);
-	SafeDispatch(d.fx, OpStartProcess, 0, 0, nullptr, 0, crashed);
+	SafeDispatch(d, OpMainsChanged, 0, 1, nullptr, 0, crashed);
+	SafeDispatch(d, OpStartProcess, 0, 0, nullptr, 0, crashed);
 	d.on = true;
 	if (crashed)
 	{
@@ -367,11 +386,11 @@ void Vst2Plugin::Process(const float* const* in, float* const* out, int frames)
 		return;
 	}
 	t_audio = true;
-	bool ok = SafeReplacing(d.fx, const_cast<float**>(in), const_cast<float**>(out), frames);
+	bool ok = SafeReplacing(d, const_cast<float**>(in), const_cast<float**>(out), frames);
 	t_audio = false;
 	if (!ok)
 	{
-		failed_ = true;
+		MarkCrashed();
 		PassThrough(in, out, frames);
 		return;
 	}
@@ -398,13 +417,13 @@ bool Vst2Plugin::OpenEditor(void* parent, int& w, int& h)
 		return false;
 	bool crashed = false;
 	Rect16* r = nullptr;
-	SafeDispatch(d.fx, OpEditGetRect, 0, 0, &r, 0, crashed);   // 일부 플러그인은 연 뒤에야 크기를 앎
-	SafeDispatch(d.fx, OpEditOpen, 0, 0, parent, 0, crashed);
+	SafeDispatch(d, OpEditGetRect, 0, 0, &r, 0, crashed);   // 일부 플러그인은 연 뒤에야 크기를 앎
+	SafeDispatch(d, OpEditOpen, 0, 0, parent, 0, crashed);
 	if (crashed)
 		return false;
 	d.editorOpen = true;
 	r = nullptr;
-	SafeDispatch(d.fx, OpEditGetRect, 0, 0, &r, 0, crashed);
+	SafeDispatch(d, OpEditGetRect, 0, 0, &r, 0, crashed);
 	if (r)
 	{
 		w = r->right - r->left;
@@ -419,7 +438,7 @@ void Vst2Plugin::CloseEditor()
 	if (!d.editorOpen)
 		return;
 	bool crashed = false;
-	SafeDispatch(d.fx, OpEditClose, 0, 0, nullptr, 0, crashed);
+	SafeDispatch(d, OpEditClose, 0, 0, nullptr, 0, crashed);
 	d.editorOpen = false;
 }
 
@@ -429,7 +448,7 @@ void Vst2Plugin::EditorIdle()
 	if (d.editorOpen)
 	{
 		bool crashed = false;
-		SafeDispatch(d.fx, OpEditIdle, 0, 0, nullptr, 0, crashed);
+		SafeDispatch(d, OpEditIdle, 0, 0, nullptr, 0, crashed);
 	}
 }
 }  // namespace ddk

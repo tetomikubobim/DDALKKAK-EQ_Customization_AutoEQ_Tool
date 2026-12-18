@@ -8,13 +8,17 @@
 #include "../core/Loudness.h"
 #include "../core/Text.h"
 #include "../vst/Plugin.h"
+#include "../vst/PluginGuard.h"
 #include "../apo/EngineHost.h"
 
 #include <windows.h>
+#include <xmmintrin.h>
 
 #include <cmath>
 #include <complex>
 #include <cstdio>
+#include <fstream>
+#include <sstream>
 #include <functional>
 #include <random>
 #include <string>
@@ -846,6 +850,74 @@ static void TestVst()
 	Engine crash2;
 	r = run(lib2 + L" ChunkData \"" + Chunk(1.0f, 1) + L"\"", st, in, &crash2);
 	Check(Near(r.first[0][0], 1, 1e-6), L"crashing VST2 plug-in is contained");
+
+	// 보호막 (PluginGuard): 스택 넘침은 두 번째도 · 바꿔 놓은 계산 설정은 되돌림 · 준비 중 터짐 · 기록과 덤프
+	{
+		wchar_t tmp[MAX_PATH];
+		GetTempPathW(MAX_PATH, tmp);
+		const std::wstring dir = std::wstring(tmp) + L"ddk_guard_test";
+		CreateDirectoryW(dir.c_str(), nullptr);
+		WIN32_FIND_DATAW fd;
+		HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+		if (h != INVALID_HANDLE_VALUE)
+		{
+			do
+				if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+					DeleteFileW((dir + L"\\" + fd.cFileName).c_str());
+			while (FindNextFileW(h, &fd));
+			FindClose(h);
+		}
+		GuardSetFolder(dir.c_str());
+		for (int k = 0; k < 2; k++)
+		{
+			Engine e;
+			r = run(lib + L" ChunkData \"" + Chunk(1.0f, 2) + L"\"", st, in, &e);
+			Check(Near(r.first[0][0], 1, 1e-6), k ? L"second VST3 stack overflow is contained too" : L"VST3 stack overflow is contained");
+		}
+		{
+			Engine e;
+			r = run(lib2 + L" ChunkData \"" + Chunk(1.0f, 2) + L"\"", st, in, &e);
+			Check(Near(r.first[0][0], 1, 1e-6), L"VST2 stack overflow is contained");
+		}
+		const unsigned int saved = _mm_getcsr();
+		_mm_setcsr(saved | 0x8040u);   // 아주 작은 수는 0 으로 (엔진이 쓰는 설정처럼)
+		const unsigned int want = _mm_getcsr();
+		{
+			Engine e;
+			r = run(lib + L" ChunkData \"" + Chunk(0.5f, 3) + L"\"", st, in, &e);
+			Check(_mm_getcsr() == want && Near(r.first[0][0], 0.5, 1e-6), L"VST3 changing the CPU float settings is undone");
+		}
+		{
+			Engine e;
+			r = run(lib2 + L" ChunkData \"" + Chunk(0.5f, 3) + L"\"", st, in, &e);
+			Check(_mm_getcsr() == want && Near(r.first[0][0], 0.5, 1e-6), L"VST2 changing the CPU float settings is undone");
+		}
+		_mm_setcsr(saved);
+		{
+			Engine e;
+			r = run(lib + L" ChunkData \"" + Chunk(1.0f, 4) + L"\"", st, in, &e);
+			Check(r.second >= 1 && Near(r.first[0][0], 1, 1e-6), L"VST3 crash while getting ready: error + pass through");
+		}
+		std::ifstream f(dir + L"\\crash.log", std::ios::binary);
+		std::stringstream ss;
+		ss << f.rdbuf();
+		const std::string log = ss.str();
+		int lines = 0, dumps = 0;
+		for (char c : log)
+			lines += c == '\n';
+		h = FindFirstFileW((dir + L"\\*.dmp").c_str(), &fd);
+		if (h != INVALID_HANDLE_VALUE)
+		{
+			do
+				dumps++;
+			while (FindNextFileW(h, &fd));
+			FindClose(h);
+		}
+		Check(lines >= 4 && log.find("DdkTestGain") != std::string::npos && log.find("0xC00000FD") != std::string::npos &&
+				dumps >= 1 && dumps <= 3,
+			L"crash.log names the plug-in and the stack overflow, a few dumps are kept");
+		GuardSetFolder(nullptr);
+	}
 	r = run(L"VSTPlugin: Library \"" + ExeDir() + L"\\DdkCheck.exe\"", st, in);
 	Check(r.second == 1 && Near(r.first[0][0], 1, 1e-6), L"non-plug-in file refused, pass through");
 

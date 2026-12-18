@@ -11,9 +11,32 @@
 #include <windows.h>
 #pragma comment(lib, "user32.lib")
 
+#include <xmmintrin.h>
+
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+
+// 시험용 고장 (mode): 1 = 접근 위반, 2 = 스택 넘침, 3 = CPU 계산 설정(MXCSR)을 바꿔 놓고 안 돌려놓음, 4 = 준비(setActive)에서 터짐
+#pragma warning(disable : 4717)   // 2 는 일부러 끝없이 부름
+static int Recurse(int n)
+{
+	volatile char pad[2048];
+	pad[0] = static_cast<char>(n);
+	return Recurse(n + 1) + pad[0];
+}
+static void Misbehave(int mode)
+{
+	if (mode == 1)
+	{
+		volatile int* z = nullptr;
+		*z = 1;
+	}
+	else if (mode == 2)
+		Recurse(0);
+	else if (mode == 3)
+		_mm_setcsr((_mm_getcsr() & ~0x8040u) | 0x6000u);   // 아주 작은 수 처리 끔 + 반올림을 0 쪽으로
+}
 
 using namespace Steinberg;
 using namespace Steinberg::Vst;
@@ -92,7 +115,12 @@ public:
 	}
 	tresult PLUGIN_API getRoutingInfo(RoutingInfo&, RoutingInfo&) override { return kNotImplemented; }
 	tresult PLUGIN_API activateBus(MediaType, BusDirection, int32, TBool) override { return kResultOk; }
-	tresult PLUGIN_API setActive(TBool) override { return kResultOk; }
+	tresult PLUGIN_API setActive(TBool on) override
+	{
+		if (on && mode == 4)
+			Misbehave(1);
+		return kResultOk;
+	}
 	tresult PLUGIN_API setState(IBStream* s) override
 	{
 		int32 got = 0;
@@ -150,11 +178,7 @@ public:
 				if (q && q->getParameterId() == kGainId && q->getPoint(q->getPointCount() - 1, off, v) == kResultOk)
 					gain = static_cast<float>(v * 2.0);
 			}
-		if (mode == 1)
-		{
-			volatile int* p = nullptr;
-			*p = 1;   // 일부러 접근 위반
-		}
+		Misbehave(mode);
 		if (d.numInputs < 1 || d.numOutputs < 1)
 			return kResultOk;
 		AudioBusBuffers& in = d.inputs[0];

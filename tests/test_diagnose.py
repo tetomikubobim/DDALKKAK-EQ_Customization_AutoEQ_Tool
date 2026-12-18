@@ -59,7 +59,7 @@ PLAY = {A: {"peak": 0.3, "engine": 0.3, "out": 0.3}}
 def test_fine():
     write()
     r = got(Fake(sound=PLAY, load=E.LoadStatus(period_ms=10, avg_pct=12, max_ms=3)), ai="Gemini", lyrics=True, wallpaper="engine")
-    assert [c.state for c in r.values()] == [D.OK] * 6 + [D.SKIP] + [D.OK] * 3, [c.line() for c in r.values()]
+    assert [c.state for c in r.values()] == [D.OK] * 7 + [D.SKIP] + [D.OK] * 3, [c.line() for c in r.values()]
     assert D.summary(list(r.values())) == ("문제를 찾지 못했어요.", D.OK)
 
 
@@ -147,6 +147,25 @@ def test_load_and_rest():
     assert got(Fake(servers={"알송": "x", "LRCLIB": "y"}), lyrics=True)["가사"].state == D.BAD
     assert got(Fake(ai="키가 틀려요"), ai="Gemini")["AI"].fix == "ai"
     assert got(Fake(wall="stopped"), wallpaper="engine")["월페이퍼"].state == D.WARN and got(Fake(wall="none"), wallpaper="file")["월페이퍼"].state == D.OK
+
+
+def test_plugin_crashes():
+    """엔진이 막아 낸 VST 고장: 최근 7일 것만 · 이름 · 종류 · 보고서에도 (덤프는 안 넣음)."""
+    write()
+    d = STATUS / "crash"
+    d.mkdir(exist_ok=True)
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    (d / "crash.log").write_text("2020-01-01 00:00:00\tOld Plug\t0xC0000005\told.dll\t-\taudiodg.exe\n"
+                                 f"{now}\tzSonic Upmixer\t0xC00000FD\tzSonic.vst3\tddk_1.dmp\taudiodg.exe\n", "utf-8")
+    (d / "ddk_1.dmp").write_bytes(b"MDMP-secret-memory")
+    c = got()["VST"]
+    assert c.state == D.WARN and "1번" in c.text and "zSonic Upmixer" in c.text and "스택 넘침" in c.text and "Old Plug" not in c.text, c.line()
+    p = Fake()
+    t = D.joined(D.report(D.run(D.Facts(), p), "", p.info, p.devs))
+    assert "엔진 VST crash.log" in t and "zSonic.vst3" in t and "MDMP-secret-memory" not in t
+    (d / "crash.log").unlink()
+    (d / "ddk_1.dmp").unlink()
+    assert got()["VST"].state == D.OK
 
 
 def test_mask():

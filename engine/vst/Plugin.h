@@ -1,5 +1,6 @@
 // 플러그인 공통 틀 (VST3 · VST2). 불러오기·준비는 오디오 스레드 밖에서, Process 는 오디오 스레드에서.
-// 플러그인이 예외(접근 위반 등)를 내면 그 플러그인은 꺼지고 소리는 통과 (오디오 서비스가 죽지 않게).
+// 플러그인이 예외(접근 위반 · 스택 넘침 등)를 내면 그 플러그인은 꺼지고 소리는 통과 (오디오 서비스가 죽지 않게).
+// 플러그인을 부르는 곳은 모두 PluginGuard.h 의 GuardedCall 을 거침 (스택 여유 · 계산 설정 되돌리기 · 기록).
 #pragma once
 
 #include <cstdint>
@@ -41,12 +42,16 @@ public:
 	int OutChannels() const { return outCh_; }
 	int Latency() const { return latency_; }
 	bool Failed() const { return failed_; }
+	// 터진 적이 있음: 다시 부르지 않고, 지울 때도 플러그인 코드를 안 부름 (DLL 도 안 내림 — 망가진 코드라)
+	bool Crashed() const { return crashed_; }
+	void MarkCrashed() { failed_ = crashed_ = true; }
 	const std::wstring& Name() const { return name_; }
 
 protected:
 	void PassThrough(const float* const* in, float* const* out, int frames);
 	int inCh_ = 0, outCh_ = 0, latency_ = 0;
 	bool failed_ = false;
+	bool crashed_ = false;
 	std::wstring name_;
 };
 

@@ -55,6 +55,22 @@ def main():
     excepthook.showing = False
     sys.excepthook = excepthook
 
+    import threading
+
+    def thread_hook(a):
+        """뒤에서 도는 작업(가사 · 스템 · 내려받기 등)의 오류는 창 없이 기록만 (화면 스레드가 아니라 창을 띄우면 안 됨)."""
+        if a.exc_type is SystemExit:
+            return
+        text = f"(thread {a.thread.name if a.thread else '?'}) " + "".join(traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback))
+        if sys.__stderr__ is not None:
+            sys.__stderr__.write(text)
+        try:
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(time.strftime("[%Y-%m-%d %H:%M:%S] ") + text + "\n")
+        except OSError:
+            pass
+    threading.excepthook = thread_hook
+
     try:
         from app.core import update
         update.cleanup()                   # 지난 업데이트의 임시 폴더
