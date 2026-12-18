@@ -6,7 +6,6 @@ from pathlib import Path
 import numpy as np
 
 from .filters import Biquad, chain_response_db, chain_sos, preamp_for
-from .fr import GRID
 
 # EqualizerAPO 버전에 따라 비ASCII 주석에서 문제가 날 수 있어 내보내는 파일은 ASCII 만 (한글 이름 X)
 HEADER = "# DDALKKAK EQ export"
@@ -110,10 +109,6 @@ def final_filters(device_fit: list[Biquad], pref_filters: list[Biquad],
     dev = [f for f in device_fit if f.enabled and abs(f.gain) >= 0.05]
     rest = [f for f in merge_same(pref_filters + ear_filters) if abs(f.gain) >= 0.05]
     return dev + rest
-
-
-def total_response(filters: list[Biquad]) -> np.ndarray:
-    return chain_response_db(filters, GRID)
 
 
 # ---------- 컨볼루션 (임펄스 응답 WAV) ----------
@@ -254,12 +249,6 @@ def conv_files(stem: str, fs: int, spatial: bool = False, n_rates: int = 2) -> l
     if not spatial:
         return [f"{s}.wav"]
     return [f"{s}_fromL.wav", f"{s}_fromR.wav", f"{s} EqualizerAPO.txt"]
-
-
-def conv_filename(name: str, fs: int, spatial: bool = False) -> str:
-    """기본 이름 (프로필 이름_레이트.wav)."""
-    from .profile import safe_filename
-    return conv_files(safe_filename(name), fs, spatial)[0]
 
 
 def apo_true_stereo_text(wav_l: str, wav_r: str, title: str = "") -> str:

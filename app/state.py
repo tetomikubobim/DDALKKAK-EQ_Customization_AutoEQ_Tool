@@ -309,13 +309,6 @@ class AppState:
         """
         return [(s.name, s, s.default_pref()) for s in self.target_list if s.is_moa]
 
-    def nearest_preset(self, bass: float, treble: float) -> tuple[str, TargetSpec, Pref] | None:
-        """고른 저음·고음(DF 대비)에 가장 가까운 프리셋."""
-        c = self.pref_candidates()
-        if not c:
-            return None
-        return min(c, key=lambda t: (t[2].bass - bass) ** 2 + (t[2].treble - treble) ** 2)
-
     PRESET_SNAP_DB = 0.5          # 프리셋과 이만큼 안이면 (들어서 구분 안 되는 차이) 프리셋 그대로
 
     def nearest_presets(self, bass: float, treble: float) -> list[tuple[float, str]]:
@@ -848,13 +841,6 @@ class AppState:
             return 0.0
         over = self.total_boost_db() - self.autoeq.g_hi
         return over if over > 0.3 else 0.0
-
-    def final_target_curve(self) -> np.ndarray | None:
-        """내 타겟 + 개인화 (보정 결과가 따라가야 하는 곡선)."""
-        t = self.personal_target_curve(pending=False)
-        if t is None:
-            return None
-        return t if self.ear_off else t + chain_response_db(self.ear_filters(), GRID)
 
     def corrected_curve(self) -> np.ndarray | None:
         """측정치 + 최종 EQ (화면 표시용)."""

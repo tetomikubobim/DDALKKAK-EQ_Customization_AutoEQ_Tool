@@ -527,8 +527,3 @@ class EarOffsets:
     @staticmethod
     def from_dict(d: dict, fc: dict | None = None) -> "EarOffsets":
         return EarOffsets({k: float(v) for k, v in d.items()}, {k: float(v) for k, v in (fc or {}).items()})
-
-
-def step_filter(step: CalStep, gain: float) -> Biquad:
-    return Biquad(step.kind, step.fc, gain, step.q, f"테스트·{step.title}")
-

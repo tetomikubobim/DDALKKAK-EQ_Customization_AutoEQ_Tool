@@ -1019,24 +1019,6 @@ def save_plugins(entries: list[PluginEntry], info: EngineInfo | None = None, byp
     atomic_write(folder / PLUGINS_FILE, plugins_text(entries, bypass))
 
 
-def set_plugins_bypass(on: bool, info: EngineInfo | None = None):
-    save_plugins(load_plugins(info), info, bypass=on)
-
-
-def cycle_preset(info: EngineInfo | None = None) -> str | None:
-    """가져온 프리셋을 하나씩 돌아가며 켬: 없음 → 1번 → 2번 → … → 없음. 켠 것의 이름 (없음이면 None)."""
-    items = list_imported(info)
-    if not items:
-        return None
-    on = [i for i, it in enumerate(items) if it.enabled]
-    nxt = 0 if not on else (on[0] + 1 if len(on) == 1 else len(items))
-    for i, it in enumerate(items):
-        want = i == nxt
-        if it.enabled != want:
-            set_imported_enabled(it.name, want, info)
-    return items[nxt].name if nxt < len(items) else None
-
-
 def scan_plugins() -> list[Path]:
     """설치된 VST3 (Common Files\\VST3) 와 VST2 (흔한 폴더 + 레지스트리 VSTPluginsPath)."""
     found: list[Path] = []

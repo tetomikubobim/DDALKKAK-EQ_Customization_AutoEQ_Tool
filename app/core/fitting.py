@@ -113,10 +113,6 @@ class FitResult:
     base_db: np.ndarray | None = None       # 타겟에 미리 넣은 선호 셸프 응답 — 채우기 한도 추가 허용분
     pref_db: np.ndarray | None = None       # 기기 보정 밖에 얹는 취향 차이 응답 — 극저역 채우기 한도에서 뺌
 
-    @property
-    def corrected(self) -> np.ndarray:
-        return self.measurement_aligned + chain_response_db(self.filters, GRID)
-
     def recompute_error(self):
         e = _desired_correction(self.measurement_aligned, self.target, self.settings, self.extra_db, self.base_db,
                                 self.pref_db)

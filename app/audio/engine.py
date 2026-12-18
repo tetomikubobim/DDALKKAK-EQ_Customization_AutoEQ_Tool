@@ -172,10 +172,6 @@ class AudioEngine:
             s.sos, s.zi, s.gain, s.loaded = sos, zi, float(gain), True
             s.ch, s.zich = chs, zich
 
-    def set_gain(self, slot: int, gain: float):
-        with self._lock:
-            self._slots[slot].gain = float(gain)
-
     def select(self, slot: int):
         with self._lock:
             self._tgt[:] = 0.0

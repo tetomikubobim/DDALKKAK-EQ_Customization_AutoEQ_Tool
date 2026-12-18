@@ -81,11 +81,6 @@ GROUP_TARGET_NAME = {"평균": MOA_NAME, "C1": MOA_FAMILY[1][0], "C2": MOA_FAMIL
                      "C3": MOA_FAMILY[3][0], "C4": MOA_FAMILY[4][0]}
 
 
-def group_pref(group: str) -> "Pref":
-    name = GROUP_TARGET_NAME[group]
-    return Pref(*next(v for n, v, _ in MOA_FAMILY if n == name))
-
-
 @dataclass
 class Pref:
     bass: float = 0.0

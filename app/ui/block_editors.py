@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, Q
                                QDoubleSpinBox, QToolButton, QMenu, QLabel, QLineEdit, QDial, QScrollArea, QFrame)
 
 from ..core import chains, vital
-from .common import hint, muted_label, button_row
+from .common import hint, muted_label
 from . import theme
 from .theme import role
 
@@ -829,10 +829,6 @@ class LoudnessEditor(QWidget):
     def hideEvent(self, e):
         super().hideEvent(e)
         self._poll.stop()
-
-
-def section_row(*widgets) -> QHBoxLayout:
-    return button_row(*widgets)
 
 
 class LevelMeter(QWidget):

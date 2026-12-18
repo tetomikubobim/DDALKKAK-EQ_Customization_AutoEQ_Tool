@@ -2,7 +2,7 @@
 스템별 EQ: 지금 나오는 소리를 보컬 · 베이스 · 나머지 · 드럼 (여섯 갈래면 기타 · 피아노도)으로 실시간 분리해서 따로 만짐.
 
 - 분리 모델 = HTDemucs (Meta, MIT). 가중치(84 MB, 여섯 갈래는 55 MB)는 처음 켤 때 공식 배포처에서 받고,
-  계산 구조(assets/stem/*.onnx)는 앱에 들어 있음 (tools/stem/6_export_split.py · 7_export_six.py 로 만듦).
+  계산 구조(assets/stem/*.onnx)는 앱에 들어 있음 (tools/stem/export_split.py · export_six.py 로 만듦).
 - 나누는 일은 DdkStem.exe (GPU), 소리에 적용하는 것은 엔진의 StemSplit 줄.
 - 원음 + (바꾼 스템 − 원래 스템) 으로 만들어서, 아무것도 안 바꾸면 원음 그대로.
 Qt 를 쓰지 않음.

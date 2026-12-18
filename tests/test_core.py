@@ -720,7 +720,6 @@ def _render_graph(curves, W=800, H=460, f_lo=20, f_hi=20000, db_lo=40, db_hi=100
 
 def test_digitize_capture():
     from app.core import digitize as dg
-    from app.core.fr import to_grid
     rng = np.random.default_rng(3)
     base = 70 + smooth(np.cumsum(rng.normal(0, 0.6, len(GRID))), 1 / 6)
     base += 8 * np.exp(-((np.log10(GRID) - np.log10(6000)) / 0.03) ** 2)        # 고역 피크

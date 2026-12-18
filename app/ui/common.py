@@ -380,11 +380,6 @@ class FRPlot(pg.PlotWidget):
         self.legend.addItem(proxy, name or key)
         self._bands[key] = (up_i, lo_i, fill, proxy)
 
-    def clear_curves(self):
-        for k in list(self._curves):
-            self.removeItem(self._curves.pop(k))
-        self.legend.clear()
-
 
 last_toast = ""
 

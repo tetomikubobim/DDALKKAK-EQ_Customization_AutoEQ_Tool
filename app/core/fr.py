@@ -80,16 +80,6 @@ def smooth(y: np.ndarray, frac: float, grid: np.ndarray = GRID) -> np.ndarray:
     return _box_smooth(y, half)
 
 
-def smooth_variable(y: np.ndarray, grid: np.ndarray = GRID,
-                    low_frac: float = 6, high_frac: float = 3,
-                    x0: float = 6000, x1: float = 10000) -> np.ndarray:
-    """8k 부근 아래는 1/6, 위는 1/3 옥타브. 6k~10k 구간은 부드럽게 섞음."""
-    a = smooth(y, low_frac, grid)
-    b = smooth(y, high_frac, grid)
-    t = np.clip((np.log10(grid) - np.log10(x0)) / (np.log10(x1) - np.log10(x0)), 0, 1)
-    return a * (1 - t) + b * t
-
-
 def band_mean(y: np.ndarray, lo: float, hi: float, grid: np.ndarray = GRID) -> float:
     m = (grid >= lo) & (grid <= hi)
     return float(np.mean(y[m]))

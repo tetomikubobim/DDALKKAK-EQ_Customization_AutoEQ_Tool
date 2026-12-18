@@ -1,3 +1,4 @@
+# htdemucs 4갈래 → 계산 구조(onnx) 내보내기 (가중치는 앱이 처음 켤 때 따로 받음). PyTorch · demucs 환경에서 한 번만 돌림
 import torch,numpy as np,onnx,json,struct,collections
 from onnx import helper,TensorProto as T
 from demucs.pretrained import get_model

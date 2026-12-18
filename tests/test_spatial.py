@@ -1,8 +1,6 @@
 """가상 음장 (가상 스피커 IIR · 방 울림 · 내보내기)."""
 from __future__ import annotations
 
-import io
-import json
 import sys
 from pathlib import Path
 

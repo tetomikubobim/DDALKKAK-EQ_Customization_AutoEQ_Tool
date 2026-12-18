@@ -1006,7 +1006,7 @@ class CalibrationTab(QWidget):
         unit = "타겟 기준 " if st.dest in ("bass", "treble") else ""
         extra = "  (두 번 결과가 달라 방향이 다르면 0, 같으면 작은 쪽)" if st.key in self.state.ear_uncertain else ""
         if st.key == "air" and value > AIR_PREAMP_NOTE_DB:
-            extra += (f"  · 초고역을 많이 올려서 프리앰프가 그만큼 낮아져요 (전체 소리가 작아짐 — 볼륨으로 올려 주세요)")
+            extra += ("  · 초고역을 많이 올려서 프리앰프가 그만큼 낮아져요 (전체 소리가 작아짐 — 볼륨으로 올려 주세요)")
         self._flash(f"✔ {st.title}: {unit}{value:+.1f} dB{extra}", theme.ORANGE if extra else theme.GREEN)
 
     def _next_index(self) -> int | None:

@@ -181,12 +181,6 @@ class Response:
         if what and what not in self.skipped:
             self.skipped.append(what)
 
-    def differs(self, tol: float = 0.05) -> bool:
-        return float(np.max(np.abs(self.db["L"] - self.db["R"]))) > tol
-
-    def mean_db(self) -> np.ndarray:
-        return (self.db["L"] + self.db["R"]) / 2
-
 
 def _sides(params: str, names=SIDES) -> set:
     out = set()
