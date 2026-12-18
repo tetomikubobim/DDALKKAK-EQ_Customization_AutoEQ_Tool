@@ -16,7 +16,7 @@
     / '이전 검수 다시 하기'(직전 단계의 유지·폐기 결정을 취소하고 그 단계 검수로)
   · 끝나면 결과 비교표: 바퀴별 값 · 바퀴 편차 · 검수 결과 · 이전 값 → 최종 적용 값 · 그 대역 실제 소리 변화(dB).
     기록은 프로필에 저장 (state.ear_log) — 불러오면 표를 다시 보여줌
-- 좌우 밸런스 (core/balance.py): 모노 노이즈가 가운데서 들리게, 한 대역씩 (자세히 1k·2k·3k·4k·6k·8k / 자세히 + 10k / 빠르게 1k·4k·8k)
+- 좌우 밸런스 (core/balance.py): 모노 노이즈가 가운데서 들리게, 한 대역씩 (자세히 1k·250·500·700·2k~8k / 자세히 + 10k / 빠르게 1k·500·4k·8k)
 개인화 단계 범위는 고정. 이웃 단계 차이 6dB 제한.
 """
 from __future__ import annotations
@@ -216,12 +216,12 @@ class CalibrationTab(QWidget):
         bal = Card("좌우 밸런스", help_text="모노 노이즈가 정가운데서 들리게 맞춰요. 왼쪽으로 쏠리면 오른쪽(+)으로, "
                                           "오른쪽으로 쏠리면 왼쪽(-)으로. 큰 쪽을 깎기만 해서 클리핑은 없어요.")
         self.bal_mode_cb = QComboBox()
-        self.bal_mode_cb.addItem("자세히 (1k~8k, 6곳)", "detail")
-        self.bal_mode_cb.addItem("빠르게 (1k·4k·8k)", "fast")
+        self.bal_mode_cb.addItem("자세히 (250~8k, 9곳)", "detail")
+        self.bal_mode_cb.addItem("빠르게 (4곳)", "fast")
         self.bal_mode_cb.addItem("자세히 + 10k", "detail10")
         self.bal_mode_cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.bal_mode_cb.setMinimumContentsLength(14)
-        self.bal_mode_cb.setToolTip("자세히 = 1k·2k·3k·4k·6k·8k / 빠르게 = 1k·4k·8k / "
+        self.bal_mode_cb.setToolTip("자세히 = 1k · 250 · 500 · 700Hz · 2k · 3k · 4k · 6k · 8k / 빠르게 = 1k · 500Hz · 4k · 8k / "
                                     "+10k = 착용마다 흔들리는 대역이라 원할 때만")
         bal.add_header_widget(self.bal_mode_cb)
         br = QHBoxLayout()
@@ -1925,7 +1925,7 @@ class CalibrationTab(QWidget):
         key = keys[self.bal_idx]
         fc = dict(BAL_BANDS)[key]
         what = " (채널 전체)" if key == "1k" else ""
-        self.bal_band_lb.setText(f"{self.bal_idx + 1}/{len(keys)} · {fc / 1000:g}kHz{what}")
+        self.bal_band_lb.setText(f"{self.bal_idx + 1}/{len(keys)} · " + (f"{fc / 1000:g}kHz" if fc >= 1000 else f"{fc:g}Hz") + what)
         v = band_value(self.state.balance, key)
         self.bal_slider.blockSignals(True)
         self.bal_slider.setValue(int(round(v * 2)))
@@ -1936,7 +1936,7 @@ class CalibrationTab(QWidget):
         parts = []
         for k in keys:
             t = self._bal_text(band_value(self.state.balance, k), short=True)
-            parts.append(f"{k} {t}" + ("" if k in self.state.balance else "·"))
+            parts.append(f"{k if 'k' in k else k + 'Hz'} {t}" + ("" if k in self.state.balance else "·"))
         self.bal_sum_lb.setText("  ".join(parts) + "   (· = 아직 안 맞춤, 이웃 값 사이로 이어짐)")
         self._bal_warn()
 
@@ -1956,7 +1956,7 @@ class CalibrationTab(QWidget):
             self.bal_lb.setStyleSheet(f"color: {theme.RED};")
         else:
             self.bal_lb.setText("모노 노이즈가 정가운데서 들리게 맞추고 '다음'. 왼쪽으로 쏠리면 오른쪽(+)으로. "
-                                "좌우 차이는 보통 중고역부터라 1k 다음은 2k~8k 위주예요. 큰 쪽을 깎기만 해서 클리핑은 없어요.")
+                                "1k(채널 전체) 다음은 낮은 소리(250~700Hz)부터 높은 소리 순서예요. 큰 쪽을 깎기만 해서 클리핑은 없어요.")
             self.bal_lb.setStyleSheet(f"color: {theme.TEXT2};")
 
     def _bal_key_now(self) -> str:

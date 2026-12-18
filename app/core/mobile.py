@@ -18,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .balance import BAL_BANDS, ChannelEQ, _FIT_FC, _FIT_Q
+from .balance import BAL_BANDS, ChannelEQ, _FIT_FC, _FIT_Q, _FIT_SHELF
 from .export import _written, fmt_num, impulse_response
 from .filters import Biquad, chain_response_db, preamp_for
 from .fr import GRID
@@ -108,7 +108,7 @@ def build_bundle(name: str, kind: str, target_label: str, filters: list[Biquad],
         "balance": None if not balance else {
             "bands": {k: round(float(balance[k]), 2) for k, _ in BAL_BANDS if k in balance},
             "band_hz": {k: fc for k, fc in BAL_BANDS},
-            "fit": {"fc": list(_FIT_FC), "q": _FIT_Q},
+            "fit": {"fc": list(_FIT_FC), "q": _FIT_Q, "shelf": {"fc": _FIT_SHELF[0], "q": _FIT_SHELF[1]}},
             "L": _channel(ch[0]) if ch else {"preamp": 0.0, "filters": []},
             "R": _channel(ch[1]) if ch else {"preamp": 0.0, "filters": []},
         },

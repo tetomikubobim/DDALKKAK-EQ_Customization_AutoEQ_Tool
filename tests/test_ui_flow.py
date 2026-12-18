@@ -675,20 +675,24 @@ def main():
     assert "8k" in st.ear.gains
     st.apply_step(cal._st(row["8k"]), g8)
     assert any(f.kind == "PK" and f.fc == 8600 for f in st.all_filters()), "내보내기에 옮긴 위치"
-    # 좌우 밸런스 (자세히: 1k·2k·3k·4k·6k·8k, 한 대역씩): 1k 오른쪽 +1 → L 을 1dB 깎음
-    assert cal.bal_mode_cb.currentData() == "detail" and "1/6" in cal.bal_band_lb.text()
+    # 좌우 밸런스 (자세히: 1k · 250 · 500 · 700 · 2k · 3k · 4k · 6k · 8k, 한 대역씩): 1k 오른쪽 +1 → L 을 1dB 깎음
+    assert cal.bal_mode_cb.currentData() == "detail" and "1/9" in cal.bal_band_lb.text()
     cal.bal_slider.setValue(2)
     assert st.balance == {"1k": 1.0}
     cal.btn_bal_play.click()
     ys = np.concatenate([w.engine.process(512) for _ in range(300)])[48000:]
     lr = 20 * np.log10(np.sqrt(np.mean(ys[:, 1] ** 2)) / np.sqrt(np.mean(ys[:, 0] ** 2)))
     assert abs(lr - 1.0) < 0.15, lr
-    cal.btn_bal_next.click()                                        # 2k: 안 맞춘 대역은 이어짐(1k 값)
-    assert "2/6" in cal.bal_band_lb.text() and cal.bal_slider.value() == 2 and "이어짐" in cal.bal_val.text()
-    assert w.pb._src_id.startswith("bal:2k:"), "듣는 중이면 다음 대역도 바로"
-    for _ in range(4):
-        cal.btn_bal_next.click()                                    # 2k·3k·4k·6k 는 지금 값으로 확정
-    assert "6/6" in cal.bal_band_lb.text() and set(st.balance) == {"1k", "2k", "3k", "4k", "6k"}
+    cal.btn_bal_next.click()                                        # 250Hz: 안 맞춘 대역은 이어짐(1k 값)
+    assert "2/9 · 250Hz" in cal.bal_band_lb.text() and cal.bal_slider.value() == 2 and "이어짐" in cal.bal_val.text()
+    assert w.pb._src_id.startswith("bal:250:"), "듣는 중이면 다음 대역도 바로"
+    cal.bal_slider.setValue(-2)                                     # 250Hz 는 왼쪽 +1 (베이스가 오른쪽으로 쏠림)
+    for _ in range(7):
+        cal.btn_bal_next.click()                                    # 500 · 700 · 2k · 3k · 4k · 6k 는 지금 값으로 확정
+    assert "9/9" in cal.bal_band_lb.text() and set(st.balance) == {"1k", "250", "500", "700", "2k", "3k", "4k", "6k"}
+    f250 = np.array([60.0, 250.0])
+    L, R = st.channel_eq()
+    assert np.all(np.abs((R.response_db(f250) - L.response_db(f250)) + 1.0) < 0.5), "250 아래도 그 값 그대로"
     cal.bal_slider.setValue(-2)                                     # 8k 는 왼쪽 +1
     from app.core.balance import diff_curve
     L, R = st.channel_eq()
@@ -702,21 +706,21 @@ def main():
     assert "⚠" not in cal.bal_lb.text()
     cal.btn_bal_next.click()
     assert "끝" in cal.bal_lb.text() and w.pb.owner is None
-    cal.bal_mode_cb.setCurrentIndex(cal.bal_mode_cb.findData("detail10"))   # 자세히 + 10k: 7번째 대역
-    for _ in range(6):
+    cal.bal_mode_cb.setCurrentIndex(cal.bal_mode_cb.findData("detail10"))   # 자세히 + 10k: 10번째 대역
+    for _ in range(9):
         cal.btn_bal_next.click()
-    assert "7/7" in cal.bal_band_lb.text() and "이어짐" in cal.bal_val.text() and cal.bal_slider.value() == -2
+    assert "10/10" in cal.bal_band_lb.text() and "이어짐" in cal.bal_val.text() and cal.bal_slider.value() == -2
     cal.bal_slider.setValue(-4)                                     # 10k 는 왼쪽 +2
     assert st.balance["10k"] == -2.0
     L, R = st.channel_eq()
     f10 = np.array([10000.0])
     assert abs(float((R.response_db(f10) - L.response_db(f10))[0]) + 2.0) < 0.6
     cal.bal_mode_cb.setCurrentIndex(0)                              # 자세히로 돌아가면 10k 는 빠짐
-    assert "10k" not in st.balance and "1/6" in cal.bal_band_lb.text()
+    assert "10k" not in st.balance and "1/9" in cal.bal_band_lb.text()
     st.balance["10k"] = -2.0; cal._sync_balance()                   # 10k 값이 있는 프로필 → '자세히 + 10k'
     assert cal.bal_mode_cb.currentData() == "detail10"
-    cal.bal_mode_cb.setCurrentIndex(1)                              # 빠르게: 2k·3k·6k·10k 는 빠짐
-    assert set(st.balance) == {"1k", "4k", "8k"} and "1/3" in cal.bal_band_lb.text()
+    cal.bal_mode_cb.setCurrentIndex(1)                              # 빠르게: 250 · 700 · 2k · 3k · 6k · 10k 는 빠짐
+    assert set(st.balance) == {"1k", "500", "4k", "8k"} and "1/4" in cal.bal_band_lb.text()
     cal.bal_mode_cb.setCurrentIndex(0)
 
     # 3. 취향 — 저음 → 고음 A/B, 결과는 가장 가까운 프리셋 (내 음악)

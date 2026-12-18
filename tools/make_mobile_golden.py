@@ -14,7 +14,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from app.core.balance import _F, balance_channels, diff_curve  # noqa: E402
+from app.core.balance import _F, _FIT_MASK, balance_channels, diff_curve  # noqa: E402
 from app.core.filters import Biquad, PREAMP_GRID, chain_response_db, preamp_for  # noqa: E402
 from app.core.mobile import _LM_F, _k_weight_db, _music_db, loudness_offset_db  # noqa: E402
 
@@ -32,6 +32,8 @@ BALANCES = [
     {"1k": 1.0},
     {"1k": 0.5, "2k": 1, "3k": -2, "4k": 2, "6k": -1, "8k": 1},
     {"1k": 1, "3k": -3, "8k": 1, "10k": -2},
+    {"1k": 0.5, "250": -2, "500": -1, "700": 0, "2k": 1, "4k": 2, "8k": -1.5},     # 저역 (12-18 추가)
+    {"1k": -1, "500": 2, "4k": 0, "8k": 0},
 ]
 
 
@@ -102,7 +104,7 @@ def main():
             "L": {"preamp": L.preamp, "filters": [flt(x) for x in L.filters]},
             "R": {"preamp": R.preamp, "filters": [flt(x) for x in R.filters]},
             "fit_error_max_db": round(float(np.max(np.abs((R.response_db(_F) - L.response_db(_F)) - diff_curve(b, _F))[
-                (_F >= 700) & (_F <= 14000)])), 3),
+                _FIT_MASK])), 3),
         })
     out = {
         "note": "DDALKKAK EQ 기준값. 응답은 48kHz RBJ 바이쿼드, 허용 오차: 응답 0.01dB, 프리앰프 정확히 같음, "
