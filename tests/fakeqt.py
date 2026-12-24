@@ -347,9 +347,10 @@ def install():
     qtcore.QObject = QObject
     qtcore.QPointF = _Any
     qtcore.QSize = _Any
+    qtcore.QRect = _Any
     qtcore.QAbstractNativeEventFilter = object
     qtcore.QCoreApplication = _Any()
-    for n in ("QKeySequence", "QBrush", "QColor", "QDesktopServices", "QFont", "QPainter", "QPixmap", "QAction"):
+    for n in ("QKeySequence", "QBrush", "QColor", "QDesktopServices", "QFont", "QLinearGradient", "QPainter", "QPen", "QPixmap", "QAction"):
         setattr(qtgui, n, _Any)
     qtgui.QShortcut = QObject
     qtgui.QGuiApplication = QGuiApplication

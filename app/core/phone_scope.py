@@ -76,7 +76,7 @@ PC_KIND_WHY = {
     "vst": "VST 플러그인", "convolution": "컨볼루션", "channel": "채널 고르기", "room": "방 보정 — 스피커용", "text": "직접 쓴 줄",
     "peq": "PEQ 블록 — 폰에는 Auto EQ · 개인화만 가요", "basic": "기본 조정 (프리앰프 · 지연 · 채널 섞기)",
     "geq": "그래픽 EQ", "loudness": "라우드니스 보정 — Windows 볼륨을 따라감",
-    "vital": "Vital DSP — PC 엔진에서만",
+    "vital": "Vital DSP — PC 엔진에서만", "deesser": "디에서 — PC 엔진에서만", "level": "곡 음량 맞춤 — PC 엔진에서만",
 }
 
 

@@ -51,9 +51,11 @@ public:
 	// 그래프를 잴 때 (DdkCheck): 소리 크기에 따라 달라지는 것(Vital DSP 의 저음 컴프레서 · 배음)을 빼고 선형 부분만
 	void SetMeasuring(bool on) { measuring_ = on; }
 	bool UsesVolume() const { return usesVolume_; }
+	bool LevelMatch() const { return levelMatch_; }   // 곡 음량 맞춤 (처리는 EngineHost)
 	// 스템 분리가 켜져 있으면 늦출 길이 (ms), 아니면 0. 결과는 SetStemSource 로 받은 곳에서 (한 번에 maxFrames 까지만)
 	double StemDelayMs() const { return stemDelayMs_; }
 	bool StemAuto() const { return stemAuto_; }   // 길이가 바뀌어도 조용할 때까지 기다렸다 바꿈
+	int WarmFrames() const { return warmFrames_; }   // 새로 만들면 이만큼은 아직 소리가 안 나옴 (KeyShift) → 그동안 예전 엔진으로
 	void SetStemSource(const StemFrame* f) { stemSource_ = f; }
 
 	struct Stage;
@@ -79,7 +81,9 @@ private:
 	bool usesVolume_ = false;
 	bool measuring_ = false;
 	double stemDelayMs_ = 0;
+	int warmFrames_ = 0;
 	bool stemAuto_ = false;
+	bool levelMatch_ = false;
 	const StemFrame* stemSource_ = nullptr;
 };
 }  // namespace ddk

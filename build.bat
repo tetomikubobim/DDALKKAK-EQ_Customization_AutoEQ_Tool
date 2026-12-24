@@ -31,6 +31,7 @@ python tests\test_room.py || goto :err
 python tests\test_lyrics.py || goto :err
 python tests\test_llm.py || goto :err
 python tests\test_stems.py || goto :err
+python tests\test_karaoke.py || goto :err
 python tests\test_diagnose.py || goto :err
 python tests\test_ui_processor.py || goto :err
 echo [2/3] 빌드

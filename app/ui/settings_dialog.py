@@ -36,7 +36,7 @@ class EnginePanel(QWidget):
         self.btn_install = QPushButton("엔진 설치")
         role(self.btn_install, "primary")
         self.btn_uninstall = QPushButton("엔진 제거…")
-        role(self.btn_uninstall, "ghost")
+        role(self.btn_uninstall, "danger")
         eng.body.addLayout(button_row(self.btn_install, self.btn_uninstall))
         self.mode_cb = QComboBox()
         for key, name in MODE_NAMES:
@@ -71,15 +71,33 @@ class EnginePanel(QWidget):
         app = Card("프로그램")
         self.chk_tray = QCheckBox("창을 닫으면 트레이로")
         self.chk_boot = QCheckBox("Windows 시작 시 트레이로 실행")
-        self.chk_keys = QCheckBox("단축키  Ctrl+Alt+E 켜기/끄기 · V VST 바이패스 · P 프로필 돌리기")
-        app.body.addLayout(button_row(self.chk_tray, self.chk_boot))
+        self.chk_keys = QCheckBox("단축키  Ctrl+Alt+E 켜기/끄기 · V VST 바이패스 · P 프로필 돌리기 · 1~9 모드")
+        app.body.addWidget(self.chk_tray)
+        app.body.addWidget(self.chk_boot)
         app.body.addWidget(self.chk_keys)
         self.keys_lb = status_label(theme.ORANGE, bold=False)
         app.body.addWidget(self.keys_lb)
-        self.btn_guide = role(QPushButton("시작 안내 다시 보기"), "ghost")
+        self.btn_guide = QPushButton("시작 안내 다시 보기")
         self.btn_guide.clicked.connect(self._open_guide)
         app.body.addLayout(button_row(self.btn_guide))
         lay.addWidget(app)
+
+        phone = Card("폰 앱")
+        self.btn_phone_setup = QPushButton("폰 설정…")
+        phone.body.addWidget(hint("폰의 딸깍 EQ 앱이 스포티파이에도 컨볼루션 · 크로스피드를 걸 수 있게 해요. USB 로 한 번만 연결하면 돼요."))
+        phone.body.addLayout(button_row(self.btn_phone_setup))
+        self.btn_phone_setup.clicked.connect(self.phone_setup)
+        self.chk_remote = QCheckBox("폰 리모컨 허용")
+        phone.body.addWidget(self.chk_remote)
+        phone.body.addWidget(hint("폰 앱의 '리모컨' 탭에서 이 PC 의 재생 · 볼륨 · 모드를 바꿔요. 같은 와이파이에서, 이 PC 의 QR 을 찍은 폰만 돼요 "
+                                  "('폰으로 보정값 보내기'의 QR). Windows 방화벽 창이 뜨면 '개인 네트워크'를 허용해 주세요."))
+        self.remote_lb = status_label(theme.ORANGE, bold=False)
+        self.remote_lb.hide()
+        phone.body.addWidget(self.remote_lb)
+        self.chk_remote.setEnabled(getattr(ctrl, "phone_remote", None) is not None)
+        self.chk_remote.setChecked(bool(getattr(getattr(ctrl, "phone_remote", None), "running", False)))
+        self.chk_remote.toggled.connect(self._on_remote)
+        lay.addWidget(phone)
 
         self.ai = AiCard()
         lay.addWidget(self.ai)
@@ -213,6 +231,20 @@ class EnginePanel(QWidget):
     def send_log(self):
         from .diagnose_dialog import SendDialog
         self._open_dialog(SendDialog(self.ctrl, self))
+
+    def _on_remote(self, on: bool):
+        r = self.ctrl.phone_remote
+        ok = r.set_on(on)
+        if ok != on:
+            self.chk_remote.blockSignals(True)
+            self.chk_remote.setChecked(ok)
+            self.chk_remote.blockSignals(False)
+        self.remote_lb.setText(f"⚠ 못 켰어요: {r.error}" if on and not ok else "")
+        self.remote_lb.setVisible(on and not ok)
+
+    def phone_setup(self):
+        from .phone_setup import PhoneSetupDialog
+        self._open_dialog(PhoneSetupDialog(self))
 
     def _open_dialog(self, d):
         d.exec()

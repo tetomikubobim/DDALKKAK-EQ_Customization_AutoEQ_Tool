@@ -8,6 +8,7 @@ import numpy as np
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QComboBox, QDialog, QLabel, QPushButton, QVBoxLayout
 
+from ..core import audio_devices
 from . import theme
 from .block_editors import PHON_MAX, PHON_MIN, LoudnessEditor, _spin
 from .common import button_row, hint, muted_label, status_label
@@ -68,15 +69,23 @@ class NoisePlayer:
             fade = np.minimum(1.0, (pos[0] + np.arange(frames)) / (0.5 * fs))[:, None]
             out[:] = x[i] * np.asarray(self.gains, np.float32) * fade.astype(np.float32)
             pos[0] += frames
-        st = sd.OutputStream(samplerate=fs, channels=2, dtype="float32", device=device, callback=cb)
-        st.start()
+        audio_devices.hold(self)
+        try:
+            st = sd.OutputStream(samplerate=fs, channels=2, dtype="float32", device=device, callback=cb)
+            st.start()
+        except BaseException:
+            audio_devices.release(self)
+            raise
         self._stream = st
 
     def stop(self):
         st, self._stream = self._stream, None
         if st is not None:
-            st.stop()
-            st.close()
+            try:
+                st.stop()
+                st.close()
+            finally:
+                audio_devices.release(self)
 
 
 class LoudnessCalDialog(QDialog):

@@ -4,7 +4,7 @@ Auto EQ 창: 측정값 · 타겟 · AutoEQ · 필터. 메인 창의 'Auto EQ' �
 """
 from __future__ import annotations
 
-from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel
+from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel
 
 from ..core import paths
 from . import theme
@@ -12,7 +12,7 @@ from .theme import role
 
 
 class AutoEqWindow(QMainWindow):
-    def __init__(self, device_tab, open_personal=None):
+    def __init__(self, device_tab):
         super().__init__()
         self.setWindowTitle(f"{paths.APP_TITLE} — Auto EQ")
         self.resize(1440, 860)
@@ -32,12 +32,7 @@ class AutoEqWindow(QMainWindow):
         sub = QLabel("측정값을 불러오고 타겟을 고르면 헤드폰·이어폰 보정 필터를 만들어요. 고치면 메인 창에서 고른 'Auto EQ' 블록에 바로 들려요.")
         role(sub, "hint")
         top.addWidget(sub, 1)
-        self.btn_personal = QPushButton("개인화 보정 열기 →")
-        role(self.btn_personal, "soft")
-        top.addWidget(self.btn_personal)
         lay.addLayout(top)
         lay.addWidget(device_tab, 1)
         self.setCentralWidget(central)
-        if open_personal is not None:
-            self.btn_personal.clicked.connect(open_personal)
 

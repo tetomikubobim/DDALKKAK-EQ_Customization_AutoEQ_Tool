@@ -158,6 +158,13 @@ class BlockList(QListWidget):
 
     def paintEvent(self, e):
         super().paintEvent(e)
+        if not self.count():
+            p = QPainter(self.viewport())
+            p.setPen(QColor(theme.TEXT3))
+            p.drawText(self.viewport().rect().adjusted(12, 0, -12, 0), int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap),
+                       "아직 블록이 없어요\n아래 '+ 추가'로 넣어 보세요")
+            p.end()
+            return
         if self._drag_row < 0 or self._target is None:
             return
         kind, v = self._target[2]

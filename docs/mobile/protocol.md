@@ -16,7 +16,7 @@ PC 쪽 구현: `app/core/mobile.py`(묶음) · `app/core/phone_link.py`(서버) 
 | 프리앰프 | 자동 계산 + 클리핑 경고 (§4.2) |
 | 꺼짐 비교 | 음량 맞춤 (§4.3) |
 | 출력 기기별 자동 전환 | `AudioDeviceCallback` 으로 블루투스 이름·USB DAC 를 보고 프로필 전환 |
-| IR 샘플레이트 | 출력 레이트와 같은 IR 사용. 44.1k·48k 는 PC 가 보냄, 그 밖(USB DAC 96k 등)은 48k IR 을 리샘플링 |
+| IR 샘플레이트 | 출력 레이트와 같은 IR 사용. 폰이 필터로 직접 만듦 (`Convolver.irFor`). PC 가 보내는 44.1k·48k IR 은 폰 v1.3.0 까지만 받아 감 |
 | 좌우 밸런스 | 폰에서도 맞춤. 필터를 덧붙이지 않고 **같은 대역 값을 고쳐 쓰고 다시 피팅** (§4.4). 화면에 'PC 값 / 폰에서 고침' 표시 |
 | 노멀라이즈 | 안 함 (곡 간 실시간 맞춤은 셈여림을 망치기 쉽고, 프로필 간 맞춤은 프리앰프를 크게 낮춘 프리셋이 있으면 오히려 해로움) |
 | PC 연동 | QR 페어링 + 같은 와이파이 (§2) |
@@ -24,7 +24,7 @@ PC 쪽 구현: `app/core/mobile.py`(묶음) · `app/core/phone_link.py`(서버) 
 ## 2. 연동
 
 ### 2.1 QR (처음 한 번)
-PC 내보내기 탭 → '📱 폰으로 주고받기…' 창의 QR:
+PC '폰으로 보정값 보내기' 창의 QR:
 ```
 ddeq://pair?v=1&id=<pc_id>&t=<token>&p=<port>&h=<ip1>,<ip2>&n=<pc_name>
 ```
@@ -33,7 +33,7 @@ ddeq://pair?v=1&id=<pc_id>&t=<token>&p=<port>&h=<ip1>,<ip2>&n=<pc_name>
 - 앱은 `{id, token, name, 마지막 ip, 마지막 port}` 를 저장 (= 페어링)
 
 ### 2.2 다시 받기 (QR 없이)
-PC 에서 '폰으로 주고받기' 창이 열려 있으면:
+PC 에서 '폰으로 보정값 보내기' 창이 열려 있으면:
 1. 마지막 ip:port 로 `/v1/info` 시도
 2. 실패하면 UDP 브로드캐스트 `255.255.255.255:47810` 로 `DDEQ_DISCOVER <pc_id>` (ASCII)
 3. 그 PC 가 `DDEQ_HERE <pc_id> <port>` 로 답함 → 보낸 주소가 PC IP
@@ -48,7 +48,7 @@ PC 에서 '페어링 초기화'를 하면 id·토큰이 바뀌어서 예전 페�
 |---|---|
 | `GET /v1/info` | `{format:"ddalkkak-link", version:1, pc_id, pc_name, profile:{name,kind,target}, created, scope}` — `scope`(PC v2.0+, 가산적): PC 전역 적용에 켜진 것 `[{kind, name, where, why}]`, `kind` = profile·crossfeed·preset·vst·speaker, `where` = `phone`(묶음으로 감) · `builtin`(폰 앱 내장, 따로 켬) · `convertible`(PK·셸프만 있는 APO 프리셋 — PC 에서 프로필로 옮기면 폰에도) · `pc`(PC 에서만: VST·Copy·컨볼루션·스피커 모드 등). 앱은 모르면 무시 |
 | `GET /v1/bundle` | 묶음 JSON (§3) |
-| `GET /v1/ir/<rate>.wav` | IR (32bit float 스테레오 WAV). 경로는 묶음의 `convolution[].path` |
+| `GET /v1/ir/<rate>.wav` | IR (32bit float 스테레오 WAV). 경로는 묶음의 `convolution[].path`. 폰 v1.3.0 까지만 씀 (그 뒤로는 안 받음) — 예전 앱 때문에 계속 보냄 |
 | `POST /v1/upload[?overwrite=1]` | 폰 → PC 프리셋 (아래). 200 `{ok, name, overwritten}` · 같은 이름이 있으면 409 (폰이 덮어쓰기/새 이름을 물어봄) · 형식 오류 400 · 256KB 넘으면 413 |
 
 폰 프리셋 JSON: `{format:"ddalkkak-phone-preset", version:1, name, source:{pc_id, pc_profile}|null, preamp,
@@ -56,8 +56,22 @@ filters:[{type,fc,gain,q,enabled}], channels:{L:{preamp,filters}, R:{...}}|null,
 PC 는 PC 프로필로 저장 (`<사용자 폴더>/profiles/<이름>.json` — 프로필 목록에 바로 보임). 프리셋에 `recipe`(§3.1 과 같은 모양)가 있으면 측정·타겟·AutoEQ·취향·개인화까지 그대로 옮기고, 없으면 `filters` 를 기기 보정 필터로. 덮어쓸 때 PC 쪽 크로스피드 설정은 그대로 둠. (예전 버전의 `phone_presets/` 폴더는 처음 실행 때 프로필 폴더로 옮김)
 PC 프로필(측정·AutoEQ·개인화 단계)은 건드리지 않음 — 폰 값은 단계가 합쳐진 최종 필터라 되돌려 나눌 수 없어서.
 
-- 서버는 창이 열려 있을 때만 켜지고, 묶음은 창을 연 시점의 보정값 (PC 에서 고치면 창을 다시 열기)
+- 보정값은 '폰으로 보정값 보내기' 창이 열려 있을 때만 줌 (리모컨만 켜져 있으면 `bundle` · `ir` · `upload` 는 403 `{error:"closed"}`), 묶음은 창을 연 시점의 보정값 (PC 에서 고치면 창을 다시 열기)
 - 앱은 `created` 가 같으면 이미 받은 것으로 보고 '최신이에요' 표시
+
+### 2.4 리모컨 (PC v2.2.0+ · 폰 v1.4.0+)
+PC ⚙ 설정 → 폰 앱 → '폰 리모컨 허용'을 켜면 (처음엔 꺼짐) 창을 안 열어도 같은 서버가 늘 떠 있음. 토큰 · 찾기는 위와 같음. 꺼져 있으면 `/v1/remote` 는 403, 리모컨을 모르는 예전 PC 는 404.
+
+| 경로 | 내용 |
+|---|---|
+| `GET /v1/remote` | `{version:1, now, wait, volume, modes}` — 폰이 화면을 보는 동안 1초마다 |
+| `GET /v1/remote/cover` | 지금 곡의 그림 (`now.cover` 이름표가 바뀌면 다시 받음. 없으면 404) |
+| `POST /v1/remote` | `{do, value}` → 바뀐 뒤의 상태 (위와 같은 모양). 이상한 값 400 |
+
+- `now`: `{title, artist, playing, pos, duration, rate, can_seek, can_prev, can_next, can_toggle, shuffle, can_shuffle, repeat, repeats, cover}` (`repeat` = off · all · one, `repeats` = 고를 수 있는 것 — 앱이 반복을 모르면 off · one, 아예 안 되면 빈 목록. 초, `duration` 0 = 모름), 재생 중인 앱이 없으면 null. `wait`: 막 켜서 아직 모름
+- `volume`: `{level: 0~100, mute, device}` — Windows 볼륨. 지금 소리가 나는 장치 (못 읽으면 null)
+- `modes`: `{where, on, list:[{id, name}]}` — 듣는 장치의 모드 (단축키 Ctrl+Alt+1~9 와 같은 것)
+- `do`: `toggle` · `prev` · `next` · `seek`(초) · `shuffle`(true/false) · `repeat`(off/all/one) · `volume`(0~100) · `mute`(true/false) · `mode`(모드 id)
 
 ## 3. 묶음 JSON (`format: "ddalkkak-mobile"`, `version: 1`)
 
@@ -168,6 +182,6 @@ PC 프로필(측정·AutoEQ·개인화 단계)은 건드리지 않음 — 폰 �
   균일 분할 FFT 컨볼루션 → 다시 재생. 원래 소리는 그 세션에 DynamicsProcessing 입력 게인 -100dB 로 음소거
 
 ## 5. 보안
-- 같은 망 안에서만, 창이 열려 있을 때만, 읽기 전용 GET, 토큰 비교는 상수 시간
+- 같은 망 안에서만, 창이 열려 있을 때만 (리모컨을 켜면 리모컨만 늘), GET 은 읽기 전용, 토큰 비교는 상수 시간
 - 토큰은 PC 설정(`settings.json` 의 `phone_link`)과 폰 앱 저장소에만. '페어링 초기화'로 폐기
 - 평문 HTTP (사설망 전제). network security config 는 IP 대역 단위 허용이 안 돼서 앱 전체 cleartext 를 허용하되, 코드에서 사설 IPv4(10/8 · 172.16/12 · 192.168/16)가 아닌 주소로는 요청하지 않게 막음

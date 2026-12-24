@@ -9,7 +9,9 @@ Qt 를 쓰지 않음.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
+import json
 import os
 import shutil
 import ssl
@@ -51,6 +53,9 @@ MODELS = {
                  84_025_440, "d9fa14133cfcc034a6758923bb3a8ca9f8dfd0b582134643bbf83f72c17576dd", "htdemucs.safetensors", "htdemucs_core.onnx"),
     True: Model("https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/5c90dfd2-34c22ccb.th",
                 54_996_327, "34c22ccb381c6f9fdbf324f04e1e2fe21aaaf293f5ded163a162697ff9a02ddd", "htdemucs_6s.th", "htdemucs_6s_core.onnx"),
+    # 노래방 글자 맞추기 (core/letters.py): 음소 인식, Apache-2.0
+    "letters": Model("https://huggingface.co/onnx-community/wav2vec2-lv-60-espeak-cv-ft-ONNX/resolve/c69750f5043e5e1f8a71ab95dd3b98338c280c92/onnx/model_q4f16.onnx",
+                     196_911_845, "9978e7cba1bf721699b2cb673be461ccf09f6ef5dfc257f2f6ed2c4113d4e54c", "letters_q4f16.onnx", ""),
 }
 STEM_EXE = "DdkStem.exe"
 LOAD_TIMEOUT = 90.0                  # 이만큼 지나도 준비가 안 되면 이 그래픽 카드로는 안 되는 것
@@ -122,28 +127,50 @@ def changed(d: dict, key: str) -> bool:
     return silent(d, key) or s["use"] and (abs(s["gain"]) >= 0.005 or bool(active_filters(s)))
 
 
-def lines(d: dict) -> list[str]:
-    """chains.txt 에 넣을 줄 (장치를 고른 다음, 다른 처리보다 앞)."""
+def lines(d: dict, key: int = 0, delay: int = 0) -> list[str]:
+    """chains.txt 에 넣을 줄 (장치를 고른 다음, 다른 처리보다 앞). delay = 설정 대신 이만큼 늦춤 (ms, 노래방 글자 맞추기).
+    key = 음정을 이만큼(반음) 옮김: 드럼은 빼 두었다가 같은 만큼 늦춰서 다시 더함 (드럼까지 옮기면 소리가 뭉개짐)."""
     from .chains import peq_lines
     d = clean(d)
     if not d["on"]:
         return []
-    out = [f"StemSplit: Delay {d['delay']}" + (" Auto" if d["auto"] else "")]
+    out = [f"StemSplit: Delay {delay or d['delay']}" + (" Auto" if d["auto"] else "")]
     ks = [k for k in keys(d) if changed(d, k)]
-    if not ks:
+    if not ks and not key:
         return out
-    out.append("Copy: " + " ".join(f"{s}={s}" + "".join(f"+-1*{CHANNEL[k]}{s}" for k in ks) for s in "LR"))
+    away = ks + ["drums"] if key and "drums" not in ks else ks
+    out.append("Copy: " + " ".join(f"{s}={s}" + "".join(f"+-1*{CHANNEL[k]}{s}" for k in away) for s in "LR"))
     back = [k for k in ks if not silent(d, k)]
     for k in back:
         out.append(f"Channel: {CHANNEL[k]}L {CHANNEL[k]}R")
-        if abs(d[k]["gain"]) >= 0.005:
-            out.append(f"Preamp: {d[k]['gain']:.2f} dB")
-        for f in active_filters(d[k]):
-            out += peq_lines(f)
+        if d[k]["use"]:
+            if abs(d[k]["gain"]) >= 0.005:
+                out.append(f"Preamp: {d[k]['gain']:.2f} dB")
+            for f in active_filters(d[k]):
+                out += peq_lines(f)
     out.append("Channel: all")
-    if back:
-        out.append("Copy: " + " ".join(f"{s}={s}" + "".join(f"+{CHANNEL[k]}{s}" for k in back) for s in "LR"))
-    return out
+
+    def add(ks):
+        return ["Copy: " + " ".join(f"{s}={s}" + "".join(f"+{CHANNEL[k]}{s}" for k in ks) for s in "LR")] if ks else []
+    if not key:
+        return out + add(back)
+    drum = CHANNEL["drums"]
+    out += add([k for k in back if k != "drums"]) + ["Channel: L R", f"KeyShift: Semitones {int(key)}"]
+    if "drums" not in ks or "drums" in back:
+        out += [f"Channel: {drum}L {drum}R", "KeyShift: Semitones 0", "Channel: all"] + add(["drums"])
+    return out + ["Channel: all"]
+
+
+def without_vocals(d, db: float) -> dict:
+    """노래방: 이 스템 설정에서 보컬만 db 로 (사본). 스템 분리가 꺼져 있던 장치는 다른 갈래를 안 건드리고 보컬만."""
+    d = clean(copy.deepcopy(d) if d else None)
+    if not d["on"]:
+        d = {**default(), **{k: d[k] for k in ("six", "auto", "delay")}, "on": True}
+    d["vocals"] = {"use": True, "gain": max(GAIN_RANGE[0], db), "mute": db < GAIN_RANGE[0], "solo": False,
+                   "filters": d["vocals"]["filters"] if d["vocals"]["use"] else []}
+    if db >= GAIN_RANGE[0]:                                   # 다른 갈래만 듣는 중이어도 남기라고 한 만큼은 들리게
+        d["vocals"]["solo"] = any(d[k]["use"] and d[k]["solo"] for k in keys(d))
+    return d
 
 
 def response_db(s: dict, f):
@@ -164,6 +191,66 @@ def boost_db(d) -> float:
     if not d["on"]:
         return 0.0
     return max([0.0] + [float(np.max(response_db(d[k], GRID))) for k in keys(d) if changed(d, k) and not silent(d, k)])
+
+
+# ---------------- 곡별 기억 ----------------
+def values(d) -> dict:
+    """갈래마다의 값만 (켜짐 · 갈래 수 · 지연은 곡과 상관없음). 사본."""
+    d = clean(copy.deepcopy(d) if d else None)
+    return {k: d[k] for k in KEYS}
+
+
+def enter_song(chain, key: str, song: dict):
+    """이 곡의 값으로. 원래 값은 chain.song_base 에 남겨 둠."""
+    if not chain.song:
+        chain.song_base = values(chain.stems)
+    chain.song = key
+    chain.stems = {**clean(chain.stems), **values(song.get("stems"))}
+
+
+def leave_song(chain):
+    """원래 값으로."""
+    if chain.song and chain.stems:
+        chain.stems = {**clean(chain.stems), **values(chain.song_base)}
+    chain.song, chain.song_base = "", {}
+
+
+def own(chain) -> dict:
+    """이 장치의 원래 스템 설정 (곡의 값이 걸려 있어도)."""
+    return {**copy.deepcopy(chain.stems), **values(chain.song_base)} if chain.song and chain.stems else copy.deepcopy(chain.stems)
+
+
+class SongStore:
+    """기억한 곡: 설정 폴더의 stem_songs.json {곡 열쇠(lyrics.Track.key): {title, artist, stems}}."""
+
+    def __init__(self, path: Path | None = None):
+        self.path = path or Path(paths.user_dir()) / "stem_songs.json"
+        self.songs: dict[str, dict] = {}
+        try:
+            d = json.loads(self.path.read_text("utf-8"))
+            self.songs = {str(k): {"title": str(v.get("title") or ""), "artist": str(v.get("artist") or ""), "stems": values(v.get("stems"))}
+                          for k, v in d.items() if isinstance(v, dict)}
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def put(self, key: str, title: str, artist: str, stem: dict) -> bool:
+        """달라졌으면 저장하고 True."""
+        old, v = self.songs.get(key), values(stem)
+        if old is not None and old["stems"] == v:
+            return False
+        self.songs[key] = {"title": title or (old or {}).get("title", ""), "artist": artist or (old or {}).get("artist", ""), "stems": v}
+        self._write()
+        return True
+
+    def remove(self, key: str):
+        if self.songs.pop(key, None) is not None:
+            self._write()
+
+    def _write(self):
+        try:
+            engine_ctl.atomic_write(self.path, json.dumps(self.songs, ensure_ascii=False, indent=1))
+        except OSError:
+            pass
 
 
 class AutoDelay:

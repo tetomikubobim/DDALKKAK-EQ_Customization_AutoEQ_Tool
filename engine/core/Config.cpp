@@ -236,6 +236,12 @@ private:
 			HandleLoudness(params);
 		else if (cmd == L"VitalDSP")
 			HandleVital(params);
+		else if (cmd == L"DeEsser")
+			HandleDeEsser(params);
+		else if (cmd == L"KeyShift")
+			HandleKeyShift(params);
+		else if (cmd == L"LevelMatch")
+			prog_.levelMatch = Lower(Trim(params)) == L"on";
 		else if (cmd == L"Dither")
 			HandleDither(params);
 		else if (cmd == L"Limiter")
@@ -472,9 +478,9 @@ private:
 	{
 		Op op = MakeOp(Op::Kind::Vital, L"VitalDSP", params);
 		VitalParams& p = op.vital;
-		const std::pair<const wchar_t*, double*> keys[] = {{L"process", &p.process}, {L"bass", &p.bass},
+		const std::pair<const wchar_t*, double*> keys[] = {{L"process", &p.process}, {L"bass", &p.bass}, {L"basson", &p.bassOn},
 			{L"basscomp", &p.bassComp}, {L"midhi", &p.midHi}, {L"midhion", &p.midHiOn}, {L"lcfreq", &p.lcFreq}, {L"lcgain", &p.lcGain},
-			{L"expander", &p.expander}, {L"harmonics", &p.harmonics}, {L"gain", &p.gainDb}};
+			{L"expander", &p.expander}, {L"harmonics", &p.harmonics}, {L"compdrive", &p.compDrive}, {L"gain", &p.gainDb}};
 		std::vector<std::wstring> w = SplitWs(params);
 		for (size_t i = 0; i + 1 < w.size(); i += 2)
 		{
@@ -494,6 +500,43 @@ private:
 		Push(op);
 	}
 
+	// "Amount 50 Freq 7000" (%, Hz)
+	void HandleDeEsser(const std::wstring& params)
+	{
+		Op op = MakeOp(Op::Kind::DeEsser, L"DeEsser", params);
+		std::vector<std::wstring> w = SplitWs(params);
+		for (size_t i = 0; i + 1 < w.size(); i += 2)
+		{
+			double v;
+			if (!ParseNumber(w[i + 1], v) || !std::isfinite(v))
+			{
+				Diag(Diagnostic::Level::Error, L"DeEsser: number expected after " + w[i]);
+				return;
+			}
+			const std::wstring k = Lower(w[i]);
+			if (k == L"amount")
+				op.deEsser.amount = v;
+			else if (k == L"freq")
+				op.deEsser.freq = v;
+			else
+				Diag(Diagnostic::Level::Warning, L"DeEsser: unknown parameter " + w[i]);
+		}
+		Push(op);
+	}
+
+	// "Semitones -2" (-12 ~ 12, 0 = 같은 만큼 늦추기만)
+	void HandleKeyShift(const std::wstring& params)
+	{
+		Op op = MakeOp(Op::Kind::KeyShift, L"KeyShift", params);
+		std::vector<std::wstring> w = SplitWs(params);
+		if (w.size() < 2 || Lower(w[0]) != L"semitones" || !ParseNumber(w[1], op.semitones) || !(std::fabs(op.semitones) <= KeyShift::kMaxSemitones))
+		{
+			Diag(Diagnostic::Level::Error, L"KeyShift: expected Semitones -12..12");
+			return;
+		}
+		Push(op);
+	}
+
 	// "Delay 600 [Auto]" (ms, Auto = 듣는 중에 길이가 바뀌면 조용할 때까지 기다렸다 바꿈).
 	// 스템을 가상 채널 DRUM · BASS · OTHER · VOC · GTR · PNO + L/R 로 내놓음 (뒤 둘은 여섯 갈래 모델일 때만 소리가 있음).
 	// 장치 채널은 들어온 원음(늦춘 것)으로 덮으므로 다른 처리보다 앞에 있어야 함. 같은 가상 채널을 쓰는 두 번째 줄이 이김.
@@ -502,9 +545,9 @@ private:
 		Op op = MakeOp(Op::Kind::StemSplit, L"StemSplit", params);
 		std::vector<std::wstring> w = SplitWs(params);
 		double v = 0;
-		if (w.size() < 2 || Lower(w[0]) != L"delay" || !ParseNumber(w[1], v) || !(v >= 100 && v <= 2200))
+		if (w.size() < 2 || Lower(w[0]) != L"delay" || !ParseNumber(w[1], v) || !(v >= 100 && v <= 6500))
 		{
-			Diag(Diagnostic::Level::Error, L"StemSplit: expected Delay 100-2200 (ms)");
+			Diag(Diagnostic::Level::Error, L"StemSplit: expected Delay 100-6500 (ms)");
 			return;
 		}
 		op.stemDelayMs = v;

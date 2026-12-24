@@ -16,7 +16,14 @@ inline constexpr uint32_t kStemVersion = 2;
 inline constexpr uint32_t kStemRing = 1u << 19;      // 프레임 (48 kHz 에서 10.9초, 192 kHz 에서 2.7초)
 inline constexpr int kStemCount = 6;                 // 드럼 · 베이스 · 나머지 · 보컬 · 기타 · 피아노 (모델이 내놓는 차례), 각각 좌우. 네 갈래 모델이면 뒤 둘은 0
 inline constexpr int kStemChannels = kStemCount * 2;
-inline constexpr double kStemMaxDelay = 2.2;         // 초
+inline constexpr double kStemMaxDelay = 6.5;         // 초 (노래방은 가사를 맞추려고 6초)
+
+// 이 샘플레이트에서 늦출 수 있는 가장 긴 프레임 수 (높은 샘플레이트는 링이 짧아서 덜: 96 kHz 4.4초, 192 kHz 2.2초)
+inline uint32_t StemMaxFrames(double rate)
+{
+	const double want = kStemMaxDelay * rate, ring = kStemRing - 100000.0;
+	return static_cast<uint32_t>(want < ring ? want : ring);
+}
 
 struct StemShm
 {
@@ -37,7 +44,11 @@ struct StemShm
 	std::atomic<uint64_t> stemGen;
 	std::atomic<uint64_t> stemPos;      // 스템을 여기까지 씀 (stemGen == gen 일 때만 뜻 있음)
 	std::atomic<uint32_t> ready;
-	uint32_t pad[1024 - 23];
+	uint32_t spare;
+	// 앱이 씀 (core/karaoke.py 의 hush): gen 이 hushGen 이면 hushTo 앞의 프레임은 소리 없이 지나감 — 노래방에서 곡을 옮긴 뒤 늦춰 둔 옛 소리
+	std::atomic<uint64_t> hushGen;
+	std::atomic<uint64_t> hushTo;
+	uint32_t pad[1024 - 28];
 	float in[2][kStemRing];
 	float stem[kStemChannels][kStemRing];
 };

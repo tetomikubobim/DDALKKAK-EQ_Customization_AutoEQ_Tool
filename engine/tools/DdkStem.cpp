@@ -1,6 +1,7 @@
 // 스템 분리 프로그램: 엔진이 공유 메모리(apo/StemShm.h)에 쓴 소리를 GPU 로 드럼 · 베이스 · 나머지 · 보컬(· 기타 · 피아노)로 나눠 돌려줌.
 //   DdkStem run <모델 폴더> [--devices id,id] [--adapter N] [--six]   앱이 켜 둠. 표준 입력이 닫히면 끝남
 //   DdkStem bench <모델 폴더> [--adapter N] [--six]           속도만 재기
+//   DdkStem align <모델 폴더> [--adapter N]                   노래방 글자 맞추기: 보컬 16 kHz → 소리(음소)마다의 확률 (RunAlign)
 //   DdkStem file <모델 폴더> <in.f32> <out.f32> <rate> <delay ms>   파일로 실시간 흉내 (시험용, 인터리브 2채널 → 12채널)
 // 표준 입력: "devices id,id"  (바꾸기) · "quit"
 // 표준 출력 (UTF-8, 탭 구분): gpu 이름 MB · loading · ready ms · stat 장치 ms 최대ms 간격ms 앞보기ms 늦은프레임 켜짐 늦춤ms · slow ms · unsupported 이름 · error 글
@@ -15,6 +16,8 @@
 
 #include <windows.h>
 #include <dxgi1_6.h>
+#include <fcntl.h>
+#include <io.h>
 #include <mmsystem.h>
 
 #define ORT_API_MANUAL_INIT
@@ -149,6 +152,46 @@ public:
 		for (OrtValue* v : {in[0], in[1], out[0], out[1]})
 			if (v)
 				ort_->ReleaseValue(v);
+		return ok;
+	}
+
+	// 글자 맞추기 모델 (wav2vec2, 0.02초마다 음소 392개): x (16 kHz) → [T][ids + 1] 로그 확률, 마지막 칸은 그때 가장 큰 것
+	bool RunLetters(std::vector<float>& x, const std::vector<int32_t>& ids, std::vector<float>& out, uint32_t& frames, std::wstring& err)
+	{
+		const int64_t shape[] = {1, static_cast<int64_t>(x.size())};
+		OrtValue *in = nullptr, *y = nullptr;
+		OrtTensorTypeAndShapeInfo* info = nullptr;
+		const char *inName = "input_values", *outName = "logits";
+		int64_t d[3] = {};
+		size_t n = 0;
+		float* p = nullptr;
+		bool ok = Ok(ort_->CreateTensorWithDataAsOrtValue(mem_, x.data(), x.size() * sizeof(float), shape, 2,
+				ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &in), err) &&
+			Ok(ort_->Run(session_, nullptr, &inName, &in, 1, &outName, 1, &y), err) &&
+			Ok(ort_->GetTensorTypeAndShape(y, &info), err) && Ok(ort_->GetDimensionsCount(info, &n), err);
+		if (ok)
+			ok = n == 3 ? Ok(ort_->GetDimensions(info, d, 3), err) && Ok(ort_->GetTensorMutableData(y, reinterpret_cast<void**>(&p)), err)
+						: Fail(err, L"unexpected model output");
+		if (ok)
+		{
+			const size_t t = static_cast<size_t>(d[1]), v = static_cast<size_t>(d[2]), k = ids.size() + 1;
+			frames = static_cast<uint32_t>(t);
+			out.assign(t * k, 0.0f);
+			for (size_t i = 0; i < t; i++, p += v)
+			{
+				const float top = *std::max_element(p, p + v);
+				double sum = 0;
+				for (size_t j = 0; j < v; j++)
+					sum += std::exp(static_cast<double>(p[j] - top));
+				const float ln = static_cast<float>(std::log(sum));
+				for (size_t j = 0; j + 1 < k; j++)
+					out[i * k + j] = ids[j] >= 0 && static_cast<size_t>(ids[j]) < v ? p[ids[j]] - top - ln : -100.0f;
+				out[i * k + k - 1] = -ln;
+			}
+		}
+		if (info) ort_->ReleaseTensorTypeAndShapeInfo(info);
+		if (in) ort_->ReleaseValue(in);
+		if (y) ort_->ReleaseValue(y);
 		return ok;
 	}
 
@@ -352,6 +395,7 @@ Plan MakePlan(double delaySec, double runMs)
 {
 	Plan p;
 	const double run = runMs / 1000;
+	delaySec = (std::min)(delaySec, 2.0);   // 더 늦춘 만큼은 스템이 미리 도착함 (노래방이 글자를 맞추는 데 씀)
 	const double hop = (std::max)({run * 1.3, delaySec * 0.4, 0.2});
 	p.hop = (std::max)(1, static_cast<int>(std::ceil(hop * kRate / kHop))) * kHop;
 	const double ahead = delaySec - static_cast<double>(p.hop) / kRate - run * 1.35 - 0.035;   // 0.035 = 샘플레이트 변환 · 끝맺음 여유
@@ -698,6 +742,44 @@ int RunLive(Separator& sep, double runMs)
 	return 0;
 }
 
+// 표준 입력: u32 샘플 수 · u32 음소 수 · i32 음소들 · f32 샘플들 (16 kHz, 되풀이). 표준 출력: 'ready' 줄 뒤로 물음마다 u32 프레임 수 · f32 계산 ms ·
+// f32 [프레임][음소 수 + 1]. 못 했으면 프레임 0. 입력이 닫히면 끝남
+int RunAlign(Net& net)
+{
+	_setmode(_fileno(stdin), _O_BINARY);
+	std::vector<float> x(16000 * 12), y;   // 앱이 보내는 길이 그대로: 그래픽 카드가 처음 본 길이만 미리 준비해 둠 (다르면 5배 느림)
+	std::vector<int32_t> ids{0};
+	uint32_t frames = 0;
+	std::wstring err;
+	for (size_t i = 0; i < x.size(); i++)
+		x[i] = static_cast<float>(std::sin(0.05 * static_cast<double>(i)));
+	if (!net.RunLetters(x, ids, y, frames, err))
+	{
+		Out(L"error\t" + err);
+		return 3;
+	}
+	Out(L"ready");
+	_setmode(_fileno(stdout), _O_BINARY);
+	for (uint32_t head[2]; fread(head, 4, 2, stdin) == 2;)
+	{
+		if (head[0] < 400 || head[0] > 16000 * 30 || head[1] < 1 || head[1] > 512)
+			return 2;
+		x.resize(head[0]);
+		ids.resize(head[1]);
+		if (fread(ids.data(), 4, ids.size(), stdin) != ids.size() || fread(x.data(), 4, x.size(), stdin) != x.size())
+			break;
+		const double a = NowMs();
+		if (!net.RunLetters(x, ids, y, frames, err))
+			frames = 0, y.clear();
+		const float ms = static_cast<float>(NowMs() - a);
+		fwrite(&frames, 4, 1, stdout);
+		fwrite(&ms, 4, 1, stdout);
+		fwrite(y.data(), 4, y.size(), stdout);
+		fflush(stdout);
+	}
+	return 0;
+}
+
 int RunFile(Separator& sep, double runMs, const wchar_t* in, const wchar_t* outPath, int rate, double delayMs)
 {
 	FILE* f = nullptr;
@@ -738,7 +820,7 @@ int wmain(int argc, wchar_t** argv)
 {
 	if (argc < 3)
 	{
-		Out(L"usage: DdkStem run|bench|file <model dir> ...");
+		Out(L"usage: DdkStem run|bench|file|align <model dir> ...");
 		return 2;
 	}
 	const std::wstring mode = argv[1], dir = argv[2];
@@ -751,7 +833,7 @@ int wmain(int argc, wchar_t** argv)
 	const bool six = std::any_of(argv + 3, argv + argc, [](const wchar_t* a) { return std::wstring(a) == L"--six"; });
 	if (mode == L"run")
 		std::thread(ReadStdin).detach();
-	SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+	SetPriorityClass(GetCurrentProcess(), mode == L"align" ? BELOW_NORMAL_PRIORITY_CLASS : ABOVE_NORMAL_PRIORITY_CLASS);
 	const Adapter gpu = PickAdapter(adapter);
 	if (gpu.index < 0)
 	{
@@ -765,6 +847,18 @@ int wmain(int argc, wchar_t** argv)
 		return 1;
 	}
 	Out(L"loading");
+	if (mode == L"align")
+	{
+		Net net;
+		std::wstring err;
+		int code = 1;
+		if (net.Load(dir + L"\\letters_q4f16.onnx", gpu.index, 0, err))
+			code = RunAlign(net);
+		else
+			Out(L"error\t" + err);
+		fflush(stdout);
+		TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));   // 드라이버 쪽 정리에서 멈추지 않게
+	}
 	auto sep = std::make_unique<Separator>(six ? 6 : 4);
 	std::wstring err;
 	double ms = 0;

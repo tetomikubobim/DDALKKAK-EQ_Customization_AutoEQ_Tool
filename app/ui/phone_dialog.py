@@ -1,4 +1,4 @@
-"""폰으로 주고받기 창: QR 로 페어링 → 같은 와이파이에서 폰 앱이 지금 보정값(PEQ·좌우·그래프·IR)을 받아 감."""
+"""폰으로 보정값 보내기 창: QR 로 페어링 → 같은 와이파이에서 폰 앱이 지금 보정값(PEQ·좌우·그래프·IR)을 받아 감."""
 from __future__ import annotations
 
 import threading
@@ -6,12 +6,12 @@ import time
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPixmap
-from PySide6.QtWidgets import QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
 from ..core.mobile import bundle_from_state
 from ..core.phone_link import PhoneLink
-from ..core import phone_scope
-from .common import plain, heading, hint
+from ..core import phone_scope, remote
+from .common import plain, heading, hint, section
 from . import theme
 
 QR_PX = 260
@@ -49,7 +49,7 @@ class PhoneDialog(QDialog):
     def __init__(self, parent, state):
         super().__init__(parent)
         self.state = state
-        self.setWindowTitle("폰으로 주고받기")
+        self.setWindowTitle("폰으로 보정값 보내기")
         self.link: PhoneLink | None = None
         self._seen = 0
         self._err: str | None = None
@@ -66,7 +66,7 @@ class PhoneDialog(QDialog):
         scroll.setWidget(body)
         outer.addWidget(scroll, 1)
         self.resize(600, 700)
-        lay.addWidget(heading("폰으로 주고받기"))
+        lay.addWidget(heading("폰으로 보정값 보내기"))
         lay.addWidget(hint("폰 앱에서 'PC에서 받기'를 누르고 이 QR 을 찍으세요 (같은 와이파이).\n"
                            "다음부터는 이 창을 열어 두고 폰에서 '다시 받기'만 누르면 돼요."))
         row = QHBoxLayout()
@@ -90,9 +90,9 @@ class PhoneDialog(QDialog):
         row.addLayout(side, 1)
         lay.addLayout(row)
         lay.addWidget(hint("안 되면: Windows 방화벽 창에서 '개인 네트워크'를 허용했는지 보세요. 회사 · 학교 와이파이면 휴대폰 핫스팟에 PC 를 연결해 보세요.\n"
-                           "이 창을 닫으면 연결도 끝나요."))
+                           "이 창을 닫으면 보정값은 더 못 받아 가요."))
         # ----- 전역 적용 중인 것: 폰으로 / PC 에서만 -----
-        lay.addWidget(heading("무엇이 폰으로 가나요"))
+        lay.addWidget(section("무엇이 폰으로 가나요"))
         self.scope_lb = plain(QLabel(""))
         self.scope_lb.setWordWrap(True)
         lay.addWidget(self.scope_lb)
@@ -107,36 +107,9 @@ class PhoneDialog(QDialog):
         self.blocks = []
 
         # ----- 폰 → PC -----
-        lay.addWidget(heading("폰 → PC"))
+        lay.addWidget(section("폰 → PC"))
         lay.addWidget(hint("폰 앱의 프로필 화면에서 'PC로 보내기'를 누르면 PC 프로필로 저장돼요 (이 창이 열려 있는 동안)."))
 
-        # ----- 폰 권한 설정 (USB, DUMP) — 한 번만 필요한 것이라 접어 둠 -----
-        self.btn_usb = QPushButton("유튜브 같은 앱에도 EQ 걸기 (USB, 한 번만) ▾")
-        theme.role(self.btn_usb, "ghost")
-        uh = QHBoxLayout()
-        uh.addWidget(self.btn_usb)
-        uh.addStretch(1)
-        lay.addLayout(uh)
-        self.usb_box = QWidget()
-        ub = QVBoxLayout(self.usb_box)
-        ub.setContentsMargins(0, 0, 0, 0)
-        ub.addWidget(hint(
-            "'지금 재생 중'을 알려 주지 않는 앱에도 걸려면 폰 앱에 권한이 하나 더 필요해요.\n"
-            "1. 폰 설정 → 휴대전화 정보 → 소프트웨어 정보 → '빌드번호'를 7번 눌러 개발자 옵션 켜기\n"
-            "2. 설정 → 개발자 옵션 → 'USB 디버깅' 켜기\n"
-            "3. 폰을 이 PC 에 USB 로 연결하고, 폰에 뜨는 창에서 허용\n"
-            "4. 아래 버튼 누르기 → 끝나면 USB 디버깅은 다시 꺼도 돼요"))
-        ph = QHBoxLayout()
-        self.btn_grant = QPushButton("폰 권한 설정")
-        self.grant_lb = plain(QLabel(""))
-        self.grant_lb.setWordWrap(True)
-        ph.addWidget(self.btn_grant)
-        ph.addWidget(self.grant_lb, 1)
-        ub.addLayout(ph)
-        self.usb_box.setVisible(False)
-        lay.addWidget(self.usb_box)
-        self.btn_usb.clicked.connect(lambda: self.usb_box.setVisible(self.usb_box.isHidden()))
-        self.btn_grant.clicked.connect(self._grant)
         lay.addStretch(1)
 
         bh = QHBoxLayout()
@@ -155,52 +128,6 @@ class PhoneDialog(QDialog):
         self.timer.timeout.connect(self._poll)
         self._start()
 
-    def _say(self, text: str, color: str | None = None):
-        self.grant_lb.setText(text)
-        self.grant_lb.setStyleSheet(f"color: {color};" if color else "")
-        QApplication.processEvents()
-
-    def _grant(self):
-        from ..core import adb as A
-        exe = A.find_adb()
-        if exe is None:
-            if QMessageBox.question(
-                    self, "adb 받기",
-                    "폰과 통신하는 도구(adb, Google 공식 platform-tools 약 7MB)가 이 PC 에 없어요.\n"
-                    "받아서 사용자 폴더에 둘까요? (한 번만 받으면 돼요)") != QMessageBox.StandardButton.Yes:
-                return
-            self.btn_grant.setEnabled(False)
-            try:
-                self._say("adb 받는 중…")
-                exe = A.download_adb(lambda got, total: self._say(
-                    f"adb 받는 중… {got * 100 // total}%" if total else f"adb 받는 중… {got // 1024} KB"))
-            except Exception as e:  # noqa: BLE001
-                self._say(f"⚠ adb 를 받지 못했어요: {e}", theme.RED)
-                self.btn_grant.setEnabled(True)
-                return
-        self.btn_grant.setEnabled(False)
-        try:
-            self._say("폰 찾는 중…")
-            devs = A.devices(exe)
-            ready = [d for d in devs if d.state == "device"]
-            if not devs:
-                self._say("⚠ 폰이 안 보여요. USB 디버깅을 켜고 케이블로 연결했는지 확인해 주세요 "
-                          "(충전 전용 케이블이면 안 돼요).", theme.ORANGE)
-                return
-            if not ready:
-                self._say("⚠ 폰 화면에 'USB 디버깅을 허용할까요?'가 떠 있으면 '허용'을 누르고 다시 눌러 주세요.", theme.ORANGE)
-                return
-            if len(ready) > 1:
-                self._say("⚠ 폰이 여러 대 연결돼 있어요. 하나만 연결해 주세요.", theme.ORANGE)
-                return
-            self._say(f"{ready[0].model or ready[0].serial} 에 권한 주는 중…")
-            ok, msg = A.grant(exe, ready[0].serial)
-            self._say(("✔ " if ok else "⚠ ") + msg, theme.GREEN if ok else theme.RED)
-        except Exception as e:  # noqa: BLE001
-            self._say(f"⚠ {e}", theme.RED)
-        finally:
-            self.btn_grant.setEnabled(True)
-
     # ----- 서버 -----
     def _start(self, reset: bool = False):
         self.btn_reset.setEnabled(False)
@@ -213,20 +140,27 @@ class PhoneDialog(QDialog):
 
         def work():
             try:
-                link = PhoneLink(lambda: snap(st), reset=reset)
+                link = remote.link()                 # 폰 리모컨이 켜져 있으면 떠 있는 서버를 같이 씀
+                if link is None:
+                    link = PhoneLink(lambda: snap(st), reset=reset)
+                    link.rebuild()
+                else:
+                    link.share(lambda: snap(st), reset)
                 try:
                     self.blocks = phone_scope.engine_blocks(state=st)
                     link.scope = phone_scope.info_payload(self.blocks)
                 except Exception:  # noqa: BLE001 — 목록은 보조 정보
                     self.blocks = []
-                link.rebuild()
-                link.start()
+                if not link.running:
+                    link.start()
                 if self._closed:                     # 만드는 사이에 창을 닫음
-                    link.stop()
+                    self._leave(link)
                     return
                 self.link = link
             except Exception as e:  # noqa: BLE001
                 self._err = str(e)
+                if remote.link() is not None:
+                    remote.link().unshare()
             self._ready = True
 
         self._work = work                        # 화면 쪽이 계속 붙들고 있게 (스레드가 마지막으로 놓으면 거기서 Qt 객체가 치워짐)
@@ -315,10 +249,18 @@ class PhoneDialog(QDialog):
         self._seen = 0
         self._start(reset=True)
 
+    @staticmethod
+    def _leave(link: PhoneLink):
+        """우리가 켠 서버면 끄고, 리모컨 서버면 보정값만 그만 줌."""
+        if link.remote is None:
+            link.stop()
+        else:
+            link.unshare()
+
     def _stop(self):
         self.timer.stop()
         if self.link is not None:
-            self.link.stop()
+            self._leave(self.link)
             self.link = None
 
     def closeEvent(self, ev):  # noqa: N802

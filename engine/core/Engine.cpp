@@ -302,6 +302,40 @@ struct VitalStage : Engine::Stage
 	void Reset() override { proc.Reset(); }
 };
 
+struct DeEsserStage : Engine::Stage
+{
+	std::vector<int> ch;
+	std::vector<double*> ptr;
+	DeEsser proc;
+	const bool* measuring = nullptr;
+	void Run(Buffers& buf, int frames) override
+	{
+		if (*measuring)   // 소리에 따라 달라지는 것이라 그래프에는 안 나옴
+			return;
+		for (size_t i = 0; i < ch.size(); i++)
+			ptr[i] = buf[static_cast<size_t>(ch[i])].data();
+		proc.Process(ptr.data(), frames);
+	}
+	void Reset() override { proc.Reset(); }
+};
+
+struct KeyShiftStage : Engine::Stage
+{
+	std::vector<int> ch;
+	std::vector<double*> ptr;
+	KeyShift proc;
+	const bool* measuring = nullptr;
+	void Run(Buffers& buf, int frames) override
+	{
+		if (*measuring)   // 음이 옮겨 가는 것이라 그래프에는 안 나옴
+			return;
+		for (size_t i = 0; i < ch.size(); i++)
+			ptr[i] = buf[static_cast<size_t>(ch[i])].data();
+		proc.Process(ptr.data(), frames);
+	}
+	void Reset() override { proc.Reset(); }
+};
+
 // 스템 분리 결과를 채널로 옮김 (나누는 일은 DdkStem 프로그램이)
 struct StemStage : Engine::Stage
 {
@@ -424,6 +458,8 @@ void Engine::Build(const Program& program, double sampleRate, int maxFrames)
 	usesVolume_ = false;
 	stemDelayMs_ = 0;
 	stemAuto_ = false;
+	warmFrames_ = 0;
+	levelMatch_ = program.levelMatch;
 	wavs_.clear();
 	names_ = program.channelNames;
 	deviceChannels_ = program.deviceChannels;
@@ -544,6 +580,30 @@ void Engine::Build(const Program& program, double sampleRate, int maxFrames)
 			stages_.push_back(std::move(s));
 			break;
 		}
+		case Op::Kind::DeEsser:
+		{
+			if (op.channels.empty() || op.deEsser.amount <= 0)
+				break;
+			auto s = std::make_unique<DeEsserStage>();
+			s->ch = op.channels;
+			s->ptr.resize(op.channels.size());
+			s->measuring = &measuring_;
+			s->proc.Init(op.deEsser, sampleRate, static_cast<int>(op.channels.size()));
+			stages_.push_back(std::move(s));
+			break;
+		}
+		case Op::Kind::KeyShift:
+		{
+			if (op.channels.empty())
+				break;
+			auto s = std::make_unique<KeyShiftStage>();
+			s->ch = op.channels;
+			s->ptr.resize(op.channels.size());
+			s->measuring = &measuring_;
+			s->proc.Init(op.semitones, sampleRate, static_cast<int>(op.channels.size()));
+			stages_.push_back(std::move(s));
+			break;
+		}
 		case Op::Kind::StemSplit:
 		{
 			auto s = std::make_unique<StemStage>();
@@ -614,10 +674,16 @@ void Engine::Build(const Program& program, double sampleRate, int maxFrames)
 			b->Init();
 			recursive = true;
 		}
-		else if (dynamic_cast<IirStage*>(s.get()) || dynamic_cast<LoudnessStage*>(s.get()) || dynamic_cast<VitalStage*>(s.get()))
+		else if (dynamic_cast<IirStage*>(s.get()) || dynamic_cast<LoudnessStage*>(s.get()) || dynamic_cast<VitalStage*>(s.get()) ||
+			dynamic_cast<DeEsserStage*>(s.get()))
 			recursive = true;
 		else if (auto* d = dynamic_cast<DelayStage*>(s.get()))
 			tail += d->len;
+		else if (auto* k = dynamic_cast<KeyShiftStage*>(s.get()))
+		{
+			tail += k->proc.Latency();
+			warmFrames_ = (std::max)(warmFrames_, k->proc.Latency());
+		}
 		else if (auto* l = dynamic_cast<LimiterStage*>(s.get()))
 			tail += l->lim.Delay();
 		else if (auto* c = dynamic_cast<ConvStage*>(s.get()))

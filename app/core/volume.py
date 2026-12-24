@@ -1,4 +1,4 @@
-"""출력 장치의 Windows 볼륨 (dB) 읽기 — 라우드니스 보정의 기준 볼륨 · 그래프용. 못 읽으면 None.
+"""출력 장치의 Windows 볼륨: dB 읽기 (라우드니스 보정의 기준 볼륨 · 그래프) · 막대 값 읽고 바꾸기 (폰 리모컨). 못 읽으면 None.
 (엔진은 장치 볼륨을 스스로 지켜봄 — engine/apo/Volume.h)"""
 from __future__ import annotations
 
@@ -67,9 +67,32 @@ def _float(index: int):
     return read
 
 
+ENDPOINT_VOLUME = "5CDF2C82-841E-4546-9722-0CF74078229A"
+
+
 def device_volume_db(device: str = "") -> float | None:
     """device: "{guid}" (비면 기본 출력 장치)."""
-    return _ask(device, "5CDF2C82-841E-4546-9722-0CF74078229A", _float(8))
+    return _ask(device, ENDPOINT_VOLUME, _float(8))
+
+
+def volume_state(device: str = "") -> tuple[float, bool] | None:
+    """(Windows 볼륨 막대 0~1, 음소거)."""
+    def read(ptr):
+        v, m = ctypes.c_float(), ctypes.c_int()
+        if _call(ptr, 9, (ctypes.c_void_p, ctypes.addressof(v))) < 0 or _call(ptr, 15, (ctypes.c_void_p, ctypes.addressof(m))) < 0:
+            return None
+        return float(v.value), bool(m.value)
+    return _ask(device, ENDPOINT_VOLUME, read)
+
+
+def set_volume(device: str, level: float) -> bool:
+    """막대를 level (0~1) 로. 됐는지."""
+    level = min(1.0, max(0.0, float(level)))
+    return bool(_ask(device, ENDPOINT_VOLUME, lambda p: _call(p, 7, (ctypes.c_float, level), (ctypes.c_void_p, None)) >= 0))
+
+
+def set_mute(device: str, on: bool) -> bool:
+    return bool(_ask(device, ENDPOINT_VOLUME, lambda p: _call(p, 14, (ctypes.c_int, int(on)), (ctypes.c_void_p, None)) >= 0))
 
 
 def device_peak(device: str = "") -> float | None:

@@ -241,6 +241,7 @@ class PeqRow(QWidget):
         self.chk.setChecked(True)
         self.type_cb = QComboBox()
         self.type_cb.addItems(FILTER_TYPES)
+        role(self.type_cb, "compact")
         self.type_cb.setFixedWidth(84)          # 화살표 자리(26px) 빼고 'LSC'가 잘리지 않게
         self.fc = _dspin(20, 20000, 10, 0, 1000)
         self.gain = _dspin(-30, 30, 0.1, 1, 0)

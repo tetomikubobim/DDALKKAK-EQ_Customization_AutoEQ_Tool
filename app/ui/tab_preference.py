@@ -126,7 +126,6 @@ class PreferenceTab(QWidget):
         body.addWidget(steps)
 
         cmp_card = Card()
-        cmp_card.setMaximumWidth(760)
         right = cmp_card.body
         right.setSpacing(theme.SP2)
         self.title_lb = QLabel("‘취향 맞추기 시작’을 눌러 주세요")

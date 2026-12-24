@@ -235,6 +235,102 @@ def test_clock():
     assert s(10, 100, 12).position(105) == 12 and s(10, 100, 0, False).position(105) == 10
 
 
+def test_press_queue():
+    """잇달아 누른 단추(폰 리모컨 등)가 사라지지 않고 누른 차례로 다 감."""
+    import time
+    got = []
+
+    class App:
+        def __getattr__(self, k):
+            if not k.startswith("try_"):
+                raise AttributeError(k)
+
+            async def f(*a):
+                got.append(k[4:-6])
+            return f
+
+    async def pick(_mgr):
+        return App(), None
+
+    async def cover(_props):
+        return None
+    w = N.Watcher()
+    st = N.State("x", "곡", "", "", True, 1.0, time.monotonic(), 200.0, can_repeat=True, can_repeat_all=True, can_shuffle=True)
+    w._pick, w._read, w._cover = pick, lambda *_a: st, cover
+    for keys, want in ((("next", "next", "next"), ["skip_next"] * 3), (("shuffle=on", "repeat=one"), ["change_shuffle_active", "change_auto_repeat_mode"]),
+                       (("shuffle=on", "shuffle=off"), ["change_shuffle_active"]), (("play", "next", "pause"), ["skip_next", "pause"])):
+        got.clear()
+        for k in keys:
+            w.press(k)
+        w.start()
+        end = time.monotonic() + 5
+        while len(got) < len(want) and time.monotonic() < end:
+            time.sleep(0.02)
+        time.sleep(0.15)
+        assert got == want and not w._todo and not w.error, (keys, got, w.error)
+        w.stop(2)
+    w.press("next")
+    w.stop()
+    assert not w._todo, "멈추면 밀린 것도 버림"
+
+
+def test_repeat():
+    """한 곡 반복: 앱이 반복을 알면 앱의 것(끄면 전에 쓰던 방식으로), 모르면 끝나기 직전에 처음으로 — 그 곡에만."""
+    import asyncio
+    from types import SimpleNamespace as NS
+    M = N.repeat_modes()
+    assert M is not None, "winrt-Windows.Media 가 필요함"
+
+    class App:
+        def __init__(self, own, mode=None):
+            self.own, self.mode = own, mode
+
+        def get_playback_info(self):
+            return NS(controls=NS(is_repeat_enabled=self.own), auto_repeat_mode=self.mode)
+
+        async def try_change_auto_repeat_mode_async(self, m):
+            self.mode = m
+    w, a = N.Watcher(), App(True, M.LIST)
+    s = N.State("b", "곡", "", "", True, 99.0, 100.0, 100.0, can_repeat=True)
+    asyncio.run(w._repeat(a, s))
+    assert a.mode == M.TRACK and not w.loop
+    asyncio.run(w._repeat(a, N.replace(s, repeat=True)))
+    assert a.mode == M.LIST, "끄면 전에 쓰던 전체 반복으로"
+    b = App(False)
+    asyncio.run(w._repeat(b, s))
+    assert w.loop == s.id and b.mode is None
+    assert abs(w.loop_wait(s, 100.4) - 0.25) < 1e-6 and w.loop_wait(s, 101.0) == 0.0
+    assert w.loop_wait(N.replace(s, pos=50.0), 100.0) is None, "아직 멀었음"
+    assert w.loop_wait(N.replace(s, playing=False), 100.4) is None and w.loop_wait(N.replace(s, title="다음"), 100.4) is None
+    w._looped = 100.0
+    assert w.loop_wait(s, 100.4) is None, "막 돌린 뒤"
+    h = N.Watcher()                                          # 노래방: 끝나기 직전에 멈출 곡
+    assert h.loop_wait(s, 100.4) is None
+    h.hold = s.id
+    assert abs(h.loop_wait(s, 100.4) - 0.25) < 1e-6
+    asyncio.run(w._repeat(b, N.replace(s, repeat=True)))
+    assert not w.loop
+    # 정한 값으로 (폰 리모컨): 앱이 알면 앱의 것, 모르면 한 곡 반복만 우리가
+    a.shuf = b.shuf = None
+
+    def shuffled(x):
+        async def f(on):
+            x.shuf = on
+        return f
+    a.try_change_shuffle_active_async, b.try_change_shuffle_active_async = shuffled(a), shuffled(b)
+    own = N.replace(s, can_repeat_all=True, can_shuffle=True)
+    for to, mode in (("all", M.LIST), ("one", M.TRACK), ("off", M.NONE)):
+        asyncio.run(w._choose(a, own, "repeat", to))
+        assert a.mode == mode and not w.loop
+    asyncio.run(w._choose(a, own, "shuffle", "on"))
+    asyncio.run(w._choose(b, s, "shuffle", "on"))
+    assert a.shuf is True and b.shuf is None
+    asyncio.run(w._choose(b, s, "repeat", "one"))
+    assert w.loop == s.id
+    asyncio.run(w._choose(b, s, "repeat", "all"))
+    assert not w.loop
+
+
 def test_look():
     """키네틱 테마: AI 응답 읽기 · 저장 (가사를 다시 받아도 남음)."""
     ll = llm

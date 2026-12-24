@@ -10,13 +10,14 @@ import time
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
-from PySide6.QtWidgets import QBoxLayout, QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton, QSplitter, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QBoxLayout, QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QSplitter, QVBoxLayout, QWidget
 
 from ..core import chains, stems
 from . import theme
 from .block_editors import Knob, PeqEditor
 from .common import Card, FRPlot, StatusLine, button_row, help_icon, muted_label
 from .graph_points import GraphPoints
+from .stem_songs import SongRow
 from .theme import role
 
 HELP = ("그래픽 카드로 지금 나오는 소리를 갈래별로 나눠요 (Meta 의 HTDemucs). 바꾼 갈래만 원음에 더하고 빼서, "
@@ -32,6 +33,7 @@ WEAK_TIP = {"drums": "드럼을 줄이면 심벌 같은 높은 소리가 같이 
 class StemPoints(GraphPoints):
     """이 탭 그래프의 점 = 고른 스템의 필터."""
     CURVE = "필터 (점을 끌어 고치기)"
+    COLOR = "BLUE"
 
     def __init__(self, page):
         self.page = page
@@ -225,7 +227,7 @@ class StemsPage(QWidget):
 
         self.chain_cb = QComboBox()                          # '보정' 탭의 장치 고르기와 같은 목록 · 같은 선택
         self.chain_cb.setModel(win.chain_cb.model())
-        self.chain_cb.setMinimumWidth(320)
+        self.chain_cb.setMinimumWidth(220)
         self.chain_cb.activated.connect(self._pick_chain)
         self.chk_on = StemSwitch()
         self.chk_on.setToolTip("보컬 · 베이스 · 드럼 등을 따로 나눠서 음량과 EQ 를 바꿔요. 켜면 소리가 조금 늦게 나와요")
@@ -265,6 +267,8 @@ class StemsPage(QWidget):
         lay.addLayout(top)
 
         self.body = _Body()
+        self.songs = SongRow(self)                           # 곡별 기억
+        self.body.lay.addWidget(self.songs)
         row = QWidget()
         cards = QHBoxLayout(row)
         cards.setContentsMargins(0, 0, 0, 0)
@@ -277,6 +281,7 @@ class StemsPage(QWidget):
         self.eq_card = Card(" ", help_text="점을 끌거나 표에서 고쳐요. 빈 곳을 두 번 누르면 필터가 생기고, 점 위에서 휠 = Q 예요.")
         self.plot = FRPlot(y_range=(-18, 18))
         self.plot.setMinimumHeight(160)
+        self.plot.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)      # 남는 높이만 (탭이 스크롤될 때 크게 안 잡게)
         self.ed = PeqEditor(channels=False)
         self.ed.on_change = self._edited
         sp = QSplitter(Qt.Orientation.Horizontal)
@@ -324,6 +329,7 @@ class StemsPage(QWidget):
         self.body.lock(c is None or not d["on"])
         self.btn_reset.setEnabled(d["on"])
         self._load_eq(d)
+        self.songs.show_song()
         self.show_status()
 
     def _load_eq(self, d: dict):
@@ -432,7 +438,8 @@ class StemsPage(QWidget):
         else:
             self.start_download()
 
-    def start_download(self, six: bool | None = None):
+    def start_download(self, six: bool | None = None, then=None):
+        """then: 다 받으면 '스템 분리 켜기' 대신 할 일 (노래방)."""
         six = self.data()["six"] if six is None else six
         if self.download is not None:
             return
@@ -445,6 +452,8 @@ class StemsPage(QWidget):
             self.download = None
             if err is not None:
                 self._dl_error = str(err)
+            elif ok and then is not None:
+                then()
             elif ok:
                 c = self.win.setup.chain_for(device)         # 받는 동안 다른 장치를 골랐어도 누른 장치에
                 if c is not None:
@@ -475,15 +484,17 @@ class StemsPage(QWidget):
         s = self.win.setup
         out = []
         for d in self.win.devices:
-            if d.attached and s.stems_for(s.chain_for(d.id)):
+            if d.attached and s.split_for(s.chain_for(d.id)):
                 out.append(d.id)
         return out
 
     def tick(self):
         s = self.win.setup
-        on = self.win.info.installed and any(c.enabled and c.stems.get("on") for c in s.chains if c.stems)
+        on = self.win.info.installed and (bool(s.mr) or any(c.enabled and c.stems.get("on") for c in s.chains if c.stems))
         six = stems.six(s)
         want = on and (s.enabled or self.helper.running()) and stems.model_ready(six) and stems.stem_exe() is not None   # 전역 EQ 를 잠깐 끄면 그대로 둠
+        self.songs.tick()
+        self.win.level.update()
         self.helper.update(bool(want), self._devices() if want else (), six)
         if want:
             self._auto_delay()
@@ -494,28 +505,38 @@ class StemsPage(QWidget):
         """'자동': 계산이 자꾸 늦는 장치의 지연을 한 단계 늘림. 실제로 바뀌는 때는 엔진이 정함 (조용할 때)."""
         s, done = self.win.setup, False
         for dev in self._devices():
-            d, stat = s.stems_for(s.chain_for(dev)), self.helper.stats.get(stems.gid_of(dev))
+            d, stat = self._home(s.chain_for(dev)), self.helper.stats.get(stems.gid_of(dev))
             if not d or not d["auto"] or not stat:
                 continue
             ms = self._auto.push(stems.gid_of(dev), stat, d["delay"], time.monotonic())
             if ms != d["delay"]:
                 h = self.win._history                        # 사용자가 고친 게 아니므로 되돌리기 한 칸으로 안 침
-                same = bool(h) and h[-1][0] == s.to_json()
+                same = bool(h) and h[-1][0] == self.win.snap_text()
                 d["delay"], done = ms, True
+                if not s.stems_for(s.chain_for(dev)):        # 노래방만 켠 장치
+                    s.main_chain().stems = d
                 if same:
-                    h[-1] = (s.to_json(), h[-1][1])
+                    h[-1] = (self.win.snap_text(), h[-1][1])
         if done:
             self.win._changed()
+
+    def _home(self, c) -> dict:
+        """이 장치의 지연이 적힌 설정. 노래방만 켠 장치는 '모든 장치' 것 (꺼져 있어도 지연은 거기서 가져다 씀, 없으면 새로 만든 것)."""
+        s = self.win.setup
+        return s.stems_for(c) or ((s.main_chain().stems or stems.default()) if s.mr else {})
 
     def live_delay(self) -> float:
         """지금 실제로 늦게 나오는 만큼 (초). 설정을 바꿔도 '자동'이면 조용할 때까지 예전 길이."""
         got = [x["delay"] for x in self.helper.live(self.win._volume_device()) if x.get("delay")]
-        d = self.win.setup.stems_for(self.win.setup.chain_for(self.win._volume_device()))
+        d = self.win.setup.split_for(self.win.setup.chain_for(self.win._volume_device()))
         return max(got) / 1000 if got else d["delay"] / 1000 if d else 0.0
 
     def delay_s(self) -> float:
-        """지금 소리가 늦게 나오는 만큼 (초), 나누는 중이 아니면 0 — 가사 싱크용."""
-        return self.live_delay() if self.win.setup.enabled and self.helper.state == "ready" and self.helper.playing() else 0.0
+        """지금 소리가 늦게 나오는 만큼 (초): 스템을 나누는 중이면 그만큼, 아니면 곡 음량 맞춤이 늦추는 만큼 — 가사 싱크용."""
+        return self.live_delay() if self.splitting() else self.win.level.delay_s()
+
+    def splitting(self) -> bool:
+        return self.win.setup.enabled and self.helper.state == "ready" and self.helper.playing()
 
     def _late(self) -> bool:
         """최근 20초 안에 스템이 늦어서 원음으로 채운 적이 있는지."""
@@ -539,7 +560,9 @@ class StemsPage(QWidget):
             return f"모델을 못 받았어요: {self._dl_error}", theme.RED
         if not stems.model_ready(d["six"]):
             return f"처음 한 번 분리 모델({stems.MODELS[d['six']].size / 1e6:.0f} MB)을 받아야 해요. 켜면 받기 시작해요.", theme.TEXT2
-        live = self.win.setup.stems_for(c)
+        live = self.win.setup.split_for(c)
+        if self.win.setup.mr and not self.win.setup.stems_for(c):
+            return "'가사' 탭의 노래방이 보컬을 줄이는 중이에요.", theme.GREEN if h.playing() else theme.TEXT2
         if not live:
             return "꺼져 있어요 — 원음 그대로예요." + (" 켜면 갈래마다 음량과 EQ 를 바꿀 수 있어요." if stems.is_default(d) else " 켜면 아래 설정이 걸려요."), theme.TEXT3
         if not self.win.setup.enabled:
@@ -556,7 +579,7 @@ class StemsPage(QWidget):
         if self._late() and not (live["auto"] and live["delay"] < stems.DELAYS[-1][0]):
             return "⚠ 계산이 늦어서 가끔 원음이 섞여요. '지연'을 늘리거나 그래픽 카드를 쓰는 프로그램을 줄여 보세요.", theme.ORANGE
         t = f"{h.gpu} · 한 번 계산 {h.ms:.0f} ms · 소리가 {real:g}초 늦게 나와요" + (" (자동)" if live["auto"] else "")
-        if c is not None and live is not c.stems:
+        if c is not None and self.win.setup.stems_for(c) is not c.stems:
             t = "'모든 장치'의 설정이 걸려 있어요. 여기서 켜면 이 장치는 아래 설정이 대신 걸려요 · " + t
         return t, theme.GREEN if h.playing() else theme.TEXT2
 
@@ -575,8 +598,8 @@ class StemsPage(QWidget):
         """이 스템에 걸리는 전체 (음량 + 필터)."""
         from ..core.fr import GRID
         d = self.data()
-        self.plot.set_curve("total", None if stems.silent(d, self.sel) else stems.response_db(d[self.sel] if d[self.sel]["use"] else stems.default()[self.sel], GRID), theme.ACCENT, 2,
-                            name="음량 + EQ")
+        self.plot.set_curve("total", None if stems.silent(d, self.sel) else stems.response_db(d[self.sel] if d[self.sel]["use"] else stems.default()[self.sel], GRID), theme.ACCENT, 2.6,
+                            name="음량 + EQ", fill=True)
 
     def showEvent(self, e):  # noqa: N802
         super().showEvent(e)
@@ -584,6 +607,7 @@ class StemsPage(QWidget):
 
     def shutdown(self):
         self._timer.stop()
+        self.songs.shutdown()
         if self.download is not None:
             self.download.cancelled = True
         self.helper.stop()

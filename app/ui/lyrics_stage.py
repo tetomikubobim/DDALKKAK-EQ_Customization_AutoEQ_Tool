@@ -22,7 +22,7 @@ from PySide6.QtWidgets import QWidget
 
 from ..core.lyrics_sources import Line
 from . import lyrics_motion as lm, lyrics_spectrum as sp, theme
-from .lyrics_view import DEFAULT_PALETTE, Palette, WRAP, font, sub_lines
+from .lyrics_view import DEFAULT_PALETTE, GAP_S, Palette, WRAP, font, sub_lines
 
 FRAME_MS = 20
 SLOW_MS = 33
@@ -41,6 +41,11 @@ _R = [random.Random(77).uniform(-1, 1) for _ in range(512)]           # 조각�
 
 
 # ---------------- 글자 나누기 ----------------
+def pron_first(x: Line, pron: bool, trans: bool) -> bool:
+    """sub_lines 의 첫 줄이 발음인지."""
+    return len(sub_lines(x, pron, trans)) > len(sub_lines(x, False, trans))
+
+
 def _complex(text: str) -> bool:
     """글자끼리 이어 쓰는 문자 (아랍 · 인도 · 타이 등): 낱글자로 나누면 깨지므로 낱말째로 움직임."""
     return any("֐" <= c <= "႟" for c in text)
@@ -559,6 +564,8 @@ class LyricsStage(QWidget):
         self._base = QTransform()
         self._chorus: set[int] = set()
         self._blocks: list[int] = []                         # 줄마다 몇 번째 색 · 그림인지
+        self.lead = False                                    # 노래방: 다음 줄과 그때까지 차오르는 막대
+        self.fill = lambda _t: None                          # 줄의 시작 시각 → 부른 만큼 0~1 (아직 안 부른 글자는 옅게)
         self.want, self.hot = "", ()                          # 고른 테마 ('' = 알아서) · 크게 보일 낱말
         self.look = lm.make_look("poster", self.pal, 1)
         lm.load_fonts()
@@ -574,6 +581,10 @@ class LyricsStage(QWidget):
         self.title, self.artist, self.pal = title, artist, pal
         self._seed = zlib.crc32(f"{title}\x1f{artist}".encode("utf-8"))
         self._relook()
+
+    def set_lead(self, on: bool, fill=None):
+        self.lead, self.fill = on, fill if on and fill is not None else lambda _t: None
+        self.update()
 
     def set_theme(self, name: str, hot=()):
         """이 곡의 테마 ('' = 표지 색과 빠르기로 알아서) · 크게 보일 낱말."""
@@ -912,6 +923,8 @@ class LyricsStage(QWidget):
             p.restore()
         else:
             self._paint_block(p, b, t, w, h, [s for s in scenes if s.t >= since or b == 0])
+        if self.lead:
+            self._paint_next(p, t, w, h, self._scheme(b))
         if self.message:
             self._pill(p, self.message, QRectF(20, h * 0.86, w - 40, h * 0.12), max(13.0, h * 0.026), self._scheme(b), 0.9)
 
@@ -933,8 +946,21 @@ class LyricsStage(QWidget):
                 self._paint_scene(p, s, inv, t, w, h)
                 p.restore()
             if s.subs:
-                self._pill(p, "\n".join(s.subs), QRectF(w * 0.06, h * 0.80, w * 0.88, h * 0.18), max(14.0, min(30.0, h * 0.04)), sc,
-                           clamp((t - s.t) / 0.4) * (1 - clamp((t - s.end) / 0.3)))
+                self._paint_subs(p, s, sc, t, w, h)
+
+    def _paint_subs(self, p, s: Scene, sc, t, w, h):
+        """아래의 발음 · 번역 띠. 노래방이면 발음을 조금 크게 한 띠로."""
+        a = clamp((t - s.t) / 0.4) * (1 - clamp((t - s.end) / 0.3))
+        px, pron = max(14.0, min(30.0, h * 0.04)), s.n < len(self.lines) and pron_first(self.lines[s.n], *self._opts)
+        if not (self.lead and pron):
+            self._pill(p, "\n".join(s.subs), QRectF(w * 0.06, h * 0.80, w * 0.88, h * 0.18), px, sc, a, self._sung(s, t) if pron else None)
+            return
+        rest, big = "\n".join(s.subs[1:]), px * 1.3
+        r = QRectF(w * 0.05, h * (0.765 if rest else 0.80), w * 0.90, h * 0.14)
+        long = QFontMetricsF(font(big, QFont.Weight.DemiBold)).horizontalAdvance(s.subs[0]) / r.width()
+        self._pill(p, s.subs[0], r, big / long * 0.99 if 1 < long < 1.5 else big, sc, a, self._sung(s, t))      # 조금 길면 줄여서 한 줄로 (부른 만큼 진해지게)
+        if rest:
+            self._pill(p, rest, QRectF(w * 0.06, h * 0.915, w * 0.88, h * 0.07), px * 0.8, sc, a * 0.85)
 
     def _cut(self, s: Scene, t, w, h) -> QPainterPath | None:
         """색이 뒤집히는 자리."""
@@ -1059,6 +1085,11 @@ class LyricsStage(QWidget):
             lm._shape(p, (0, 1, 2)[i % 3], h * (0.010 + 0.008 * abs(c)))
             p.restore()
 
+    def _sung(self, s: Scene, t: float) -> float | None:
+        """이 줄을 부른 만큼 0~1. 노래방이 아니거나 이미 지난 줄이면 None."""
+        i = bisect.bisect_right(self._starts, t) - 1
+        return self.fill(s.t) if self.lead and i >= 0 and s.n == i and s.t == self._starts[i] else None
+
     def _paint_scene(self, p, s: Scene, sc: lm.Scheme, t, w, h):
         life = clamp((t - s.t) / max(0.5, s.end - s.t))
         zoom = 1 + 0.05 * life + (0.10 if s.power else 0.06) * self.beat
@@ -1069,7 +1100,7 @@ class LyricsStage(QWidget):
             base = QTransform.fromScale(0.94 + 0.10 * life, 0.94 + 0.10 * life) * lay * base
         tones, style = (sc.ink, sc.a, sc.b, sc.bg), self.look.style
 
-        fx, k = None, 0
+        fx, k, u = None, 0, self._sung(s, t)
 
         def stamp(pm, dx=0.0):
             if fx is not None and fx[0] in PIECES:
@@ -1093,6 +1124,8 @@ class LyricsStage(QWidget):
             if m is None or m[5] <= 0.01:
                 continue
             x, y, sx, sy, ang, a, hot, fx = m
+            if u is not None:
+                a *= 0.42 + 0.58 * clamp(u * len(s.glyphs) - k)
             if part and fx is not None and fx[0] in PIECES:  # 조각나는 동안은 테두리째 한 번에
                 if part == "|under":
                     continue
@@ -1135,8 +1168,45 @@ class LyricsStage(QWidget):
         p.setTransform(self._base)
         p.setOpacity(1.0)
 
-    def _pill(self, p, text: str, r: QRectF, px: float, sc: lm.Scheme, a: float):
-        """바탕색 띠 위의 작은 글 (뒤 그림과 안 섞이게)."""
+    def _paint_next(self, p, t, w, h, sc):
+        """위쪽에 다음 줄 · 그 줄이 나올 때 끝까지 차는 막대 (간주에는 남은 초도)."""
+        i = bisect.bisect_right(self._starts, t)
+        if i >= len(self._starts):
+            return
+        to, since = self._starts[i], self._starts[i - 1] if i else 0.0
+        if i and to - self._ends[i - 1] >= GAP_S:            # 간주: 앞 줄이 사라진 때부터
+            if t < self._ends[i - 1]:
+                return
+            since = self._ends[i - 1]
+        px = max(13.0, min(28.0, h * 0.036))
+        f = font(px, QFont.Weight.DemiBold)
+        text = " ".join(self.lines[i].text.split())
+        if to - since >= GAP_S:
+            text = f"{max(1, math.ceil(to - t))}   {text}"
+        fm = QFontMetricsF(f)
+        text = fm.elidedText(text, Qt.TextElideMode.ElideRight, w * 0.8)
+        tw, th, pad = max(px * 7, fm.horizontalAdvance(text)), fm.height(), px * 0.7
+        r = QRectF((w - tw) / 2 - pad, h * 0.035, tw + 2 * pad, th + px * 0.95)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setOpacity(0.9)
+        p.setBrush(sc.bg)
+        p.drawRoundedRect(r, px * 0.6, px * 0.6)
+        p.setFont(f)
+        p.setPen(sc.ink)
+        p.setOpacity(1.0)
+        p.drawText(QRectF(r.x(), r.y() + px * 0.2, r.width(), th), int(Qt.AlignmentFlag.AlignCenter), text)
+        k = max(3.0, px * 0.16)
+        bar = QRectF(r.x() + pad, r.y() + th + px * 0.42, tw, k)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(sc.ink)
+        p.setOpacity(0.22)
+        p.drawRoundedRect(bar, k / 2, k / 2)
+        p.setOpacity(1.0)
+        bar.setWidth(max(k, tw * clamp((t - since) / max(0.1, to - since))))
+        p.drawRoundedRect(bar, k / 2, k / 2)
+
+    def _pill(self, p, text: str, r: QRectF, px: float, sc: lm.Scheme, a: float, sung: float | None = None):
+        """바탕색 띠 위의 작은 글 (뒤 그림과 안 섞이게). sung = 첫 줄(발음)을 부른 만큼 — 나머지는 옅게."""
         if a <= 0:
             return
         p.setFont(font(px, QFont.Weight.DemiBold))
@@ -1149,5 +1219,19 @@ class LyricsStage(QWidget):
         p.drawRoundedRect(box.adjusted(-px * 0.7, -px * 0.3, px * 0.7, px * 0.3), px * 0.6, px * 0.6)
         p.setOpacity(a)
         p.setPen(sc.ink)
-        p.drawText(r, flags, text)
+        fm = QFontMetricsF(p.font())
+        n = fm.horizontalAdvance(text.split("\n")[0])
+        if sung is not None and sung < 1 and n <= r.width():
+            x = r.center().x() - n / 2 + n * sung
+            rest, whole = QPainterPath(), QPainterPath()
+            rest.addRect(QRectF(x, box.y(), r.right() - x, fm.lineSpacing()))
+            whole.addRect(r.adjusted(-2, -2, 2, 2))
+            for path, k in ((rest, 0.45), (whole.subtracted(rest), 1.0)):
+                p.save()
+                p.setClipPath(path, Qt.ClipOperation.IntersectClip)
+                p.setOpacity(a * k)
+                p.drawText(r, flags, text)
+                p.restore()
+        else:
+            p.drawText(r, flags, text)
         p.setOpacity(1.0)

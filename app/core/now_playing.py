@@ -14,6 +14,9 @@ from dataclasses import dataclass, replace
 INTERVAL_S = 0.25
 COVER_RETRY = (0.0, 1.0, 3.0, 7.0)       # 곡이 바뀐 직후엔 표지가 늦게 오거나 앞 곡 것일 때가 있어서 몇 번 더 봄
 MAX_COVER = 8 * 1024 * 1024
+LOOP_END_S = 0.35                        # 반복을 모르는 앱(브라우저 등): 끝나기 이만큼 전에 처음으로 (끝나 버리면 다음 곡으로 넘어감)
+LOOP_MIN_S = 5.0
+TODO_MAX = 20                            # 밀린 단추는 이만큼까지
 
 
 @dataclass(frozen=True)
@@ -31,6 +34,13 @@ class State:
     can_prev: bool = False
     can_next: bool = False
     can_toggle: bool = False             # 재생 ↔ 일시정지
+    can_repeat: bool = False
+    repeat: bool = False                 # 한 곡 반복이 켜져 있음
+    repeat_all: bool = False             # 전체 반복이 켜져 있음
+    can_repeat_all: bool = False         # 앱이 반복을 앎 (모르면 한 곡 반복만, 우리가 처음으로 돌려서)
+    shuffle: bool = False
+    can_shuffle: bool = False
+    moved: float = 0.0                   # 앱이 위치를 마지막으로 알린 때 (monotonic, 0 = 모름) — 옮긴 때를 알려고
 
     @property
     def id(self) -> str:
@@ -49,6 +59,15 @@ def supported() -> bool:
         return True
     except Exception:  # noqa: BLE001 - 패키지가 없거나 Windows 가 아님
         return False
+
+
+def repeat_modes():
+    """앱의 반복 방식 (NONE · TRACK · LIST). 패키지가 없으면 None → 위치 옮기기로 반복."""
+    try:
+        from winrt.windows.media import MediaPlaybackAutoRepeatMode
+        return MediaPlaybackAutoRepeatMode
+    except ImportError:
+        return None
 
 
 class Clock:
@@ -90,7 +109,13 @@ class Watcher:
         self._stop: threading.Event | None = None
         self._thread: threading.Thread | None = None
         self._seek: float | None = None
-        self._todo = ""                      # 부탁할 것: prev · toggle · next
+        self._todo: list[str] = []           # 부탁할 것 (누른 차례로): prev · toggle · next · repeat · play · pause · repeat=… · shuffle=…
+        self._lock = threading.Lock()        # _todo: 화면 · 폰 리모컨 · 재생 정보 스레드가 같이 씀
+        self.loop = ""                       # 앱이 반복을 모를 때 우리가 처음으로 돌리는 곡 id (그 곡에만)
+        self.hold = ""                       # 끝나기 직전에 멈출 곡 id (노래방: 점수를 보고 다음 곡으로)
+        self.held = ""                       # 그렇게 멈춘 곡 (본 쪽이 비움)
+        self._looped = 0.0
+        self._was = None                     # 한 곡 반복을 켜기 전 앱의 반복 방식
 
     @property
     def running(self) -> bool:
@@ -110,6 +135,9 @@ class Watcher:
                 self._thread.join(wait)
             self._thread = None
         self.state = None
+        self.loop = self.hold = self.held = ""
+        with self._lock:
+            self._todo = []
         self.clock = Clock()
 
     def seek(self, sec: float):
@@ -117,8 +145,13 @@ class Watcher:
         self._seek = max(0.0, float(sec))
 
     def press(self, what: str):
-        """재생 앱의 단추를 누름: prev · toggle · next (앱이 허용할 때만 됨)."""
-        self._todo = what
+        """재생 앱의 단추를 누름: prev · toggle · next · repeat · play · pause, 정한 값으로: repeat=off|all|one · shuffle=on|off (앱이 허용할 때만 됨)."""
+        def kind(x: str) -> str:
+            return "play" if x == "pause" else x.split("=")[0]
+        with self._lock:
+            # 정한 상태로 만드는 것은 마지막 것만, 누를 때마다 바뀌는 것(다음 곡 등)은 누른 만큼
+            old = [x for x in self._todo if kind(x) != kind(what)] if "=" in what or what in ("play", "pause") else self._todo
+            self._todo = (old + [what])[-TODO_MAX:]
 
     def _run(self, stop: threading.Event):
         try:
@@ -137,7 +170,10 @@ class Watcher:
                 s = self._read(*found) if found else None
                 if stop.is_set():
                     return
-                self.state = self.clock.fix(s) if s else None
+                s = self.clock.fix(s) if s else None
+                if s and self.loop == s.id:
+                    s = replace(s, repeat=True)
+                self.state = s
                 self.error = ""
                 if found:
                     if s.id != song:
@@ -151,17 +187,73 @@ class Watcher:
                         to, self._seek = self._seek, None
                         await found[0].try_change_playback_position_async(int(to * 1e7))
                     if self._todo:
-                        what, self._todo = self._todo, ""
-                        await {"prev": found[0].try_skip_previous_async, "next": found[0].try_skip_next_async,
-                               "toggle": found[0].try_toggle_play_pause_async}[what]()
+                        with self._lock:
+                            what = self._todo.pop(0) if self._todo else ""
+                        if not what:
+                            pass                             # 그 사이 멈춤
+                        elif what == "repeat":
+                            await self._repeat(found[0], s)
+                        elif "=" in what:
+                            await self._choose(found[0], s, *what.split("="))
+                        else:
+                            await {"prev": found[0].try_skip_previous_async, "next": found[0].try_skip_next_async,
+                                   "toggle": found[0].try_toggle_play_pause_async, "play": found[0].try_play_async,
+                                   "pause": found[0].try_pause_async}[what]()
+                    elif (wait := self.loop_wait(s)) is not None:
+                        await asyncio.sleep(wait)
+                        if not (stop.is_set() or self._todo or self._seek is not None):      # 그 사이 단추를 눌렀으면 그것 먼저
+                            self._looped = time.monotonic()
+                            if self.hold == s.id:
+                                self.hold = ""
+                                if await found[0].try_pause_async():
+                                    self.held = s.id
+                            elif self.loop == s.id:
+                                await found[0].try_change_playback_position_async(0)
                 else:
-                    self._todo = ""
+                    with self._lock:
+                        self._todo = []
             except OSError as e:                             # 앱이 막 꺼진 때 등: 다음 번에 다시
                 self.error, self.state = str(e), None
             for _ in range(5):                               # 단추를 누르면 바로
                 await asyncio.sleep(INTERVAL_S / 5)
                 if self._todo or self._seek is not None:
                     break
+
+    async def _repeat(self, session, s: State):
+        """한 곡 반복 켜기 ↔ 끄기: 앱이 반복을 알면 앱의 것 (끄면 전에 쓰던 방식으로), 모르면 이 곡만 우리가 처음으로 돌림."""
+        info, modes = session.get_playback_info(), repeat_modes()
+        if self.loop == s.id:
+            self.loop = ""
+        elif info.controls.is_repeat_enabled and modes is not None:
+            if s.repeat:
+                await session.try_change_auto_repeat_mode_async(self._was or modes.NONE)
+                self._was = None
+            else:
+                self._was = info.auto_repeat_mode
+                await session.try_change_auto_repeat_mode_async(modes.TRACK)
+        elif s.can_repeat:
+            self.loop = s.id
+
+    async def _choose(self, session, s: State, what: str, to: str):
+        """반복 · 셔플을 정한 값으로 (폰 리모컨). 앱이 모르면 한 곡 반복만 우리가."""
+        if what == "shuffle":
+            if s.can_shuffle:
+                await session.try_change_shuffle_active_async(to == "on")
+            return
+        modes = repeat_modes()
+        if s.can_repeat_all and modes is not None:
+            self.loop, self._was = "", None
+            await session.try_change_auto_repeat_mode_async({"off": modes.NONE, "all": modes.LIST, "one": modes.TRACK}[to])
+        else:
+            self.loop = s.id if to == "one" and s.can_repeat else ""
+
+    def loop_wait(self, s: State, now: float | None = None) -> float | None:
+        """우리가 반복하는 (또는 끝에서 멈출) 곡이 곧 끝나면: 그때까지 남은 초. 아직이면 None."""
+        now = time.monotonic() if now is None else now
+        if s.id not in (self.loop, self.hold) or not s.playing or s.duration < LOOP_MIN_S or now - self._looped < 2.0:      # 막 돌린 뒤엔 옛 위치가 올 수 있음
+            return None
+        left = (s.duration - s.position(now)) / s.rate - LOOP_END_S
+        return max(0.0, left) if left < INTERVAL_S * 2 else None
 
     @staticmethod
     async def _pick(mgr):
@@ -191,14 +283,20 @@ class Watcher:
         pos = tl.position.total_seconds()
         dur = max(0.0, (tl.end_time - tl.start_time).total_seconds())
         upd = tl.last_updated_time
+        moved = 0.0
         if playing and upd.year >= 2000:
             age = (datetime.now(timezone.utc) - upd).total_seconds()
             if 0 < age < 21600:
                 pos += age * (rate if rate > 0 else 1.0)
+                moved = time.monotonic() - age
+        modes = repeat_modes()
+        own = bool(c.is_repeat_enabled) and modes is not None
         return State(session.source_app_user_model_id, props.title.strip(), (props.artist or "").strip(), (props.album_title or "").strip(),
                      playing, min(pos, dur) if dur > 0 else pos, time.monotonic(), dur, rate if rate > 0 else 1.0,
                      bool(c.is_playback_position_enabled), bool(c.is_previous_enabled), bool(c.is_next_enabled),
-                     bool(c.is_play_pause_toggle_enabled or (c.is_pause_enabled if playing else c.is_play_enabled)))
+                     bool(c.is_play_pause_toggle_enabled or (c.is_pause_enabled if playing else c.is_play_enabled)),
+                     own or bool(c.is_playback_position_enabled and dur >= LOOP_MIN_S), own and info.auto_repeat_mode == modes.TRACK,
+                     own and info.auto_repeat_mode == modes.LIST, own, bool(info.is_shuffle_active), bool(c.is_shuffle_enabled), moved)
 
     @staticmethod
     async def _cover(props) -> bytes | None:

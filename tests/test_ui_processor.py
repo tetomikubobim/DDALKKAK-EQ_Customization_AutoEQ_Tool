@@ -18,7 +18,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox, QFileDialog  # noqa: E4
 
 app = QApplication.instance() or QApplication([])
 
-from app.core import chains, engine_ctl  # noqa: E402
+from app.core import chains, engine_ctl, ui_prefs  # noqa: E402
 from app.core.filters import Biquad  # noqa: E402
 from app.ui import processor_window as pw, settings_dialog as sdlg, tray as tray_mod  # noqa: E402
 from app.ui.block_editors import PeqEditor, BasicEditor, GeqEditor  # noqa: E402
@@ -81,6 +81,8 @@ FAKE = Fake()
 engine_ctl.available = lambda: True
 engine_ctl.list_devices = FAKE.list_devices
 engine_ctl.run_elevated = FAKE.run_elevated
+REAL_STAMP, STAMP = engine_ctl.device_stamp, [0]
+engine_ctl.device_stamp = lambda: STAMP[0]              # 이 PC 의 실제 장치가 바뀌는 것을 안 보게
 ENGINE_OLD = [False]
 engine_ctl.engine_outdated = lambda: ENGINE_OLD[0]      # 이 PC 의 실제 엔진과 비교하지 않게
 QMessageBox.question = staticmethod(lambda *a, **k: (LOG.append(("q", a[1:])), QMessageBox.StandardButton.Yes)[1])
@@ -116,7 +118,7 @@ def test_flow():
     assert "측정을 고르세요" in w.block_row_text(0)
 
     # ⋯ → 장치 추가 → CABLE: 엔진 설치 + 연결 (UAC 한 번) → 장치 줄이 생기고 체인이 엔진으로
-    assert w.chain_cb.count() == 3 and w.chain_cb.itemText(0).startswith("○"), "장치 하나 + 구분선 + '장치 추가'"
+    assert w.chain_cb.count() == 4 and w.chain_cb.itemText(0).startswith("○"), "장치 하나 + 구분선 + '장치 추가' · '장치 빼기'"
     assert w.chain_cb.itemData(2) == "add" and "장치 추가" in w.chain_cb.itemText(2)
     shown = []
     w.show_device_menu = lambda *_a: shown.append(1)
@@ -613,7 +615,7 @@ def test_flow():
     assert FAKE.calls[-1] == ["attach", DEV.id, "lfx-gfx"]
     w._fill_chains(select=1)
     w.remove_chain()
-    assert FAKE.calls[-1] == ["detach", DEV.id] and w.chain_cb.count() == 3
+    assert FAKE.calls[-1] == ["detach", DEV.id] and w.chain_cb.count() == 4
     sp.uninstall()
     assert FAKE.calls[-1] == ["uninstall"] and not w.info.installed
     warns = [x for x in LOG if x[0] == "warn"]
@@ -1106,7 +1108,7 @@ def test_pick_blocks_in_event_loop():
     ae = w.add_block("profile")
     N = chains.Block.new
     g = N("group", name="g")
-    g.children = [N(k) for k in ("peq", "basic", "geq", "text", "vital", "crossfeed", "reverb", "loudness")]
+    g.children = [N(k) for k in ("peq", "basic", "geq", "text", *chains.DSP_KINDS)]
     w._chain().blocks += [N(k) for k in chains.KIND_NAMES if k not in ("group", "profile", *chains.DSP_KINDS)] + [g]
     w._fill_blocks(select=0)
     errs, seen, rnd, n = [], set(), random.Random(3), [0]
@@ -1308,6 +1310,17 @@ def test_graph_points():
     assert b.params["filters"][0]["q"] == 1.25
     w.points.on_add_at(400, -2.04 + sh(400))
     assert b.params["filters"][2]["fc"] == 400.0 and b.params["filters"][2]["gain"] == -2.0 and len(w.ed_peq.row_w) == 3
+    # 좌우 EQ 가 다르면 고른 블록 선을 따로: EQ 왼쪽 · 오른쪽과 다른 색, 점도 그 색
+    from app.ui import theme
+    b.params["filters"][0]["ch"] = "L"
+    w.update_graph()
+    cv = w.plot._curves
+    pen = lambda k: cv[k].opts["pen"].color().name().upper()
+    assert w.points.rest is None and pen("edit") == theme.PICK and len({pen("edit"), pen("eq_l"), pen("eq_r")}) == 3
+    assert cv["pts"].opts["symbolBrush"].color().name().upper() == theme.PICK
+    b.params["filters"][0]["ch"] = ""
+    w.update_graph()
+    assert "edit" not in cv and cv["pts"].opts["symbolBrush"].color().name().upper() == theme.BLUE
     # 실제 마우스로 끌기
     w.resize(1400, 860)
     w.show()
@@ -1430,7 +1443,7 @@ def test_loudness_block_and_dither():
         d.checks["reverb"].click()
         assert [x.kind for x in w._chain().blocks] == ["reverb", "loudness"] and "크로스피드가 꺼져" in d.reverb.warn_lb.text()
         d.checks["crossfeed"].click()
-        assert [x.kind for x in w._chain().blocks] == [k for k in chains.DSP_KINDS if k != "vital"] and not d.reverb.warn_lb.text()
+        assert [x.kind for x in w._chain().blocks] == [k for k in chains.DSP_KINDS if k not in ("level", "vital", "deesser")] and not d.reverb.warn_lb.text()
         assert w.block_list.count() == 0 and w._chain_title(w._chain()).endswith("DSP 3")
         pq = w.add_block("peq")
         assert w._chain().blocks[0] is pq and w.block_list.count() == 1 and w._move_target(pq, 1) is None
@@ -1609,7 +1622,7 @@ def test_hotkey_dispatch():
     t._on_hotkey(0x1234)
     assert calls == ["e", "p"]
     failed = t.hotkeys.register()
-    assert len(t.hotkeys.registered) + len(failed) == 3
+    assert len(t.hotkeys.registered) + len(failed) == 3, "모드가 없으면 숫자 키는 안 잡음"
     t.hotkeys.unregister()
     assert not t.hotkeys.registered
     t.shutdown()
@@ -1890,8 +1903,20 @@ def test_lyrics_page():
         # 이전 · 재생/정지 · 다음: 앱이 막은 것은 흐리게
         assert [p.keys[k].isEnabled() for k in ("prev", "toggle", "next")] == [False, True, True] and not p.keys["toggle"].playing
         p.keys["next"].click()
-        assert p.watcher._todo == "next"
+        assert p.watcher._todo[-1:] == ["next"]
+        # 한 곡 반복: 되는 앱만 눌리고, 켜지면 표시. 우리가 돌리는 곡이 있으면 다른 탭에서도 계속 봄
+        rp = p.keys["repeat"]
+        assert not rp.isEnabled() and not rp.on
+        p._show_keys(np_.replace(p.watcher.state, can_repeat=True, repeat=True))
+        assert rp.isEnabled() and rp.on and "켜짐" in rp.toolTip()
+        rp.click()
+        assert p.watcher._todo[-1:] == ["repeat"]
         p.bar.grab()
+        p.watcher.loop = p.watcher.state.id
+        w.tabs.setCurrentIndex(0)
+        assert p.watcher.running
+        p.watcher.loop = ""
+        w.tabs.setCurrentIndex(w._lyrics_tab)
         # 자동 싱크: 다른 가사와 비교는 곡마다 한 번, 보컬(스템)이 있으면 그것이 우선, 직접 맞춘 곡은 손 뗌
         from app.core import lyrics_sync as ls_
         assert not hasattr(p, "act_sync") and not p.act_vocal.isChecked() and "스템 필요" in p.act_vocal.text(), "보컬은 기본 끔"
@@ -2131,14 +2156,31 @@ def test_lyrics_page():
         assert m.isVisible() and p.btn_mini.isChecked() and [r.text for r in m.view.rows] == [r.text for r in v.rows] and m.view.pal is v.pal
         assert m.view.isVisible() and not m.stage.isVisible() and m.keys["next"].isEnabled()
         m.keys["next"].click()
-        assert p.watcher._todo == "next"
+        assert p.watcher._todo[-1:] == ["next"]
         m.bg.setValue(0)
         m.grab()
         m.bg.setValue(70)
+        # 작은 창 재생바: 큰 재생바와 같은 시각, 옮기면 같은 곳으로
+        p.poll()
+        ms = m.seek_bar
+        assert ms is not p.seek_bar and ms.duration == p.seek_bar.duration > 0 and abs(ms.pos - p.seek_bar.pos) < 0.5
+        p.watcher._seek = None
+        ms.seek.emit(20.0)
+        assert abs(p.watcher._seek - 20) < 0.01
+        ms.grab()
+        # 배경: 단추를 누르면 세로 슬라이더 팝업, 막 닫힌 팝업은 같은 누름으로 다시 안 열림
+        m.btn_bg.click()
+        assert m.bg_pop.isVisible() and m.bg_pop.label.text() == "70%"
+        m.bg_pop.hide()
+        m.btn_bg.click()
+        assert not m.bg_pop.isVisible()
+        m.bg_pop.closed_at = 0.0
+        m.btn_bg.click()
+        assert m.bg_pop.isVisible()
         w.hide()
         assert p.watcher.running and p._poll.isActive() and not w._meter_timer.isActive()
         m.chk_art.setChecked(True)
-        assert m.stage.isVisible() and not m.view.isVisible() and not m.bg.isEnabled() and w._meter_timer.isActive() and not p.chk_art.isChecked()
+        assert m.stage.isVisible() and not m.view.isVisible() and not m.btn_bg.isEnabled() and not m.bg_pop.isVisible() and w._meter_timer.isActive() and not p.chk_art.isChecked()
         p.set_theme("neon")
         assert m.stage.look.name == "neon" == p.stage.look.name
         p.chk_art.setChecked(False)
@@ -2157,6 +2199,9 @@ def test_lyrics_page():
         assert lmini.place([100, 100, 500, 200], sc) == QRect(100, 100, 500, 200)
         for bad in (None, [5000, 100, 500, 200], ["x"], [0, 0, 0, 0]):
             assert sc[0].contains(lmini.place(bad, sc)), bad
+        from PySide6.QtCore import QSize
+        assert lmini.pop_place(QRect(100, 500, 40, 24), QSize(50, 150), sc[0]) == QPoint(94, 346)
+        assert lmini.pop_place(QRect(0, 10, 40, 24), QSize(50, 150), sc[0]) == QPoint(0, 37), "위에 자리가 없으면 아래로"
         # 못 찾은 곡 · 곡이 없어짐
         FakeFinder.found = False
         state(0, "다른 곡")
@@ -2191,8 +2236,34 @@ def test_vital_dsp():
     w.show()
     w.show_dsp()
     d = w.dsp
-    assert list(d.cards)[0] == "vital" and not d.btn_ab.isEnabled()
-    d.checks["vital"].click()
+    assert list(d.cards)[:2] == ["level", "vital"] and not d.btn_ab.isEnabled() and "vital" not in d.checks
+    sw = d.vital.switches
+    assert list(d.vital.knobs) == ["drive", "bass", "bass_comp", "mid_hi", "process", "lc_freq", "lc_gain", "expander"], "원본 차례"
+    assert [sw[k].text() for k in vital.SWITCHES] == ["Drive", "Bass", "Mid-Hi Tune", "LC-EQ", "Stereo Expander"]
+    assert not any(x.toolTip() for x in sw.values())
+    assert not any(x.isChecked() for x in sw.values()) and not any(k.dial.isEnabled() for k in d.vital.knobs.values())
+    sw["bass_on"].click()                                   # 누른 것만 켜짐
+    b = chains.dsp_block(w._chain(), "vital")
+    on = lambda: [k for k in vital.SWITCHES if b.params[k]]  # noqa: E731
+    assert b.enabled and on() == ["bass_on"] and d.vital.knobs["bass_comp"].dial.isEnabled() and not d.vital.knobs["lc_gain"].dial.isEnabled()
+    assert d.vital.knobs["process"].dial.isEnabled() and not d.warns["vital"].text(), "Bass 는 0 이어도 걸림"
+    assert b.params["bass"] == -30 and d.vital.knobs["bass"].dial.mark == -30 and d.vital.knobs["bass"].value_lb.text() == "Soft 30"
+    d.vital.knobs["process"].dial.setValue(0)
+    d.vital.on_change("")
+    assert "노브가 0" in d.warns["vital"].text()
+    d.vital.knobs["process"].dial.setValue(50)
+    sw["bass_on"].click()
+    assert not b.enabled and not d.warns["vital"].text() and not d.vital.knobs["process"].dial.isEnabled(), "다 끄면 Vital DSP 가 꺼짐"
+    sw["lc_on"].click()
+    assert b.enabled and on() == ["lc_on"] and not d.vital.knobs["process"].dial.isEnabled()
+    for k in ("bass_on", "mid_hi_on", "expander_on", "harmonics_on"):
+        sw[k].click()
+    assert on() == list(vital.SWITCHES)
+    d.vital.knobs["bass"].dial.setValue(25)
+    sw["bass_on"].click()
+    assert b.params["bass"] == 25 and vital.live(b.params)["bass"] == 0 and d.vital.knobs["bass"].dial.value() == 25, "꺼도 값은 남음"
+    sw["bass_on"].click()
+    d.vital.knobs["bass"].dial.setValue(0)
     b = chains.dsp_block(w._chain(), "vital")
     assert b.enabled and w._chain().blocks[-1] is b and d.btn_ab.isEnabled() and d.vital.isEnabled()
     d.vital.knobs["bass"].dial.setValue(40)
@@ -2222,24 +2293,30 @@ def test_vital_dsp():
     assert r.value() == 51
     # Mid-Hi Tune 따로 끄기
     d.vital.knobs["bass"].dial.setValue(0)
-    d.vital.chk_mid.click()
-    assert b.params["mid_hi_on"] == 0 and not d.vital.knobs["mid_hi"].dial.isEnabled() and "하는 일이 없" in d.warns["vital"].text()
-    d.vital.chk_mid.click()
+    for k in ("lc_gain", "expander", "drive"):
+        d.vital.knobs[k].dial.setValue(0)
+    sw["mid_hi_on"].click()
+    assert b.params["mid_hi_on"] == 0 and not d.vital.knobs["mid_hi"].dial.isEnabled() and not d.warns["vital"].text()
+    sw["bass_on"].click()
+    assert "Process(Mid-Hi" in d.warns["vital"].text() or "노브가 0" in d.warns["vital"].text()
+    sw["bass_on"].click()
+    sw["mid_hi_on"].click()
     assert b.params["mid_hi_on"] == 1 and d.vital.knobs["mid_hi"].dial.isEnabled() and not d.warns["vital"].text()
     d.vital.knobs["process"].dial.setValue(0)
-    d.vital.knobs["harmonics"].dial.setValue(30)
+    d.vital.knobs["drive"].dial.setValue(30)
     d.vital.on_change("")
-    assert "배음" in d.warns["vital"].text() and not d.warns["vital"].isHidden()
+    assert "Drive" in d.warns["vital"].text() and not d.warns["vital"].isHidden()
     d.vital.knobs["process"].dial.setValue(60)
     d.vital.knobs["expander"].dial.setValue(30)
     d.checks["crossfeed"].click()
     assert "반대로" in d.warns["vital"].text()
     d.btn_reset.click()
-    assert vital.clean(b.params) == vital.clean({}) and d.vital.knobs["bass"].dial.value() == 0 and b.params["mid_hi"] == 2000 and b.enabled
+    assert vital.clean(b.params) == vital.clean({}) and d.vital.knobs["bass"].dial.value() == -30 and b.params["mid_hi"] == 2000 and b.enabled
     # 노브를 돌리고 적용될 때 글이 바뀌어도 그래프 · 노브 자리가 그대로
     w.apply_lb.setText("")
     d._timer.stop()
     app.processEvents()
+    app.processEvents()                                     # (앞에서 숨긴 글의 자리는 두 번째에야 다 잡힘)
     size = (d.plot.height(), d.cards["vital"].geometry())
     for text, exp in (("보냈어요 (12:00:00)", 30), ("스피커: 적용됨\n헤드폰: 적용됨\n모니터: 적용됨", 0), ("", 30)):
         w.apply_lb.setText(text)
@@ -2260,6 +2337,21 @@ def test_vital_dsp():
     w.engine_outdated = lambda: True
     d.refresh()
     assert "엔진 업데이트" in d.warns["vital"].text()
+    keep = pw.engine_ctl.build_update_commands
+    pw.engine_ctl.build_update_commands = lambda: []
+    try:
+        calls.clear()
+        w.run_setup = lambda *a: True
+        from app.core import auto_mode
+        real = auto_mode.running
+        auto_mode.running = lambda: {"wallpaper64.exe"}
+        try:
+            assert w.update_engine(ask=False) and calls == [False], "엔진을 바꾸면 설정을 새 눈금으로 다시 보냄"
+        finally:
+            auto_mode.running = real
+        assert "월페이퍼 엔진을 껐다" in w._toast_lb.text()
+    finally:
+        pw.engine_ctl.build_update_commands = keep
     w.hide()
 
 
@@ -2320,7 +2412,7 @@ def test_wallpaper_page():
     try:
         w = pw.ProcessorWindow()
         p = w.wall_page
-        assert w.tabs.tabText(w._wall_tab) == "월페이퍼" and [w.tabs.tabText(i) for i in range(5)] == ["보정", "DSP", "스템EQ", "가사", "월페이퍼"]
+        assert w.tabs.tabText(w._wall_tab) == "월페이퍼" and [w.tabs.tabText(i) for i in range(6)] == ["보정", "모드", "DSP", "스템EQ", "가사", "월페이퍼"]
         assert not w.backdrop.active and w._glass is None, "처음엔 꺼짐"
 
         def load():
@@ -2785,11 +2877,17 @@ def test_guide_backup_and_device_preamp():
     w.input_level = lambda: 0.5
     g._listen()
     assert "거쳐" in g.sound_lb.text()
+    g.btn_eq.click()                                                # EQ ↔ 원음: 끄는 게 아니라 크기를 맞춘 비교
+    assert w.setup.enabled and w.setup.raw_ab and g.btn_eq.text().startswith("원음") and "Fc 1000" not in chains_txt()
     g.btn_eq.click()
-    assert not w.setup.enabled and "꺼짐" in g.btn_eq.text()
+    assert not w.setup.raw_ab and "켜짐" in g.btn_eq.text() and "Fc 1000" in chains_txt()
+    w.chk_on.setChecked(False)
+    g.refresh()
+    g.btn_eq.click()
+    assert w.setup.enabled and not w.setup.raw_ab, "꺼져 있으면 켜기부터"
     g.btn_eq.click()
     g.btn_next.click()
-    assert g.isHidden() and not g._timer.isActive() and w.setup.enabled
+    assert g.isHidden() and not g._timer.isActive() and w.setup.enabled and not w.setup.raw_ab, "안내를 닫으면 비교도 끝"
     ui_prefs.put("guide_seen", False)
     assert not w.maybe_guide(), "엔진과 블록이 있으면 안 뜸"
     assert first_guide.MORE and not sdlg.EnginePanel(w).btn_guide.isHidden()
@@ -2831,6 +2929,1332 @@ def test_guide_backup_and_device_preamp():
     w.tray.shutdown()
     FAKE.attached.clear()
     FAKE.installed = False
+
+
+def _fresh(blocks=(), dev_blocks=None):
+    """SMSL 을 연결한 새 창. blocks = '모든 장치', dev_blocks = SMSL."""
+    import shutil
+    shutil.rmtree(CFG.parent, ignore_errors=True)
+    FAKE.installed, FAKE.asio = True, []
+    FAKE.attached.clear()
+    FAKE.attached.add(SMSL.id)
+    CFG.parent.mkdir(parents=True, exist_ok=True)
+    w = pw.ProcessorWindow()
+    for _ in range(300):                                            # 처음 저장(스레드)이 끝나길 기다림
+        if not w._busy:
+            break
+        app.processEvents()
+        time.sleep(0.01)
+    _sync(w)
+    w._meter_reader.read = lambda _g: None                          # 이 PC 에서 실제로 나는 소리를 안 보게
+    w.setup = chains.Setup(chains=[chains.Chain(blocks=list(blocks)), chains.Chain(SMSL.id, SMSL.label, True, list(dev_blocks or []))])
+    w._fill_chains(select=1 if dev_blocks else 0)
+    w.show()
+    w.apply(quiet=True)
+    return w
+
+
+def _gone(w):
+    w.hide()
+    w.tray.shutdown()
+    FAKE.attached.clear()
+    FAKE.installed = False
+
+
+def test_hotkey_switches_listening_device():
+    """Ctrl+Alt+P · 트레이: 목록의 첫 블록이 아니라 지금 듣는 장치에서 켜져 있는 프로필을 바꿈. 바뀐 게 없으면 그렇게 알림."""
+    from app.core.profile import profile_path
+    keep = pw.list_profiles, pw.named_profile_text
+    prof = lambda n, on=True: chains.Block.new("profile", profile=n, ae={}) if on else _off(chains.Block.new("profile", profile=n, ae={}))   # noqa: E731
+
+    def _off(b):
+        b.enabled = False
+        return b
+    names = ["a", "b", "c"]
+    pw.list_profiles = lambda: [profile_path(n) for n in names]
+    pw.named_profile_text = lambda n: f"Preamp: -1 dB\n# {n}\n"
+    w = _fresh([], [prof("c", False), prof("b")])
+    FAKE.attached.add(DEV.id)
+    w.reload_devices()
+    w.setup.chains.insert(1, chains.Chain(DEV.id, DEV.label, True, [prof("a")]))
+    dev, smsl = w.setup.chain_for(DEV.id), w.setup.chain_for(SMSL.id)
+    w._fill_chains(select=1)                                        # 화면에서는 CABLE 을 골라 뒀어도
+    said = []
+    w.tray.notify = said.append
+    w.tray.cycle_profile()                                          # 소리가 안 나면 Windows 기본 장치(SMSL) 의, 켜진 블록
+    assert [b.params["profile"] for b in smsl.blocks] == ["c", "c"] and not smsl.blocks[0].enabled and dev.blocks[0].params["profile"] == "a"
+    assert said[-1] == "프로필: c" and w.current_profile() == "c"
+    loud = engine_ctl.MeterLevels(2, 48000, [0.2, 0.2], [0.2, 0.2], 0, 5)
+    w._meter_reader.read = lambda g: loud if g == DEV.id else None   # CABLE 에서 소리가 나면 그것
+    assert w.current_profile() == "a"
+    w.tray.cycle_profile()
+    assert dev.blocks[0].params["profile"] == "b" and smsl.blocks[1].params["profile"] == "c"
+    names[:] = ["b"]
+    n = len(w._history)
+    w.tray.cycle_profile()
+    assert "바꿀" in said[-1] and dev.blocks[0].params["profile"] == "b" and len(w._history) == n, said
+    dev.blocks.clear()
+    w.tray.cycle_profile()
+    assert "없어요" in said[-1] and smsl.blocks[1].params["profile"] == "c", "다른 장치 것을 대신 바꾸지 않음"
+    pw.list_profiles, pw.named_profile_text = keep
+    _gone(w)
+
+
+def test_device_change_notice():
+    """켜 둔 동안 장치가 바뀌면 창 안의 한 줄로만 알림 (창 · 트레이 알림 없음). 되돌리기 · 고르던 블록은 그대로."""
+    from app.core import ui_prefs
+    ui_prefs.put("device_notice_off", [])
+    keep = SMSL.default, DEV.default, FAKE.list_devices
+    w = _fresh([chains.Block.new("basic"), chains.Block.new("geq")])
+    said = []
+    w.tray.notify = w.tray.icon.showMessage = lambda *a: said.append(a)
+    w.block_list.setCurrentRow(1)
+    q, n = len(LOG), len(w._history)
+    assert w.notice.isHidden()
+
+    def change():
+        STAMP[0] += 1
+        w._check_devices()
+    # 기본 장치를 연결 안 한 것으로 바꿈
+    SMSL.default, DEV.default = False, True
+    w._check_devices()
+    assert w.notice.isHidden(), "표시가 그대로면 목록을 다시 안 읽음"
+    change()
+    assert w.notice.isVisible() and "CABLE" in w.notice_lb.toolTip() + w.notice_lb.text() and w.btn_notice.text() == "연결하기"
+    assert w._device(DEV.id).default and not w._device(SMSL.id).default, "단축키가 보는 기본 장치도 새것"
+    assert len(LOG) == q and not said, "끼어드는 알림 없음"
+    assert len(w._history) == n and w.block_list.currentRow() == 1
+    # ✕ → 이 장치는 다시 안 알림
+    w.btn_notice_off.click()
+    change()
+    assert w.notice.isHidden()
+    # Windows 가 SMSL 연결을 풂 (원래 상태 기록은 남아 있음)
+    real = FAKE.list_devices
+
+    def dropped():
+        devs, info = real()
+        for d in devs:
+            if d.id == SMSL.id and not d.attached:
+                d.backup, d.slots = True, {}
+        return devs, info
+    engine_ctl.list_devices = dropped
+    FAKE.attached.clear()
+    change()
+    assert w.notice.isVisible() and "풀려서" in w._find_notice()[2] and w.btn_notice.text() == "다시 연결"
+    w.set_viewing(True)
+    assert w.notice.isHidden(), "월페이퍼만 볼 때는 숨김"
+    w.set_viewing(False)
+    assert w.notice.isVisible()
+    w.btn_notice.click()
+    assert SMSL.id in FAKE.attached and FAKE.calls[-1][-3:-1] == ["attach", SMSL.id] and w.notice.isHidden()
+    # 직접 연결 해제한 것은 안 알림 (기록이 지워짐)
+    engine_ctl.list_devices = real
+    SMSL.default, DEV.default = True, False
+    w.disconnect_device(w._device(SMSL.id))
+    assert w.notice.isHidden()
+    # 다시 연결하면 '다시 알리지 않기'도 풀림
+    FAKE.attached.add(DEV.id)
+    change()
+    assert ui_prefs.get("device_notice_off") == []
+    SMSL.default, DEV.default = keep[:2]
+    stamp = REAL_STAMP()
+    assert sys.platform != "win32" or stamp and stamp == REAL_STAMP(), "가만히 있으면 안 바뀜"
+    _gone(w)
+
+
+def test_small_window_and_legend():
+    """창이 배율 150% 의 FHD(1280×720)에 들어감 · 범례는 그래프 밖 위쪽 줄 (좁으면 다음 줄, 누르면 곡선 숨기기)."""
+    from PySide6.QtTest import QTest
+    from app.core.fr import GRID
+    w = _fresh([chains.Block.new("peq", filters=[chains.new_filter(fc=1000, gain=6)])])
+    m = w.minimumSizeHint()
+    assert m.width() <= 1264 and m.height() <= 640, m
+    w.resize(1264, 640)
+    for i in range(w.tabs.count()):
+        w.tabs.setCurrentIndex(i)
+        app.processEvents()
+        assert (w.width(), w.height()) == (1264, 640), w.tabs.tabText(i)
+    w.tabs.setCurrentIndex(0)
+    w.quick.set_open(True, save=False)
+    w.update_graph()
+    app.processEvents()
+    p = w.plot
+    y = GRID * 0.0
+    for k in ("a", "b", "c"):
+        p.set_curve(k, y, "#000000", name=f"아주 긴 이름의 곡선 하나 {k}")
+    p.set_band("band", (y + 3, y - 3), name="띠")
+    app.processEvents()
+    top = lambda: p.mapFromScene(p.plotItem.vb.sceneBoundingRect()).boundingRect().top()      # noqa: E731
+    assert p.legend.height() > 0 and top() >= p.legend.height() - 2, "곡선 자리와 안 겹침"
+    one = p.legend.height()
+    p.resize(320, p.height())
+    app.processEvents()
+    assert p.legend.height() > one and top() >= p.legend.height() - 2 and max(r.right() for r in p.legend.rects.values()) <= 320, "좁으면 다음 줄로"
+    QTest.mouseClick(p.legend, Qt.MouseButton.LeftButton, pos=p.legend.rects["b"].center())
+    assert not p._curves["b"].isVisible() and p._curves["a"].isVisible()
+    QTest.mouseClick(p.legend, Qt.MouseButton.LeftButton, pos=p.legend.rects["b"].center())
+    assert p._curves["b"].isVisible()
+    p.set_band("band", None)
+    p.set_curve("a", y, "#000000", name="바뀐 이름")
+    for k in ("b", "c"):
+        p.set_curve(k, None, "")
+    assert "band" not in p.legend.items and p.legend.items["a"][0] == "바뀐 이름" and "b" not in p.legend.rects
+    p.grab()                                                        # 그려도 오류 없음
+    for k in list(p.legend.items):
+        p.set_curve(k, None, "")
+    assert p.legend.height() <= 1 and not p.legend.rects
+    _gone(w)
+
+
+def test_knob_and_long_names():
+    """노브: 호는 0 (없으면 맨 왼쪽)부터 지금 값까지 채움 · 꺼지면 회색 · 긴 장치 이름은 '…'."""
+    from PySide6.QtGui import QColor
+    from app.ui.block_editors import Knob
+    from app.ui.common import ElideCombo
+
+    def rose(d, deg):
+        """호 위의 이 각도가 로즈색인지."""
+        import math
+        im, s = d.grab().toImage(), d.width()
+        r, t, k = s / 2 - s * 0.06 / 2 - 1, math.radians(deg), im.width() / s
+        c = QColor(im.pixel(int((s / 2 + r * math.cos(t)) * k), int((s / 2 - r * math.sin(t)) * k)))
+        return c.red() - c.green() > 60
+    k = Knob("x", 0, 100)
+    k.show()
+    k.dial.setValue(50)
+    assert rose(k.dial, 180) and not rose(k.dial, 0), "0 ~ 50% 만 채움"
+    k.dial.setEnabled(False)
+    assert not rose(k.dial, 180)
+    k = Knob("x", -50, 50)
+    k.show()
+    assert not rose(k.dial, 45) and not rose(k.dial, 135)
+    k.dial.setValue(40)
+    assert rose(k.dial, 45) and not rose(k.dial, 135), "0 에서 + 쪽으로만"
+    k.dial.setValue(-40)
+    assert rose(k.dial, 135) and not rose(k.dial, 45)
+    cb = ElideCombo()
+    cb.addItem("아주 긴 장치 이름 (USB DAC 스피커) · 블록 12")
+    cb.setFixedWidth(120)
+    cb.show()
+    assert not cb.grab().isNull() and cb.currentText().endswith("블록 12"), "보이는 글자만 줄이고 이름은 그대로"
+
+
+def test_stem_songs():
+    """곡별 스템EQ: 기억 → 다른 곡에서는 원래 값 → 다시 나오면 그 값, 소리가 늦는 만큼 기다림, 되돌리기, 지우기."""
+    from app.core import now_playing as np_, stems
+    keep = stems.stem_exe, stems.model_ready
+    stems.stem_exe, stems.model_ready = lambda: Path("x"), lambda six=False: True
+    try:
+        w = _fresh([], [chains.Block.new("peq")])
+        page, row, c = w.stems, w.stems.songs, w.setup.chain_for(SMSL.id)
+        page._timer.stop()
+        page.helper.update = lambda *a, **k: None
+        page.helper.stop = lambda: None
+        page.delay_s = lambda: 1.0
+        w._watch.stop()
+        w.engine_outdated = lambda: False
+        wt = w.lyrics.watcher
+        wt.start, wt.stop = lambda: None, lambda *a: None
+        w.tabs.setCurrentIndex(w._stems_tab)
+        page.tick()
+        assert not row._timer.isActive() and not row.btn_keep.isEnabled(), "안 나누면 곡을 안 봄"
+        page.toggle(True)
+        assert c.stems["on"] and row._timer.isActive() and w.lyrics._keep
+        row._timer.stop()
+        row._timer.start = lambda: None
+        t = [1000.0]
+
+        def play(title, pos=0.0, wait=0.0):
+            wt.state = np_.State("a", title, "가수", "", True, pos, t[0], 200.0) if title else None
+            row.poll(t[0])
+            t[0] += wait
+            row.poll(t[0])
+            page.tick()
+        gain = lambda: c.stems["vocals"]["gain"]              # noqa: E731
+        play("하나", 40, 0.3)
+        assert row.cur == "하나\x1f가수" and "하나 — 가수" in row.song_lb._full and row.btn_keep.isEnabled()
+        page.edit("vocals", "gain", 3.0)
+        row.btn_keep.click()
+        w.apply(quiet=True)
+        assert gain() == 3 and c.song == row.cur and "✓" in row.btn_keep.text() and row.btn_list.text() == "목록 1"
+        assert "Preamp: 3.00 dB" in (CFG.parent / "chains.txt").read_text("utf-8")
+        n = len(w._history)
+        # 다음 곡: 앞 곡 소리가 나오는 동안은 그대로, 지연이 지나면 원래 값 (곡에서 바꾼 것은 그 곡에만)
+        play("둘", 0, 0.5)
+        assert gain() == 3
+        t[0] += 0.5
+        row.poll(t[0])
+        assert gain() == 0 and c.song == "" and "Preamp: 3.00 dB" not in (CFG.parent / "chains.txt").read_text("utf-8")
+        assert page.cards["vocals"].knob.dial.value() == 0 and not row.btn_keep.isChecked() and len(w._history) == n
+        page.edit("bass", "gain", -2.0)                       # 기억 안 한 곡에서 바꾼 것 = 원래 값
+        # 앞 곡의 위치가 남아 있으면 조금 기다림
+        play("하나", 150, 0.3)
+        assert gain() == 0
+        play("하나", 0.2, 1.2)
+        assert gain() == 3 and c.stems["bass"]["gain"] == 0
+        page.edit("vocals", "gain", 5.0)                      # 고치면 이 곡에 바로
+        w.apply(quiet=True)
+        page.tick()
+        assert row.store.songs[row.cur]["stems"]["vocals"]["gain"] == 5
+        w.undo()
+        c = w.setup.chain_for(SMSL.id)
+        page.tick()
+        assert gain() == 3 and row.store.songs[row.cur]["stems"]["vocals"]["gain"] == 3
+        # 재생이 끝남 → 잠깐은 그대로, 그 뒤 원래 값
+        play("", 0, 1.0)
+        assert gain() == 3
+        play("", 0, 3.0)
+        assert gain() == 0 and c.stems["bass"]["gain"] == -2 and row.cur == ""
+        # 끄면 원래 값, 켜면 다시 그 곡의 값
+        play("하나", 50, 0.3)
+        assert gain() == 3
+        page.toggle(False)
+        page.tick()
+        assert gain() == 0 and c.song == "" and not c.stems["on"]
+        page.toggle(True)
+        play("하나", 60, 0.3)
+        assert gain() == 3
+        row.btn_keep.click()                                  # 지우기
+        assert gain() == 0 and c.stems["bass"]["gain"] == -2 and not row.store.songs and row.btn_list.isHidden()
+        _gone(w)
+    finally:
+        stems.stem_exe, stems.model_ready = keep
+
+
+def test_dsp_level_and_deesser():
+    """DSP 탭: 곡 음량 맞춤(엔진이 잰 칸 → 곡마다 → 엔진에 보낼 크기) · 디에서(값)."""
+    from app.core import now_playing as np_
+    w = _fresh([], [chains.Block.new("peq")])
+    w.engine_outdated = lambda: False
+    w.stems._timer.stop()
+    d, lv, wt, c = w.dsp, w.level, w.lyrics.watcher, w._chain()
+    wt.start, wt.stop = lambda: None, lambda *a: None
+    lv._timer.start = lambda *a: None
+    txt = lambda: (CFG.parent / "chains.txt").read_text("utf-8")   # noqa: E731
+    try:
+        w.tabs.setCurrentIndex(w._dsp_tab)
+        w.stems.tick()
+        assert lv.match is None and "level" not in w.lyrics._keep and not d.target_cb.isEnabled()
+        d.checks["level"].click()
+        w.apply(quiet=True)
+        w.stems.tick()
+        assert "LevelMatch: On" in txt() and "level" in w.lyrics._keep and lv.targets() == {SMSL.id: -14.0} and d.level_lb.text()
+        lv._timer.isActive = lambda: True
+        seq, sent = [0], []
+        ms = [10 ** ((-8 + 0.691) / 10)] * 64
+
+        def level(guid):
+            seq[0] += 5
+            return seq[0], -4.0, ms, [0.9] * 64
+        lv.reader.level, lv.writer.write = level, lambda *a: sent.append(a)
+        now = time.monotonic()
+        for i in range(80):
+            wt.state = np_.State("a", "노래", "가수", "", True, i / 2, now + i / 2, 60.0)
+            lv.tick(now + i / 2)
+        assert sent[0][0] == SMSL.id and sent[-1][1] == 0 and sent[-1][3] == -8.0, "처음 듣는 곡: 엔진이 큰 소리만 막음"
+        lv.heard = time.monotonic()
+        assert lv.status(-14.0) == "큰 곡이라 4.0 dB 줄였어요"
+        assert w.stems.delay_s() == 0.1 and not w.stems.splitting(), "가사도 0.1초 늦게"
+        d.target_cb.setCurrentIndex(2)
+        d.target_cb.activated.emit(2)
+        assert lv.targets() == {SMSL.id: -18.0} and chains.dsp_block(c, "level").params["target"] == -18
+        w.undo()
+        assert not lv.match.store.songs
+        d.checks["level"].click()
+        del lv._timer.isActive
+        lv.match.finish()
+        assert len(lv.match.store.songs) == 1
+        wt.state = np_.State("a", "노래", "가수", "", True, 0.5, now + 50, 60.0)     # 다시 틂
+        lv.match._pos = 40.0
+        lv.match.feed(wt.state, [], now + 50)
+        assert abs(lv.match.gain(-14) + 6) < 0.1
+        lv._timer.isActive, lv.heard, known = (lambda: True), time.monotonic(), lv.match.known
+        for k, say in ((known, "큰 곡이라 6.0 dB 줄였어요"), ([-17.0, -5.0, 60.0, True, -9.0], "작은 곡이라 3.0 dB 키웠어요"), ([-17.0, -0.5, 60.0, True, -9.0], "키우면 깨져서"),
+                       ([-17.0, -5.0, 60.0, False, -9.0], "끝까지 들으면"), ([-14.2, -5.0, 60.0, True, -9.0], "알맞은 크기예요")):
+            lv.match.known = k
+            assert say in lv.status(-14.0), (k, lv.status(-14.0))
+        lv.match.known = known
+        del lv._timer.isActive
+        w.stems.tick()
+        assert "level" not in w.lyrics._keep
+        # 디에서
+        c = w._chain()
+        d.checks["deesser"].click()
+        d.deesser.amount.dial.setValue(70)
+        d.deesser.freq.dial.setValue(62)
+        w.apply(quiet=True)
+        assert "DeEsser: Amount 70 Freq 6200" in txt() and not d.warns["deesser"].text()
+        w.engine_outdated = lambda: True
+        d.refresh()
+        assert "엔진 업데이트" in d.warns["deesser"].text()
+    finally:
+        _gone(w)
+
+
+def test_remove_device():
+    """장치 빼기: 목록 맨 밑칸 → 뺄 장치. 뽑아 둔 장치도 엔진까지 풀어야 다시 꽂을 때 안 되살아남."""
+    keep = FAKE.installed, set(FAKE.attached), engine_ctl.list_devices, engine_ctl.endpoint_name
+    FAKE.installed, FAKE.attached = True, {DEV.id, SMSL.id}
+    gone = set()
+
+    def listed():
+        devs, info = FAKE.list_devices()
+        return [d for d in devs if d.id not in gone], info
+    engine_ctl.list_devices, engine_ctl.endpoint_name = listed, lambda guid: ("VB-Audio Virtual Cable", "CABLE In 16ch") if guid == DEV.id else None
+    back = CFG.parent.parent / "backup"
+    back.mkdir(parents=True, exist_ok=True)
+    f = back / f"{DEV.id.strip('{}')}.txt"
+    f.write_text("x", "utf-8")
+    (back / "00000000-0000-0000-0000-000000000000.txt").write_text("x", "utf-8")      # Windows 가 잊은 장치
+    w = _fresh([], [chains.Block.new("peq", filters=[chains.new_filter(fc=100, gain=3)])])
+    try:
+        FAKE.attached.add(DEV.id)
+        w.refresh()
+        w.setup.chain_for(DEV.id).blocks.append(chains.Block.new("peq", filters=[chains.new_filter(fc=200, gain=1)]))
+        w._fill_chains(select=w._chain_index(SMSL.id))
+        w.apply(quiet=True)
+        names = lambda: (m := pw.QMenu(), w._remove_menu(m), [a.text() for a in m.actions()])[2]
+        assert sorted(names()) == sorted([DEV.label, SMSL.label]), names()
+        shown = []
+        w.show_remove_menu = lambda: shown.append(1)
+        at = w.chain_cb.currentIndex()
+        w.chain_cb.setCurrentIndex(w.chain_cb.findData("remove"))
+        app.processEvents()
+        assert shown == [1] and w.chain_cb.currentIndex() == at, "고르던 장치는 그대로"
+        del w.show_remove_menu
+        gone.add(DEV.id)                                              # 뽑음
+        w.refresh()
+        assert [x for x in names() if "CABLE" in x] and any("지금 없음" in x for x in names()) and len(names()) == 2, names()
+        FAKE.cancel = True
+        w.remove_device(DEV.id)
+        FAKE.cancel = False
+        assert w.setup.chain_for(DEV.id) is not None, "관리자 창을 취소하면 그대로"
+        LOG.clear()
+        w.remove_device(DEV.id)
+        f.unlink()                                                    # (진짜 DdkSetup 은 기록을 지움)
+        assert "블록 1개" in LOG[0][1][1] and "관리자" in LOG[0][1][1], LOG
+        assert FAKE.calls[-1] == ["detach", DEV.id] and w.setup.chain_for(DEV.id) is None
+        assert w._chain().device == SMSL.id, "보고 있던 장치는 그대로"
+        gone.clear()                                                  # 다시 꽂음
+        w.refresh()
+        assert not w._device(DEV.id).attached and w.setup.chain_for(DEV.id) is None and names() == [SMSL.label], "안 되살아남"
+        n = len(FAKE.calls)                                           # 연결은 안 하고 줄만 있는 것: 관리자 창 없이
+        w.setup.chains.append(chains.Chain(DEV.id, DEV.label))
+        LOG.clear()
+        w.remove_device(DEV.id)
+        assert len(FAKE.calls) == n and "관리자" not in LOG[0][1][1] and w.setup.chain_for(DEV.id) is None
+    finally:
+        FAKE.cancel = False
+        FAKE.installed, FAKE.attached, engine_ctl.list_devices, engine_ctl.endpoint_name = keep
+        for x in back.glob("*.txt"):
+            x.unlink()
+    _gone(w)
+
+
+def test_mode_keys():
+    """모드에 직접 정한 단축키: 창에서 키를 누름 → 카드 · 등록 → 누르면 그 모드 (다른 장치를 듣고 있어도)."""
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QKeyEvent
+    from app.core import shortcut as sc
+    from app.ui.mode_page import KeyDialog
+    Q = Qt.KeyboardModifier
+    w = _fresh([], [chains.Block.new("peq", filters=[chains.new_filter(fc=100, gain=3)])])
+    p, c, hk = w.modes, w.setup.chain_for(SMSL.id), w.tray.hotkeys
+    real, busy, seen = (hk.free, hk.register), {"Ctrl+Shift+9"}, []
+    hk.free = lambda k: k not in busy
+    hk.register = lambda: seen.append((hk.modes, hk.own)) or hk.registered.append(-1) or []      # 이 PC 의 키를 진짜로 잡지 않게
+    try:
+        w.tabs.setCurrentIndex(w._mode_tab)
+        p.add("기본")
+        p.add("게임")
+        base, game = c.modes
+        assert [p.cards[m.id].btn_key.text() for m in c.modes] == ["Ctrl+Alt+1", "Ctrl+Alt+2"]
+
+        def push(dlg, key, mods, vk):
+            app.sendEvent(dlg.box, QKeyEvent(QEvent.Type.KeyPress, key, mods, 0, vk, 0))
+
+        def choose(dlg):
+            assert not [h for h in hk.registered if h > 0], "고르는 동안은 우리 키를 놓음"
+            push(dlg, Qt.Key.Key_Control, Q.ControlModifier, 0x11)
+            assert dlg.key == "" and dlg.btn_ok.isEnabled()
+            push(dlg, Qt.Key.Key_C, Q.ControlModifier, ord("C"))
+            assert dlg.box.text() == "Ctrl+C" and not dlg.btn_ok.isEnabled() and "두 개" in dlg.note.text()
+            push(dlg, Qt.Key.Key_ParenLeft, Q.ControlModifier | Q.ShiftModifier, ord("9"))
+            assert not dlg.btn_ok.isEnabled() and "다른 프로그램" in dlg.note.text()
+            push(dlg, Qt.Key.Key_Exclam, Q.ControlModifier | Q.ShiftModifier, ord("1"))
+            assert dlg.key == "Ctrl+Shift+1" and dlg.btn_ok.isEnabled()
+            return True
+        KeyDialog.exec = choose
+        p.cards[game.id].btn_key.click()
+        assert game.key == "Ctrl+Shift+1" and p.cards[game.id].btn_key.text() == "Ctrl+Shift+1" and hk.own == ((game.id, "Ctrl+Shift+1"),)
+        assert seen[-1] == (2, hk.own)
+        w.apply(quiet=True)
+        assert '"Ctrl+Shift+1"' in (CFG.parent / chains.CHAINS_JSON).read_text("utf-8")
+        p.pick(base.id)
+        said = []
+        w.tray.notify = said.append
+        w.tray._on_hotkey(tray_mod.OWN_KEY)
+        assert c.mode == game.id and said == ["모드: 게임"]
+        p.pick(base.id)
+        w._listening = lambda: DEV.id
+        w.tray._on_hotkey(tray_mod.OWN_KEY)
+        assert c.mode == game.id and SMSL.label in said[-1], "다른 장치를 듣고 있어도, 어디 것인지 알림"
+        del w._listening
+        w.tray._on_hotkey(tray_mod.OWN_KEY + 5)
+        KeyDialog.exec = lambda dlg: push(dlg, Qt.Key.Key_1, Q.ControlModifier | Q.ShiftModifier, ord("1")) or "'게임' 모드" in dlg.note.text()
+        p.pick_key(base.id)
+        assert (base.key, game.key) == ("Ctrl+Shift+1", "") and hk.own == ((base.id, "Ctrl+Shift+1"),), "키 하나에 모드 하나"
+        KeyDialog.exec = lambda dlg: dlg._set("", "") or False
+        p.pick_key(base.id)
+        assert base.key == "Ctrl+Shift+1", "취소하면 그대로"
+        KeyDialog.exec = lambda dlg: dlg._set("", "") or True
+        p.pick_key(base.id)
+        assert base.key == "" and hk.own == () and p.cards[base.id].btn_key.text() == "Ctrl+Alt+1"
+        assert "\tCtrl+Alt+2" in [a.text() for a in w._mode_menu(device=SMSL.id).actions()][-1]
+    finally:
+        hk.registered = []
+        del hk.free, hk.register
+        if "exec" in vars(KeyDialog):
+            del KeyDialog.exec
+    # 진짜로 잡아 보기: 직접 정한 것이 숫자 키와 같으면 한 번만
+    if sys.platform == "win32":
+        hk.modes, hk.own = 2, (("x", "Ctrl+Alt+Shift+F23"), ("y", "Ctrl+Alt+2"))
+        failed = hk.register()
+        assert len(hk.registered) + len(failed) == 3 + 1 + 2 and tray_mod.OWN_KEY in hk.registered, (hk.registered, failed)
+        hk.unregister()
+        assert hk.free("Ctrl+Alt+Shift+F23") and not hk.registered
+    _gone(w)
+
+
+def test_mode_apps():
+    """앱별 자동 전환: 카드에서 프로그램 고르기 → 켜지면 그 모드, 끄면 원래 모드."""
+    from app.core import auto_mode
+    from app.ui.mode_page import AppsDialog
+    w = _fresh([], [chains.Block.new("peq", filters=[chains.new_filter(fc=100, gain=3)])])
+    p, c = w.modes, w.setup.chain_for(SMSL.id)
+    w.tabs.setCurrentIndex(w._mode_tab)
+    p.add("기본")
+    p.add("게임")
+    base, game = c.modes
+    real, now = (auto_mode.running, auto_mode.windowed), set()
+    auto_mode.running, auto_mode.windowed = lambda: set(now), lambda: [("Game.exe", "재미있는 <b>게임</b>"), ("vlc.exe", "영화")]
+    try:
+        p.pick(base.id)
+        w.tick_apps()
+        assert p.cards[game.id].btn_app.text() == "+ 프로그램" and c.mode == base.id
+        now.add("game.exe")
+
+        def choose(dlg):
+            assert [x[1].isChecked() for x in dlg.checks.values()] == [False, False]
+            dlg.checks["game.exe"][1].click()
+            return True
+        AppsDialog.exec = choose
+        p.cards[game.id].btn_app.click()
+        assert game.apps == ["Game.exe"] and "Game" in p.cards[game.id].btn_app.text() and c.mode == game.id, "이미 켜져 있으면 바로"
+        w.apply(quiet=True)
+        AppsDialog.exec = lambda dlg: "'게임' 모드에서" in dlg.checks["game.exe"][1].text() and False
+        p.pick_apps(base.id)
+        assert base.apps == []
+        p.editor = object()
+        now.clear()
+        w.tick_apps()
+        assert c.mode == game.id, "고치는 중에는 안 바꿈"
+        p.editor = None
+        w.tick_apps()
+        assert c.mode == base.id and p.cards[base.id].property("on") == "true"
+    finally:
+        auto_mode.running, auto_mode.windowed = real
+        if "exec" in vars(AppsDialog):
+            del AppsDialog.exec
+    _gone(w)
+
+
+def test_modes():
+    """모드 탭: 만들기 · 바꾸기 · 바로 저장 · 되돌리기 · 단축키 · 트레이 · '모든 장치' · 카드마다 장치 고르기."""
+    from PySide6.QtTest import QTest
+    from app.ui import common
+    from app.ui.mode_page import NewMode
+    pk = lambda fc: chains.Block.new("peq", filters=[chains.new_filter(fc=fc, gain=3)])   # noqa: E731
+    spk, hp = chains.Block.new("group", name="스피커"), chains.Block.new("group", name="헤드폰")
+    spk.children, hp.children, hp.enabled = [pk(100)], [pk(200)], False
+    w = _fresh([pk(900)], [spk, hp])
+    chains_txt = lambda: (CFG.parent / "chains.txt").read_text("utf-8")   # noqa: E731
+    live = lambda: {f for f in (100, 200, 700, 900) if f"Fc {f} " in chains_txt()}   # noqa: E731
+    p, smsl = w.modes, w.setup.chain_for(SMSL.id)
+    assert [w.tabs.tabText(i) for i in range(3)] == ["보정", "모드", "DSP"]
+    said = []
+    w.tray.notify = said.append
+    w.tray._build_menu()
+    menu = lambda: [a.text().split("\t")[0] for a in w.tray.menu.actions()]   # noqa: E731
+    assert w.btn_mode.isHidden() and "모드" not in menu() and w.tray.hotkeys.modes == 0, "안 만든 사람에게는 안 보임"
+    w.tray._on_hotkey(tray_mod.MODE_KEY)
+    assert "없어요" in said[-1] and live() == {100, 900}
+
+    w.tabs.setCurrentIndex(w._mode_tab)
+    assert not p.cards and "헤드폰" in p.btn_add.text()
+    # 만들기: 장치를 먼저 안 골라도 듣는 장치가 골라져 있고, 이름은 켜 둔 그룹 이름을 권함. 취소하면 안 만듦
+    w._fill_chains(select=0)
+    asked = []
+
+    def answer(dlg):
+        asked.append((dlg.name(), dlg.chain().device, dlg.what_lb.text()))
+        dlg.dev_cb.setCurrentIndex(dlg.dev_cb.count() - 1)
+        assert dlg.chain() is w.setup.main_chain() and dlg.name() == "모드 1" and "PEQ" in dlg.what_lb.text()
+        dlg.dev_cb.setCurrentIndex(0)
+        return len(asked) > 1
+    NewMode.exec = answer
+    try:
+        p.btn_add.click()
+        assert not smsl.modes
+        p.btn_add.click()
+    finally:
+        del NewMode.exec
+    assert asked == [("스피커", SMSL.id, "스피커: PEQ")] * 2 and w._chain() is smsl and [s.name for s in smsl.modes] == ["스피커"] and len(p.cards) == 1
+    assert w.btn_mode.text() == "스피커" and not w.btn_mode.isHidden() and p.cards[smsl.mode].items_lb.text() == "스피커: PEQ" and "모든 장치: PEQ" in p.cards[smsl.mode].also_lb._full
+    p.add("헤드폰")
+    assert "SMSL" in p.cards[smsl.mode].btn_dev.text()
+    # 켜고 끄면 지금 모드에 바로 저장 (블록 · DSP)
+    from app.ui.mode_page import ModeEditor
+    ed = p.editor = ModeEditor(p)
+    assert ed.title_lb.text() == "헤드폰" and ed.checks[spk.id].isChecked() and not ed.checks[hp.id].isChecked()
+    assert not ed.checks[hp.children[0].id].isEnabled(), "꺼진 그룹 안"
+    ed.checks[spk.id].click()
+    ed.checks[hp.id].click()
+    ed.dsp_checks["crossfeed"].click()
+    assert ed.checks[hp.children[0].id].isEnabled()
+    w.apply(quiet=True)
+    a, b = smsl.modes
+    assert live() == {200, 900} and chains.dsp_block(smsl, "crossfeed").enabled and w.dsp.checks["crossfeed"].isChecked()
+    lit = lambda: [i for i, x in p.cards.items() if x.property("on") == "true"]   # noqa: E731
+    assert lit() == [b.id] and p.cards[b.id].items_lb.text() == "헤드폰: PEQ" and p.cards[b.id].chips.names == ["크로스피드"]
+    assert p.cards[a.id].items_lb.text() == "스피커: PEQ" and p.cards[a.id].chips.names == []
+    QTest.mouseClick(p.cards[a.id], Qt.MouseButton.LeftButton)
+    assert live() == {100, 900} and not w.dsp.checks["crossfeed"].isChecked() and not ed.dsp_checks["crossfeed"].isChecked()
+    assert lit() == [a.id] and w.btn_mode.text() == "스피커"
+    n = len(w._history)
+    QTest.mouseClick(p.cards[a.id], Qt.MouseButton.LeftButton)
+    assert lit() == [a.id] and len(w._history) == n, "켜진 모드를 다시 눌러도 그대로"
+    QTest.keyClick(p.cards[b.id], Qt.Key.Key_Return)
+    assert lit() == [b.id]
+    p.pick(a.id)
+    ed.accept()
+    p.editor = None
+    # 보정 탭에서 바꿔도 · 새 블록은 이 모드에서만
+    new = pk(700)
+    smsl.blocks.insert(0, new)
+    w._fill_blocks()
+    w._changed()
+    w.apply(quiet=True)
+    assert live() == {100, 700, 900} and not b.on[new.id] and "PEQ" in p.cards[a.id].items_lb.text()
+    # 단축키 · 트레이 · 왼쪽 띠
+    w.tray._on_hotkey(tray_mod.MODE_KEY + 1)
+    assert said[-1] == "모드: 헤드폰" and live() == {200, 900} and lit() == [b.id] and w.tray.hotkeys.modes == 2
+    w.tray._on_hotkey(tray_mod.MODE_KEY + 5)
+    assert "6번" in said[-1] and live() == {200, 900}
+    w.tray._build_menu()
+    assert "모드" in menu()
+    acts = w._mode_menu().actions()
+    assert [(x.text(), x.isChecked()) for x in acts] == [("스피커\tCtrl+Alt+1", False), ("헤드폰\tCtrl+Alt+2", True)]
+    acts[0].trigger()
+    assert live() == {100, 700, 900}
+    # 되돌리기: 모드 바꾼 것 · 지운 것
+    w.undo()
+    smsl = w.setup.chain_for(SMSL.id)
+    assert live() == {200, 900} and chains.mode_of(smsl).name == "헤드폰"
+    p.remove(smsl.mode)
+    w.apply(quiet=True)
+    assert [s.name for s in smsl.modes] == ["스피커"] and live() == {200, 900} and w.btn_mode.text() == "모드 고르기"
+    w.undo()
+    smsl = w.setup.chain_for(SMSL.id)
+    assert [s.name for s in smsl.modes] == ["스피커", "헤드폰"] and set(p.cards) == {s.id for s in smsl.modes}
+    p.move(smsl.modes[1].id, -1)
+    p.rename(smsl.modes[0].id, "밤 & 헤드폰")
+    assert [s.name for s in smsl.modes] == ["밤 & 헤드폰", "스피커"]
+    # 다시 켜도 남아 있음
+    w.apply(quiet=True)
+    s = chains.load(w.info).chain_for(SMSL.id)
+    assert [x.name for x in s.modes] == ["밤 & 헤드폰", "스피커"] and chains.mode_of(s).name == "밤 & 헤드폰"
+
+    # 비교하는 중에 모드를 바꾸면 비교는 끝
+    w.btn_ab.click()
+    assert w.setup.raw_ab
+    p.pick(smsl.modes[1].id)
+    assert not w.setup.raw_ab and live() == {100, 700, 900}
+    # 카드 곡선: 켜지 않은 모드도, 켰을 때 보정 탭에 그려지는 것과 같음. 그리느라 지금 설정은 안 바뀜
+    import numpy as np
+    was = w.setup.to_json(), chains_txt()
+    p.update_curves()
+    assert (w.setup.to_json(), chains_txt()) == was
+    drawn = {i: x.curve.db["L"] for i, x in p.cards.items()}
+    assert len(drawn) == 2 and len({x.curve.span for x in p.cards.values()}) == 1
+    for m in reversed(smsl.modes):
+        p.pick(m.id)
+        w.update_graph()
+        if not chains.dsp_block(smsl, "crossfeed").enabled:           # (크로스피드가 있으면 보정 탭은 엔진이 잰 뒤에)
+            assert np.allclose(drawn[m.id], w.plot._curves["eq"].getData()[1], atol=0.01), m.name
+    p.pick(smsl.modes[1].id)
+
+    # DSP · 스템EQ 는 다 켜도 하나도 안 숨고 카드 안에 들어감
+    from app.ui.mode_page import CHIPS
+    m, card = smsl.modes[1], p.cards[smsl.modes[1].id]
+    card.show_state("true", ["ㄱ", "ㄴ", "ㄷ", "ㄹ"], [*CHIPS.values(), "스템EQ"], [])
+    assert "외 2개" in card.items_lb.text() and len(card.chips.labels) == 7
+    assert all(card.chips.rect().contains(x.geometry()) for x in card.chips.labels), [x.geometry() for x in card.chips.labels]
+    p.refresh()
+    # 창을 줄이면 한 줄에 놓는 카드가 줄고, 옆으로 안 넘침
+    for wide in (1900, 1156):
+        w.resize(wide, 700)
+        for _ in range(5):
+            app.processEvents()
+        view = p.parentWidget()
+        assert p.width() <= view.width() and p.btn_add.height() == next(iter(p.cards.values())).height(), (wide, p.width(), view.width())
+    # '모든 장치': 거기 블록만 켜고 끔. 단축키는 듣는 장치의 모드가 먼저
+    main = w.setup.main_chain()
+    p.add("전체", main)
+    assert len(p.cards) == 3 and list(p.cards)[-1] == main.mode and w._chain() is main, "한 화면에 전부, 듣는 장치 것이 앞"
+    ed = p.editor = ModeEditor(p)
+    assert len(ed.checks) == 1
+    ed.checks[w.setup.main_chain().blocks[0].id].click()
+    ed.accept()
+    p.editor = None
+    assert "원음" in p.cards[w.setup.main_chain().mode].items_lb.text()
+    w.apply(quiet=True)
+    assert live() == {100, 700} and w.setup.main_chain().modes[0].name == "전체" and w.btn_mode.text() == "전체"
+    w.tray._on_hotkey(tray_mod.MODE_KEY)
+    assert said[-1] == "모드: 밤 & 헤드폰"
+    assert [x.text().split("\t")[0] for x in w._mode_menu(device=SMSL.id).actions()] == [SMSL.label, "밤 && 헤드폰", "스피커", "모든 장치", "전체"]
+
+    # 카드에서 다른 장치 고르기: 장치끼리는 복사 (묻지 않음), 빈 장치면 바로 켜짐. SMSL 은 그대로
+    FAKE.attached.add(DEV.id)
+    w.reload_devices()
+    w.setup.chains.append(chains.Chain(DEV.id, DEV.label))
+    dev, night = w.setup.chain_for(DEV.id), smsl.modes[0]
+    items = p.device_menu(night.id).actions()
+    assert [x.isChecked() for x in items[:3]] == [True, False, False] and "모든 장치" in items[2].text() and "추가" in items[-1].text()
+    LOG.clear()
+    was = [b.id for b in smsl.blocks]
+    items[1].trigger()
+    assert not LOG and [x.name for x in dev.modes] == ["밤 & 헤드폰"] and dev.mode == dev.modes[0].id and w._chain() is dev
+    assert [b.id for b in smsl.blocks] == was and len(smsl.modes) == 2 and p.cards[dev.mode].property("on") == "other"
+    w.apply(quiet=True)
+    assert chains_txt().count("Fc 200 ") == 2
+    # 다른 장치의 카드를 누르면 그 장치만 바뀜
+    p.pick(smsl.modes[1].id)
+    assert w._chain() is smsl and lit()[0] == smsl.modes[1].id and dev.mode == dev.modes[0].id
+    # '블록 모두 끄기' 해 둔 장치도 카드를 누르면 들림
+    smsl.enabled = False
+    p.refresh()
+    assert smsl.modes[1].id not in lit()
+    p.pick(smsl.modes[1].id)
+    assert smsl.enabled and smsl.modes[1].id in lit()
+    # '모든 장치'로는 옮김 (두 번 걸리지 않게 물어봄), 되돌리기
+    p.send(smsl.modes[1].id, main)
+    assert "두 번 걸리지 않게" in LOG[-1][1][1] and [x.name for x in smsl.modes] == ["밤 & 헤드폰"] and [x.name for x in main.modes] == ["전체", "스피커"]
+    w.undo()
+    assert len(w.setup.chain_for(SMSL.id).modes) == 2 and [x.name for x in w.setup.main_chain().modes] == ["전체"], common.last_toast
+    _gone(w)
+
+
+def test_compare_with_original():
+    """왼쪽 띠 '원음과 비교': EQ 를 빼되 같은 크기로. 되돌리기에 안 남고, 무엇이든 바꾸거나 창을 숨기면 끝."""
+    peq = chains.Block.new("peq", filters=[chains.new_filter(fc=1000, gain=6)])
+    w = _fresh([peq])
+    w.chk_pre_auto.setChecked(True)
+    n = len(w._history)
+    assert w.btn_ab.isEnabled() and "Fc 1000" in chains_txt()
+    want = chains.match_db(w.setup, w.setup.main_chain(), CFG.parent)
+    w.btn_ab.click()
+    assert w.setup.raw_ab and w.on_lb.text() == "원음 듣는 중" and "Fc 1000" not in chains_txt()
+    assert -6 < want < 0 and f"Preamp: {want:.2f} dB" in chains_txt(), "원음도 EQ 만큼 작게"
+    assert len(w._history) == n and '"raw_ab": true' not in w._history[-1][0], "되돌리기에는 안 남음"
+    w.apply(quiet=True)
+    assert w.setup.raw_ab, "바뀐 게 없으면 그대로"
+    # 값을 바꾸면 바꾼 소리가 들리게 끝남
+    peq.params["filters"][0]["gain"] = 3
+    w._changed()
+    assert not w.setup.raw_ab and not w.btn_ab.isChecked() and "Gain 3" in chains_txt()
+    # 전원을 끄면 원래 뜻(정말 원음)이고 비교 단추는 잠김
+    w.btn_ab.click()
+    w.chk_on.setChecked(False)
+    assert not w.setup.raw_ab and not w.btn_ab.isEnabled() and "Include: chains.txt" not in CFG.read_text("utf-8")
+    w.undo()                                                        # (전원 끈 것을 되돌림)
+    # 되돌리기 · 창 숨기기
+    w.btn_ab.click()
+    w.undo()
+    assert not w.setup.raw_ab and not w.btn_ab.isChecked() and "Gain 6" in chains_txt()
+    w.btn_ab.click()
+    w.hide()
+    assert not w.setup.raw_ab and "Fc 1000" in chains_txt()
+    # EQ 쪽이 더 크면 원음을 올리지 않고 알림
+    w.show()
+    w.chk_pre_auto.setChecked(False)
+    w.pre_knob.dial.setValue(0)
+    w.btn_ab.click()
+    from app.ui import common
+    assert "Preamp: 0.00 dB" in chains_txt() and "더 커요" in common.last_toast, common.last_toast
+    # 비교하다가 앱이 꺼졌으면 다음에 켤 때 EQ 를 다시
+    w.refresh()
+    assert not w.setup.raw_ab and "Fc 1000" in chains_txt()
+    _gone(w)
+
+
+def test_karaoke():
+    """노래방: 켜면 보컬만 빠지고 끄면 원래대로, 모델이 없으면 받고 나서, 되돌리기 · 종료에 안 남음, 발음 줄, 점수판."""
+    import numpy as np
+    from app.core import karaoke, letters, lyrics as ly, lyrics_llm, now_playing as np_, stems
+    from app.core.lyrics_sources import Line
+    from dataclasses import replace as pw_replace
+    from PySide6.QtTest import QTest
+    from app.ui import common, karaoke_bar as kb, karaoke_result as kr, lyrics_page as lp
+    keep = stems.stem_exe, stems.model_ready, stems.Download, FAKE.installed, set(FAKE.attached), karaoke.mics, np_.Watcher, ly.Finder
+    have, asked, got = [False], [], []
+
+    class DL:
+        size, got = 84_000_000, 0
+
+        def __init__(self, six=False):
+            self.cancelled, self.six = False, six
+
+        def run(self):
+            got.append(self.six)
+            have[0] = True
+            return True
+
+    class H:
+        state, gpu, ms, error, stats, want, vocal = "off", "카드", 94.0, "", {}, None, []
+
+        def update(self, want, devices=(), six=False):
+            self.want = want, list(devices)
+            self.state = "ready" if want else "off"
+
+        def running(self):
+            return self.state != "off"
+
+        def live(self, device=""):
+            return []
+
+        def playing(self, device=""):
+            return self.running()
+
+        def retry(self):
+            self.state = "off"
+        stop = retry
+
+    class FakeWatcher(np_.Watcher):
+        def start(self):
+            self._stop = True
+
+        def stop(self, wait=0.0):
+            self._stop = None
+
+    class FakeFinder(ly.Finder):
+        def resolve(self, track, force=False, alive=None):
+            r = self.store.get(track) or ly.Result(True, [Line(1, "夜に駆ける"), Line(3, "沈むように"), Line(5, "溶けてゆくように")], "alsong", track.title)
+            self.store.put(track, r)
+            return r
+
+    class FakeMic:
+        rate, open = 48000, 0
+
+        def __init__(self, name):
+            FakeMic.open += 1
+
+        def take(self):
+            return None
+
+        def close(self):
+            FakeMic.open -= 1
+    try:
+        stems.stem_exe, stems.model_ready, stems.Download = lambda: Path("x"), lambda six=False: six in got if six == letters.MODEL else have[0], DL
+        lp.now_playing.Watcher, lp.ly.Finder, karaoke.mics = FakeWatcher, FakeFinder, lambda: ["책상 마이크"]
+        FAKE.installed = False
+        w = pw.ProcessorWindow()
+        w.lyrics.kara.btn.click()
+        assert not w.lyrics.kara.on and not w.lyrics.kara.btn.isChecked() and "엔진을 설치" in common.last_toast, "못 켜는 까닭을 알림"
+        _gone(w)
+
+        FAKE.installed = True
+        FAKE.attached.clear()
+        FAKE.attached.add(SMSL.id)
+        chains.save(chains.Setup(), engine_ctl.EngineInfo(True, "", str(CFG), 1))
+        w = pw.ProcessorWindow()
+        _sync(w)
+        w.show()
+        w.tabs.setCurrentIndex(w._lyrics_tab)
+        p, k = w.lyrics, w.lyrics.kara
+        w.stems.helper = H()
+        k.tap = type("Tap", (), {"read": lambda *a: None, "close": lambda *a: None, "hush": lambda *a: True})()
+        p.line = type("L", (), {"key": 0, "line": lambda *a: None, "close": lambda *a: None})()      # 켜 둔 진짜 앱의 소리 위치를 안 읽게
+        k.letters = letters.Letters(type("Tap", (), {"read": lambda *a: None, "close": lambda *a: None}),
+                                    lambda: type("E", (), {"ms": 0.0, "close": lambda _s: None})(), letters.Store(CFG / "letters"))
+        k.session = k.line.session = karaoke.Session(type("Tap", (), {"read": lambda *a: None, "close": lambda *a: None}), FakeMic)
+        w.apply(quiet=True)
+        n = len(w._history)
+        assert k.isHidden() and k.btn.isVisible() and "StemSplit" not in chains_txt()
+        k.btn.click()                                        # 모델이 없음 → 받고 나서 보컬이 빠짐
+        assert have[0] and k.on and k.isVisible() and k.btn.isChecked()
+        _sync(w)
+        assert got == [False, letters.MODEL] and "StemSplit: Delay 6000" in chains_txt() and k.letters.running, "글자 맞추기 모델도 받고 더 늦춤"
+        assert "+-1*VOCL" in chains_txt() and w.setup.main_chain().stems.get("on") in (None, False) and w.stems.helper.want == (True, [SMSL.id])
+        assert len(w._history) == n and "노래방" in w.stems.status()[0] and "마이크를 고르면" in k.message()
+        k.vocal_cb.setCurrentIndex(2)
+        k.vocal_cb.activated.emit(2)
+        assert "Preamp: -12.00 dB" in chains_txt() and lp.prefs()["kara_vocal"] == -12.0
+        w.setup.main_chain().blocks.append(chains.Block.new("basic"))
+        w._changed()
+        assert len(w._history) == n + 1, "노래방을 켜고 끄는 것은 되돌리기에 안 남음"
+        w.undo()
+        assert w.setup.mr == -12.0 and "StemSplit" in chains_txt(), "되돌려도 노래방은 그대로"
+
+        # 발음 줄: AI 가 없으면 연결하라는 단추, 있으면 저절로
+        p.watcher.state = np_.State("a", "노래방 곡", "가수", "", True, 2.0, time.monotonic(), 60.0, 1.0, True)
+
+        def wait(ok):
+            end = time.time() + 5
+            while not ok() and time.time() < end:
+                app.processEvents()
+                time.sleep(0.01)
+            assert ok()
+        wait(lambda: p.result is not None and k.btn_ai.isVisible())
+        assert p.pron_on() and not p.act_pron.isChecked()
+        lyrics_llm.connect(lambda system, *a: (asked.append(system), "[0] 요루니\n[1] 시즈무\n[2] 토케테")[1])
+        p.ai_changed()
+        wait(lambda: p.view.rows[0].subs == ["요루니"])
+        assert len(asked) == 1 and not k.btn_ai.isVisible()
+        k.chk_pron.setChecked(False)
+        assert p.view.rows[0].subs == []
+        k.chk_pron.setChecked(True)
+        assert p.view.rows[0].subs == ["요루니"] and len(asked) == 1, "한 번 적은 곡은 다시 안 물음"
+
+        assert p.view.flow and p.stage.lead
+        # 기본 화면: 가사가 싱크에 맞춰 멈추지 않고 흐름. 줄이 시작 · 끝날 때 띠 가운데가 그 줄의 위 · 아래 경계
+        v, gap = p.view, p.view._px() * 0.72
+        p.view.grab()
+        for i, r in enumerate(v.rows[:-1]):
+            after = v.rows[i + 1].t
+            assert abs(v._flow_y(r.t) - (r.y - gap / 2)) < 1e-6 and abs(v._flow_y((r.t + after) / 2) - (r.y + r.h / 2)) < 1e-6
+            assert abs(v._flow_y(after - 1e-9) - v._flow_y(after)) < 1e-3, "줄이 바뀔 때 안 튐"
+            for y in np.linspace(r.y - gap / 2, r.y + r.h + gap / 2, 9)[:-1]:
+                up, down = v._band(y)
+                assert up + down > v.height() * 0.8 - 0.01 or y - up <= r.y - gap / 2 + 0.01 and y + down >= r.y + r.h + gap / 2 - 0.01, "부르는 줄은 늘 띠 안에 (창이 낮아서 줄인 띠는 빼고)"
+        ys = [v._flow_y(t / 10) for t in range(0, 80)]
+        assert all(b >= a for a, b in zip(ys, ys[1:])) and abs(v._flow_y(1e4) - (v.rows[-1].y + v.rows[-1].h / 2)) < 1e-6
+        clock, v.clock = v.clock, lambda: v.rows[1].t + 0.5
+        v._settle()
+        a = v._pos
+        v.clock = lambda: v.rows[1].t + 0.7
+        v.tick()
+        v.grab()
+        assert v._pos > a and v.index == 1
+        v._hold, v._to = time.monotonic() + 9, v._pos
+        v.tick()
+        assert v.scroll_pos() == v._to, "휠로 넘겨 보는 동안은 멈춤"
+        v._hold, v.clock = 0.0, clock
+        v._settle()
+        # 글자마다 색: 맞춘 줄만, 부른 데까지 (원문 · 발음 줄 같이)
+        k._letters_poll(p.watcher.state)
+        k.letters._load()
+        wait(lambda: k.letters._song.lines)                    # 듣는 스레드가 먼저 집어 갔으면 다 준비할 때까지
+        r = v.rows[0]
+        assert k._words[2][0][2] == "요루니" and r.pron and k.sung(r.t) is None
+        x = next(x for x in k.letters._song.lines if x.t == r.t)
+        k.letters._song.sung[r.t] = letters.Sung(x.plan, [1.0 + 0.1 * i for i in range(len(x.plan.ids))], 1.0 + 0.1 * len(x.plan.ids))
+        spots = v._spots_of(0)
+        assert len(spots) == 2 and len(spots[0][0][3]) == len(r.text) + 1 and all(b >= a for a, b in zip(spots[0][0][3], spots[0][0][3][1:]))
+        wide = [v._sung_path(0, (n, n)).boundingRect().right() for n in (0.5, 1, 2.5, len(r.text))]
+        assert wide == sorted(wide) and wide[0] < wide[-1] and v._sung_path(0, (0, 0)).isEmpty()
+        keep_letters, v.clock = v.letters, lambda: r.t + 0.3
+        v._settle()
+        shots = []
+        for n in (0.0, 1.5, 9.0):
+            v.letters = lambda t, n=n: (n, n) if t == r.t else None
+            shots.append(v.grab().toImage())
+        assert shots[0] != shots[1] != shots[2], "부른 만큼 색이 바뀜"
+        v.letters, v.clock = keep_letters, clock
+        v._settle()
+        # 키네틱: 부른 만큼 글자가 진해짐 (지금 줄만)
+        t0 = v.rows[v.index].t
+        assert 0 <= p.stage.fill(t0) <= 1 and p.stage.fill(99.0) is None
+        fill = p.stage.fill
+        for u in (0.0, 0.5, 1.0):
+            p.stage.fill = lambda _t, u=u: u
+            p.stage.grab()
+        p.stage.fill = fill
+        p.stage.resize(800, 450)
+        p.stage.grab()
+
+        # 나중에 꽂은 마이크: 목록을 펼치면 보임
+        seen = kb.audio_devices.changed
+        kb.audio_devices.changed, karaoke.mics = lambda: True, lambda: ["책상 마이크", "유믹"]
+        k.mic_cb.showPopup()
+        k.mic_cb.hidePopup()
+        kb.audio_devices.changed = seen
+        assert k.mic_cb.findData("유믹") == 2 and k.mic_cb.currentIndex() == 0 and FakeMic.open == 0
+
+        # 마이크 → 점수
+        k.mic_cb.setCurrentIndex(1)
+        k.mic_cb.activated.emit(1)
+        assert FakeMic.open == 1 and k.session.running and lp.prefs()["kara_mic"] == "책상 마이크" and k.message() == ""
+        assert not k.btn_score.isEnabled() and k.songs == [], "아직 끝까지 부른 곡이 없음"
+        now = time.monotonic()
+        k.session.since = now - 30
+        for i in range(500):
+            f = (now - 28 + i * 0.05, 60 + i // 8 * 5 % 12, -20.0 - i % 8 * 2)
+            k.session.ref.frames.append(f)
+            k.session.mine.frames.append(f)
+        k.result.show_score(k.session.result(now - 30, now), "곡", True, False)
+        assert k.result.isVisible() and k.result.total_text() == "0" and k.result.tier == "100" and not k.result._shown.isNull()
+        k.line.grab()
+        QTest.mouseClick(k.result, Qt.MouseButton.LeftButton, pos=QPoint(5, 5))
+        assert k.result.isVisible() and k.result.total_text() == "100", "올라가는 중에 누르면 끝까지 보여 주기만"
+        QTest.mouseClick(k.result, Qt.MouseButton.LeftButton, pos=QPoint(5, 5))
+        assert k.result.isHidden() and not p.watcher._todo, "멈춰 둔 곡이 없으면 닫기만"
+        for tier in kr.LINES:
+            k.result.show_score(karaoke.Score({n: at for at, n in karaoke.TIERS}.get(tier, 0), 0, 0, 0 if tier == karaoke.NONE else 90), "곡", True, True)
+            k.result.grab()
+            k.result._t0 -= kr.COUNT_S + 1
+            k.result.grab()
+            assert k.result.tier == tier and not k.result._shown.isNull()
+        w.resize(w.minimumSize())
+        app.processEvents()
+        c = k.result.panel().toAlignedRect()
+        assert k.result.rect().contains(c) and c.contains(k.result.btn_close.geometry()) and c.contains(k.result.btn_again.geometry()), (k.result.rect(), c)
+        k.result.btn_again.click()
+        assert k.result.isHidden() and p.watcher._seek == 0.0
+        # 끝까지 부르면 저절로
+        a = now - 30
+        k.rounds._cuts = [(now, a, now + 1, "곡", True)]
+        k.poll(p.watcher.state)
+        assert k.result.isVisible() and k.result.title == "곡" and k.result.btn_close.text() == "닫기"
+        k.result.hide()
+
+        # 곡이 끝나기 직전에 멈추고 점수 → 누르면 다음 곡
+        W, st = p.watcher, p.watcher.state
+
+        def play(title, pos, playing, at):
+            W.state = np_.State("a", title, "가수", "", playing, pos, at, 60.0, 1.0, True, True, True, True)
+            k.poll(W.state, at)
+        good, let, outs = karaoke.Score(90, 90, 90, 95), karaoke.let_out, []
+        karaoke.let_out = outs.append
+        k.session.result = lambda a, b: good
+        k.session.live, k.rounds = good, karaoke.Rounds()
+        now = time.monotonic()
+        play("곡", 1.0, True, now)
+        k.rounds.played = 50.0
+        play("곡", 40.0, True, now + 0.1)
+        assert W.hold == "", "아직 끝이 아님"
+        play("곡", 55.0, True, now + 0.2)
+        play("곡", 55.1, True, now + 0.3)
+        assert W.hold == W.state.id
+        W.held, W.hold = W.hold, ""                          # 재생 정보 쪽이 끝에서 멈춤
+        play("곡", 59.6, False, now + 0.4)
+        assert k._wait == "next" and k.result.isHidden() and len(outs) == 1 and outs[0] >= 0.5, "늦춰 둔 끝부분을 마저 들려줌"
+        play("곡", 59.6, False, now + 5)
+        assert k.result.isVisible() and k.result.btn_close.text().startswith("다음 곡") and not k.result._timer.isActive(), "누를 때까지 기다림"
+        k.result.btn_close.click()
+        assert W._todo[-1:] == ["next"] and k.result.isHidden() and not k._wait
+        W._todo = []
+        play("다음", 0.0, False, time.monotonic() + 1.5)
+        assert W._todo[-1:] == ["play"], "다음 곡이 멈춘 채로 나오면 틀어 줌"
+        W._todo = []
+        # 바로 결과: 부르다 말고 멈추고 점수 → 다음 곡 · 이어 부르기
+        k.session.live = None
+        k._show()
+        assert not k.btn_now.isEnabled(), "아직 안 부름"
+        t1, n1 = time.monotonic(), len(k.songs)
+        play("다음", 20.0, True, t1)
+        k.session.live = good
+        k._show()
+        assert k.btn_now.isEnabled()
+        k.btn_now.click()
+        assert W._todo[-1:] == ["pause"] and k._wait == "next" and k.result.isVisible() and k.result.btn_close.text().startswith("다음 곡")
+        assert len(k.songs) == n1 + 1 and k.songs[-1][0] == "다음" and not k.btn_now.isEnabled() and k.btn_score.isEnabled()
+        W._todo = []
+        play("다음", 20.0, False, t1 + 0.5)
+        assert k.result.isVisible() and k._wait == "next" and not k.rounds._cuts, "점수가 두 번 안 나옴"
+        play("다음", 20.1, True, t1 + 1)                      # 재생 앱에서 이어 틀면 점수판이 닫히고 거기서부터 다시 셈
+        assert k.result.isHidden() and not k._wait and not k.rounds._done
+        # 못 맞춰서 다음 곡이 나와 버림 → 그 곡을 멈췄다가 처음부터
+        k.session.live, now = good, time.monotonic() + 10
+        play("다음", 55.0, True, now)
+        k.rounds.played = 50.0
+        outs.clear()
+        w.stems.live_delay = lambda: 3.0
+        play("셋째", 0.1, True, now + 0.1)
+        assert W._todo[-1:] == ["pause"] and k._wait == "play" and abs(outs[0] - 2.9) < 0.05, "앞 곡의 끝까지만 마저 들려줌"
+        karaoke.let_out = let
+        del w.stems.live_delay
+        W._todo, W._seek = [], None
+        play("셋째", 0.2, False, now + 5)
+        assert k.result.isVisible() and k.result.title == "다음"
+        # 점수 보기: 노래방을 켠 뒤로 끝까지 부른 곡들. 누르면 그 점수판, 닫으면 그대로 다음 곡
+        assert [t for t, _r in k.songs] == ["곡", "곡", "다음", "다음"] and k.btn_score.isEnabled()
+        k.btn_score.click()
+        k.scores.grab()
+        assert k.scores.isVisible() and k.scores._at(k.scores.row(0).center()) == 3
+        QTest.mouseClick(k.scores, Qt.MouseButton.LeftButton, pos=k.scores.row(0).center().toPoint())
+        assert k.scores.isHidden() and k.result.title == "다음" and k.result.btn_close.text().startswith("다음 곡")
+        k.result.btn_close.click()
+        assert W._todo[-1:] == ["play"] and W._seek == 0.0
+        W._todo, W._seek = [], None
+        # 점수판을 두고 재생 앱에서 직접 틀면 비켜 줌
+        k._wait, k._stopped = "next", True
+        k.result.show_score(good, "셋째", True, True, True)
+        play("셋째", 1.0, True, now + 6)
+        assert k.result.isHidden() and not k._wait and not W._todo
+        del k.session.result
+
+        # 키: 반주의 음정. 예전 엔진이면 알림만, 다음 곡 · 노래방을 끄면 0
+        old_engine, w.engine_outdated = w.engine_outdated, lambda: True
+        k.btn_up.click()
+        assert w.setup.key == 0 and "KeyShift" not in chains_txt()
+        w.engine_outdated = lambda: False
+        n_hist = len(w._history)
+        k.btn_up.click()
+        k.btn_up.click()
+        assert w.setup.key == 2 and k.key_lb.text() == "+2" and k.session.key == 2 and "KeyShift: Semitones 2" in chains_txt() and len(w._history) == n_hist
+        for _ in range(9):
+            k.btn_down.click()
+        assert w.setup.key == -6 and not k.btn_down.isEnabled() and k.btn_up.isEnabled()
+        play("넷째", 0.1, True, now + 7)
+        play("넷째", 9.0, True, now + 16)
+        assert w.setup.key == 0 and "KeyShift" not in chains_txt() and k.key_lb.text() == "0"
+        k.btn_up.click()
+        w.engine_outdated = old_engine
+
+        # 간주 점프: 다음 가사 3초 전으로, 부르는 중 · 가까우면 꺼짐
+        keep_lines, p.result.lines[:] = list(p.result.lines), [Line(1, "가나다라"), Line(4, "마바사아"), Line(30, "자차카타")]
+        k._spans, W.state, p.track = (None, [], {}), st, ly.Track(st.title, st.artist, st.album, st.app, st.duration)
+        W.state = pw_replace(st, pos=2.0, at=time.monotonic())
+        k._jumped = 0.0
+        assert k._ahead(W.state, time.monotonic() + 9) is None or p.clock() < 1
+        clock = p.clock
+        k.rounds.start = 0.0
+        for c, want in ((2.0, None), (12.0, 27.0), (24.0, None), (40.0, None)):
+            p.clock = lambda c=c: c
+            assert k._ahead(W.state, time.monotonic()) == want, (c, want)
+        w.stems.live_delay = lambda: 6.0                       # 옮긴 소리가 6초 뒤에 나오면 9초 남은 간주는 뛰어도 안 빨라짐
+        for c, want in ((17.0, 27.0), (19.0, None), (21.0, None)):
+            p.clock = lambda c=c: c
+            assert k._ahead(W.state, time.monotonic()) == want, (c, want)
+        del w.stems.live_delay
+        p.clock, before = lambda: 12.0, k.rounds.played
+        W.state = pw_replace(st, pos=18.0, at=time.monotonic())      # 재생 앱은 늦춘 만큼 앞서 있음 → 건너뛴 것은 9초
+        k.jump()
+        assert W._seek is not None and abs(W._seek - 27.0) < 3 and abs(k.rounds.played - before - 9) < 0.2 and not k.btn_jump.isEnabled()
+        p.clock, W._seek, p.result.lines[:] = clock, None, keep_lines
+
+        # 곡을 옮김: 옛 소리를 끄고, 남은 초를 알림. 저절로 끝나면 앞 곡의 가사가 그 소리가 끝날 때까지 남아 있음
+        write, hushed, line, rate = [48000 * 100], [], p.line, 48000
+        p.line = type("L", (), {"key": 0, "line": lambda _s, _d: (3, write[0], 6 * rate, rate), "close": lambda _s: None})()
+        k.tap = type("Tap", (), {"key": 0, "read": lambda *a: None, "close": lambda *a: None, "hush": lambda _s, *a: hushed.append(a)})()
+        t2, k.session.QUIET_S = [time.monotonic()], 1e9        # 시험 시계가 빨리 가도 마이크가 빠진 것으로 안 봄
+        real, lp.time.monotonic = lp.time.monotonic, lambda: t2[0]
+
+        def go(title, pos, sec=0.1, playing=True, length=60.0):
+            t2[0] += sec
+            write[0] += round(sec * rate)
+            W.state = np_.State("a", title, "가수", "", playing, pos, t2[0], length, 1.0, True, True, True, True, moved=t2[0])
+            p.poll()
+        try:
+            p._line_at = -9.0
+            p.heard.clear()
+            for i in range(20):
+                go("다섯째", 20 + i * 0.1)
+            wait(lambda: (p.poll(), p.result is not None and p.track.title == "다섯째")[1])
+            assert not hushed and abs(p.heard_pos() - 15.9) < 0.2 and not p.heard.waiting
+            go("다섯째", 40.0)
+            assert len(hushed) == 1 and hushed[0][1] == 3 and abs(hushed[0][2] - write[0]) <= 0.2 * rate and p.heard_pos() == 40.0
+            assert k.message() == "6초 뒤에 노래가 나와요" and not k._singing(W.state, t2[0]) and k._ahead(W.state, t2[0]) is None
+            for i in range(59):
+                go("다섯째", 40.1 + i * 0.1)
+            go("다섯째", 46.1, 0.2)
+            assert not p.heard.waiting and k.message() == "" and abs(p.heard_pos() - 40.1) < 0.2
+            for i in range(130):
+                go("다섯째", 46.2 + i * 0.1)
+            assert p.track.title == "다섯째" and len(hushed) == 1
+            for i in range(20):                              # 저절로 다음 곡으로
+                go("여섯째", i * 0.1)
+            assert p.ending(W.state) and p.track.title == "다섯째" and abs(p.heard_pos() - 55.1) < 0.4 and len(hushed) == 1 and not p.view.can_seek
+            assert k._lines(W.state) and k._ahead(W.state, t2[0]) is None and p._next.title == "여섯째"
+            wait(lambda: (p.poll(), p._early is not None)[1])
+            assert p.track.title == "다섯째", "다음 곡의 가사는 찾아만 둠"
+            for i in range(45):
+                go("여섯째", 2 + i * 0.1)
+            assert p.track.title == "여섯째" and p.result is not None and p.result.ok and p._early is None and not p.ending(W.state) and p.heard_pos() < 1.0
+        finally:
+            lp.time.monotonic = real
+            p.line = line
+            p.heard.clear()
+        # 글자 맞추기가 안 되면 길게 늦추지 않음
+        assert "StemSplit: Delay 6000" in chains_txt()
+        k.letters.state = "error"
+        k.poll(W.state)
+        assert w.setup.ahead == 0 and "StemSplit: Delay 6000" not in chains_txt() and "StemSplit" in chains_txt()
+        W.state = st
+        w.tabs.setCurrentIndex(0)
+        assert p.watcher.running and p._poll.isActive(), "다른 탭에 가도 계속"
+        k.btn.click()
+        assert not p.view.flow and not p.stage.lead and p.stage.fill(t0) is None
+        assert not k.on and k.isHidden() and w.setup.key == 0 and "StemSplit" not in chains_txt() and FakeMic.open == 0 and not p.watcher.running and w.setup.mr == 0
+        assert k.scores.isHidden()
+        # 켠 채로 끄면 보컬이 돌아옴, 갑자기 꺼졌어도 다음에 켤 때
+        k.btn.click()
+        assert "StemSplit" in chains_txt() and FakeMic.open == 1 and k.songs == [] and not k.btn_score.isEnabled()
+        w.refresh()
+        assert w.setup.mr == 0 and "StemSplit" not in chains_txt()
+        w.setup.mr = -100.0
+        w.apply(quiet=True)
+        w.tray.quitting = True
+        w.close()
+        assert "StemSplit" not in chains_txt() and FakeMic.open == 0
+        _gone(w)
+    finally:
+        lyrics_llm.connect(None)
+        stems.stem_exe, stems.model_ready, stems.Download, FAKE.installed, at, karaoke.mics, lp.now_playing.Watcher, lp.ly.Finder = keep
+        FAKE.attached.clear()
+        FAKE.attached.update(at)
+
+
+def test_last_device():
+    """앱을 다시 켜면 지난번에 골라 둔 장치가 보임 ('모든 장치'를 골랐으면 그대로, 장치 줄이 없어졌으면 '모든 장치')."""
+    from app.core import ui_prefs
+    pk = lambda: chains.Block.new("peq", filters=[chains.new_filter(fc=500, gain=3)])   # noqa: E731
+    w = _fresh([pk()], [pk()])
+
+    def pick(dev):
+        w.chain_cb.setCurrentIndex(w._cb_index(w._chain_index(dev)))
+
+    def again():
+        ui_prefs._cache = None                                      # 파일에서 다시 읽게
+        w2 = pw.ProcessorWindow()
+        w2._meter_reader.read = lambda _g: None
+        _sync(w2)
+        dev = w2._chain().device
+        w2.refresh()                                                # 켜 둔 동안 다시 읽어도 안 바뀜
+        assert w2._chain().device == dev
+        return dev
+    pick(SMSL.id)
+    assert again() == SMSL.id
+    pick("")
+    assert again() == ""
+    ui_prefs.put("last_device", "{없는-장치}")
+    assert again() == ""
+
+
+def test_phone_remote():
+    """폰 리모컨: 처음엔 꺼짐, 켜면 서버가 뜨고 지금 듣는 장치의 모드를 바꿈. 보정값 보내기 창은 그 서버를 같이 씀."""
+    from app.core import remote as rm
+    from app.ui.phone_dialog import PhoneDialog
+    from app.ui.phone_remote import PhoneRemote
+    a, b = chains.Mode("헤드폰"), chains.Mode("끄기")
+    w = _fresh()
+    r = w.phone_remote
+    lw = w.lyrics.watcher
+    real = rm.start, lw.start, lw.stop
+    ran = []
+    lw.start, lw.stop = lambda: ran.append(1), lambda *_a: ran.append(0)
+    rm.start = lambda x, **_k: real[0](x, host="127.0.0.1", port=0, discovery=False)
+    try:
+        assert r.remote._watch is lw, "가사 탭과 같은 재생 정보 (한 곡 반복이 서로 같게)"
+        p = sdlg.EnginePanel(w)
+        assert not p.chk_remote.isChecked() and not r.running and rm.link() is None and not rm.enabled()
+        p.chk_remote.setChecked(True)
+        assert r.running and rm.enabled() and rm.link().running and p.remote_lb.isHidden()
+        assert sdlg.EnginePanel(w).chk_remote.isChecked()
+        c = w.setup.chains[0]
+        c.modes, c.mode = [a, b], a.id
+        r.tick()
+        assert r.remote._modes["list"] == [], "폰이 안 보고 있으면 아무것도 안 함"
+        assert not ran
+        r.remote.state()
+        r.tick()
+        r.tick()
+        assert ran == [1], "폰이 보는 동안 한 번만 켬"
+        assert [m["name"] for m in r.remote._modes["list"]] == ["헤드폰", "끄기"] and r.remote._modes["on"] == a.id
+        assert r.remote._modes["where"] == "모든 장치"
+        r.remote.do({"do": "mode", "value": b.id})
+        w._measuring = True
+        r.tick()
+        assert c.mode == a.id, "재는 중에는 안 바꿈"
+        w._measuring = False
+        r.tick()
+        assert c.mode == b.id and r.remote._modes["on"] == b.id
+        # 보내기 창: 떠 있는 서버를 같이 쓰고, 닫아도 리모컨은 그대로
+        link = rm.link()
+        fake = type("L", (), {"remote": r.remote, "unshare": lambda s: setattr(s, "left", 1), "stop": lambda s: setattr(s, "left", 2)})()
+        PhoneDialog._leave(fake)
+        assert fake.left == 1
+        fake.remote = None
+        PhoneDialog._leave(fake)
+        assert fake.left == 2 and rm.link() is link and link.running
+        r.remote._seen = 0.0
+        r.tick()
+        assert ran == [1, 0], "폰이 화면을 닫으면 그만 봄"
+        r.remote.state()
+        r.tick()
+        lw.loop = "곡"
+        p.chk_remote.setChecked(False)
+        assert ran == [1, 0, 1], "우리가 반복하는 곡이 있으면 계속 봄"
+        lw.loop = ""
+        assert not r.running and rm.link() is None and not rm.enabled()
+        # 켜 둔 채 다시 시작하면 저절로, 못 켜면 이유를 보여 주고 꺼짐
+        ui_prefs.put(rm.PREF, True)
+        r2 = PhoneRemote(w)
+        r2.restore()
+        assert r2.running
+        r2.shutdown()
+
+        def fail(*_a, **_k):
+            raise OSError("포트")
+        rm.start = fail
+        p.chk_remote.setChecked(True)
+        assert not p.chk_remote.isChecked() and "포트" in p.remote_lb.text() and not rm.enabled()
+    finally:
+        rm.stop()
+        rm.start, lw.start, lw.stop = real
+        ui_prefs.put(rm.PREF, False)
+        _gone(w)
+
+
+def test_phone_setup_dialog():
+    """폰 설정은 설정 창에 있음. 기기가 여러 대면 고르고, 창을 닫았다 열어도 하던 설정을 이어서 보여 줌."""
+    import threading
+    from app.core import adb as A
+    from app.ui import phone_setup as ps
+    w = _fresh()
+    p = sdlg.EnginePanel(w)
+    assert not p.btn_phone_setup.isHidden() and w.quick.btn_phone.text() == "폰으로 보정값 보내기"
+    keep = A.find_adb, A.devices, A.setup, ps.QInputDialog.getItem
+    go, used, pick = threading.Event(), [], [True]
+    A.find_adb = lambda: Path("adb")
+    A.devices = lambda _e: [A.Device("AAA", "device", "태블릿"), A.Device("BBB", "device", "폰")]
+
+    def setup(_e, serial, _say):
+        used.append(serial)
+        go.wait(5)
+        return True, "다 됐어요"
+    A.setup = setup
+    ps.QInputDialog.getItem = lambda _p, _t, _l, names, *_a: (names[1], pick[0])
+    try:
+        d = ps.PhoneSetupDialog(w)
+        pick[0] = False                                             # 고르기 취소 → 아무것도 안 함
+        d.btn_setup.click()
+        assert not used and d.btn_setup.isEnabled()
+        pick[0] = True
+        d.btn_setup.click()
+        d.close()
+        d = ps.PhoneSetupDialog(w)
+        assert used == ["BBB"] and not d.btn_setup.isEnabled(), "두 번 겹쳐 돌지 않음"
+        go.set()
+        for _ in range(100):
+            if d.btn_setup.isEnabled():
+                break
+            app.processEvents()
+            time.sleep(0.02)
+        assert "다 됐어요" in d.grant_lb.text() and ps.PhoneSetupDialog.running is None
+    finally:
+        A.find_adb, A.devices, A.setup, ps.QInputDialog.getItem = keep
 
 
 if __name__ == "__main__":

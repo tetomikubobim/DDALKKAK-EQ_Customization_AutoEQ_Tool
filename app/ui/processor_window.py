@@ -17,17 +17,17 @@ import numpy as np
 
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtCore import QEvent
-from PySide6.QtGui import QColor, QCursor, QIcon
+from PySide6.QtGui import QColor, QCursor, QGuiApplication, QIcon
 from PySide6.QtWidgets import (QGraphicsDropShadowEffect, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QCheckBox, QFrame,
                                QListWidgetItem, QMessageBox, QComboBox, QPlainTextEdit, QFileDialog, QMenu, QLabel,
                                QLineEdit, QSplitter, QToolButton, QDialog, QScrollArea, QInputDialog)
 
-from ..core import chains, engine_ctl, llm, paths, ui_prefs
+from ..core import auto_mode, chains, engine_ctl, llm, paths, ui_prefs
 from ..core.cpu_floor import CpuFloor
 from ..core.export import equalizer_apo_text
 from ..core.filters import Biquad
 from ..core.profile import list_profiles, load_profile, profile_path
-from .common import plain, Card, ElideLabel, StatusLine, hint, status_label, button_row, muted_label, toast, refresh_plot_backgrounds
+from .common import plain, Card, ElideCombo, ElideLabel, StatusLine, hint, status_label, button_row, muted_label, toast, refresh_plot_backgrounds
 from .block_editors import ChannelChip, PeqEditor, BasicEditor, GeqEditor, ReverbEditor, LoudnessEditor, device_channels, ch_label
 from . import theme
 from .theme import role
@@ -161,7 +161,8 @@ class ProcessorWindow(QMainWindow):
     def __init__(self, cal_window=None):
         super().__init__()
         self.setWindowTitle(paths.APP_TITLE)
-        self.resize(1400, 860)
+        a = QGuiApplication.primaryScreen().availableGeometry()      # 작은 화면(1366×768, 배율 150% 의 FHD)에서도 안 넘치게
+        self.resize(min(1400, a.width() - 16), min(860, a.height() - 40))
         self.setObjectName("mainWin")
         from .backdrop import Backdrop, supported
         if supported():                # 창 배경(월페이퍼)이 비치게. 창을 만들기 전에 정해야 함 — 배경이 없을 땐 그냥 불투명하게 칠함
@@ -176,6 +177,7 @@ class ProcessorWindow(QMainWindow):
         self.setup = chains.Setup()
         self.info = engine_ctl.EngineInfo()
         self.devices: list[engine_ctl.Device] = []
+        self._device_restored = False            # 지난번에 골라 둔 장치로 되돌렸는지 (켤 때 한 번)
         self._applied_at = 0.0
         self._busy = False
         self._again = False
@@ -197,10 +199,10 @@ class ProcessorWindow(QMainWindow):
         # ---- 위: 이름 · 탭 · 되돌리기 · 설정 ----
         top = QHBoxLayout()
         title = QLabel(paths.APP_NAME_KO)
-        title.setObjectName("appTitle")
+        title.setObjectName("mainTitle")
         top.addWidget(title)
         sub = QLabel(f"v{paths.APP_VERSION}")
-        sub.setObjectName("appSub")
+        sub.setObjectName("mainVer")
         top.addWidget(sub)
         top.addSpacing(theme.SP5)
         from PySide6.QtWidgets import QTabBar, QStackedWidget
@@ -231,6 +233,28 @@ class ProcessorWindow(QMainWindow):
         top.addWidget(self.head_right, 1)
         self._head = (title, sub, self.tabs, self.head_right)
         root.addLayout(top)
+
+        # ---- 장치가 바뀌었을 때 한 줄 (앱 안에서만 — 다른 일을 하는 중에 끼어들지 않게 창 · 트레이 알림은 안 띄움) ----
+        self.notice = QFrame()
+        self.notice.setObjectName("notice")
+        self.notice_lb = StatusLine(theme.ORANGE, bold=True)
+        self.btn_notice = role(QPushButton(""), "soft")
+        self.btn_notice.clicked.connect(self._notice_connect)
+        self.btn_notice_off = role(QPushButton("✕"), "ghost")
+        self.btn_notice_off.setObjectName("cardBtn")
+        self.btn_notice_off.setToolTip("이 장치는 다시 알리지 않기")
+        self.btn_notice_off.setAccessibleName("이 장치는 다시 알리지 않기")
+        self.btn_notice_off.clicked.connect(self._notice_dismiss)
+        nl = button_row(self.notice_lb, self.btn_notice, self.btn_notice_off, stretch=False)
+        nl.setContentsMargins(theme.SP3, 4, 6, 4)
+        nl.setStretch(0, 1)
+        self.notice.setLayout(nl)
+        self.notice.hide()
+        self._notice = None                              # (열쇠, 장치 id)
+        self._dev_stamp = None                           # 장치 목록을 읽었을 때의 표시 (engine_ctl.device_stamp)
+        self._dev_gen = 0
+        self._dev_reading = False
+        root.addWidget(self.notice)
 
         self.pages = QStackedWidget()
         mid = QHBoxLayout()
@@ -263,6 +287,19 @@ class ProcessorWindow(QMainWindow):
         self.on_lb.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         role(self.on_lb, "muted")
         rl.addWidget(self.on_lb)
+        self.btn_ab = QPushButton("원음과 비교")
+        self.btn_ab.setObjectName("cardBtn")
+        self.btn_ab.setCheckable(True)
+        self.btn_ab.setToolTip("켜 두는 동안 EQ 를 모두 빼고 원음을 들려줘요.\n"
+                               "소리 크기를 EQ 와 맞춰 두어서, 큰 소리를 좋은 소리로 착각하지 않아요.\n무엇이든 바꾸면 저절로 끝나요.")
+        rl.addWidget(self.btn_ab)
+        self._raw_key = ""                              # 비교를 시작했을 때의 설정 (달라지면 비교를 끝냄)
+        self.btn_mode = role(QPushButton(""), "soft")  # 지금 모드 (모드를 만든 사람만 보임) — 누르면 바꾸는 메뉴
+        self.btn_mode.setObjectName("cardBtn")
+        self.btn_mode.clicked.connect(lambda: self._mode_menu().exec(self.btn_mode.mapToGlobal(self.btn_mode.rect().bottomLeft())))
+        self.btn_mode.hide()
+        rl.insertWidget(2, self.btn_mode)
+        self._eng_eq = None                             # 엔진으로 잰 곡선 (그래프 차례, 장치 줄, {L, R}) — 비교할 때 음량을 맞추는 데
         rl.addSpacing(theme.SP2)
         from .block_editors import Knob
         self.pre_knob = Knob("프리앰프", -240, 120, "", step=3)
@@ -307,12 +344,13 @@ class ProcessorWindow(QMainWindow):
         self.graph_title = gc.title_lb
         self.btn_graph_clear = QPushButton("측정 지우기")
         role(self.btn_graph_clear, "ghost")
+        self.btn_graph_clear.setObjectName("cardBtn")
         self.btn_graph_clear.setToolTip("그래프에 보이는 측정과 그걸로 만든 Auto EQ 필터를 지워요 (Ctrl+Z 로 되돌리기)")
         self.btn_graph_clear.setVisible(False)
         self.btn_graph_clear.clicked.connect(lambda: self.clear_measurement(self._graph_meas_block()))
         gc.header.addWidget(self.btn_graph_clear)
         self.plot = FRPlot()
-        self.plot.setMinimumHeight(160)
+        self.plot.setMinimumHeight(140)
         gc.body.addWidget(self.plot)
         from .graph_points import GraphPoints
         self.points = GraphPoints(self, self.plot)         # 고른 PEQ · Auto EQ 블록의 필터를 점으로
@@ -324,7 +362,7 @@ class ProcessorWindow(QMainWindow):
         bc = Card("", help_text="위에서 아래로 차례로 처리해요. 줄을 끌어서 순서를 바꾸고, 그룹 줄 가운데에 놓으면 그룹 안으로 들어가요.\n\n"
                                 "그룹: 블록을 묶어서 한 번에 켜고 꺼요 (DAC 하나에 스피커 · 헤드폰을 번갈아 쓸 때).\n\n"
                                 "'+ 추가'는 큰 블록만 — 필터 · 지연 같은 건 블록 설정 안에서 더해요.")
-        self.chain_cb = QComboBox()
+        self.chain_cb = ElideCombo()
         self.chain_cb.setToolTip("이 장치에 거는 블록들 ('모든 장치' = 엔진을 연결한 모든 장치)")
         self.chain_cb.setMinimumContentsLength(16)
         self.chain_cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -390,7 +428,7 @@ class ProcessorWindow(QMainWindow):
         lower.addWidget(self._detail_host)
         lower.setStretchFactor(0, 3)
         lower.setStretchFactor(1, 5)
-        bc.setMinimumWidth(300)
+        bc.setMinimumWidth(306)
         self.detail.setMinimumWidth(360)
         self.split = QSplitter(Qt.Orientation.Vertical)
         self.split.setObjectName("mainSplit")
@@ -400,7 +438,6 @@ class ProcessorWindow(QMainWindow):
         self.split.addWidget(lower)
         self.split.setStretchFactor(0, 3)              # 기본: 그래프 30 %
         self.split.setStretchFactor(1, 7)
-        gc.setMinimumHeight(170)
         lower.setMinimumHeight(240)
         h = self.split.handle(1)
         h.setToolTip("끌어서 그래프 크기 조절 · 두 번 누르면 원래대로")
@@ -427,14 +464,20 @@ class ProcessorWindow(QMainWindow):
         self.dev_status_lb = self.quick.dev_lb
         body.addWidget(self.quick)
 
+        # ---- 모드 탭 (켜고 끈 상태를 저장해 두고 한 번에 바꾸기) ----
+        from .mode_page import ModePage
+        self.modes = ModePage(self)
+        self._mode_tab = self.add_page("모드", self.modes, scroll=True)
         # ---- DSP 탭 (크로스피드 · 리버브 · 라우드니스 보정) ----
         from .dsp_page import DspPage
         self.dsp = DspPage(self)
-        self._dsp_tab = self.add_page("DSP", self.dsp)
+        self._dsp_tab = self.add_page("DSP", self.dsp, scroll=True)
         # ---- 스템 탭 (보컬 · 드럼 · 베이스 · 나머지 따로) ----
         from .stems_page import StemsPage
+        from .level_match import LevelMatch
+        self.level = LevelMatch(self)                         # 곡 음량 맞춤
         self.stems = StemsPage(self)
-        self._stems_tab = self.add_page("스템EQ", self.stems)
+        self._stems_tab = self.add_page("스템EQ", self.stems, scroll=True)
         # ---- 가사 탭 (지금 재생 중인 곡) ----
         from .lyrics_page import LyricsPage
         self.lyrics = LyricsPage(self)
@@ -478,8 +521,9 @@ class ProcessorWindow(QMainWindow):
         self._graph_timer.timeout.connect(self.update_graph)
         self._status_timer = QTimer(self)             # 장치마다 적용 중인지 (상태 파일) 가끔 다시 봄
         self._status_timer.setInterval(3000)
-        self._status_timer.timeout.connect(lambda: self._show_status())
+        self._status_timer.timeout.connect(lambda: (self._check_devices(), self._show_status(), self.tick_apps()))
         self._status_timer.start()
+        self.auto_mode = auto_mode.AutoMode(ui_prefs.get("mode_auto"))      # 앱별 자동 전환
         # 재생 중 CPU 깨워 두기 (설정에서 켬, 기본 꺼짐) — 지난번에 올린 채로 꺼졌으면 먼저 되돌림
         self.cpu_floor = CpuFloor(paths.user_dir() / "cpu_floor.json")
         self.cpu_floor.recover()
@@ -495,6 +539,7 @@ class ProcessorWindow(QMainWindow):
         self.btn_settings.clicked.connect(self.open_settings)
         self.btn_undo.clicked.connect(self.undo)
         self.chk_on.toggled.connect(self._on_enabled)
+        self.btn_ab.toggled.connect(self._compare)
         self.chk_bypass.toggled.connect(self._on_bypass)
         self.chain_cb.currentIndexChanged.connect(self._on_chain_cb)
         self.block_list.currentRowChanged.connect(lambda _r: self._show_detail())
@@ -523,6 +568,9 @@ class ProcessorWindow(QMainWindow):
         self.updater.engine_check = self.engine_outdated
         self.updater.auto_check_later()
         self.updater.show_state()
+        from .phone_remote import PhoneRemote
+        self.phone_remote = PhoneRemote(self)
+        QTimer.singleShot(1000, self.phone_remote.restore)
         QTimer.singleShot(1500, self._offer_engine_update)
         self.refresh()
         theme.on_change(self._on_theme)                   # 다크 ↔ 라이트: 블록 줄 색 (꺼진 줄 회색 · 전원 아이콘)
@@ -563,6 +611,7 @@ class ProcessorWindow(QMainWindow):
         self._viewing = on
         self.rail.setVisible(not on)
         self.head_right.setVisible(not on)
+        self._show_notice()
         self.apply_box.setVisible(not on)                # 적용 중인 장치 글은 숨기고, 오류 글만 (있을 때) 남김
         self.backdrop.set_interactive(on, self._empty_at if on else None)
 
@@ -654,7 +703,7 @@ class ProcessorWindow(QMainWindow):
         self.ed_ae_row.layout().setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.ed_ae_row)
         self.ed_profile = QComboBox()
-        self.ed_profile_open = QPushButton("개인화 보정 열기")
+        self.ed_profile_open = QPushButton("이 프로필 고치기…")
         role(self.ed_profile_open, "soft")
         self.ed_profile_row = QWidget()
         self.ed_profile_row.setLayout(button_row(muted_label("프로필"), self.ed_profile, None, self.ed_profile_open))
@@ -810,10 +859,79 @@ class ProcessorWindow(QMainWindow):
         if not engine_ctl.available():
             self.devices, self.info = [], engine_ctl.EngineInfo()
             return
+        self._dev_gen += 1
+        self._dev_stamp = engine_ctl.device_stamp()
         try:
             self.devices, self.info = engine_ctl.list_devices()
         except Exception as e:  # noqa: BLE001
             self.engine_lb.setText(f"장치 목록을 못 읽었어요: {e}")
+
+    # ---------- 켜 둔 동안 장치가 바뀜 (꽂기 · 빼기 · 기본 장치 · Windows 가 연결을 풂) ----------
+    def _check_devices(self):
+        """가볍게 보고, 달라졌으면 장치 목록을 뒤에서 다시 읽음."""
+        if self._dev_reading or not engine_ctl.available():
+            return
+        stamp = engine_ctl.device_stamp()
+        if stamp is None or stamp == self._dev_stamp:
+            return
+        self._dev_stamp, self._dev_reading, gen = stamp, True, self._dev_gen
+
+        def done(res, err):
+            self._dev_reading = False
+            if err is None and gen == self._dev_gen:       # 그사이 다른 곳에서 다시 읽었으면 그게 새것
+                self._devices_changed(*res)
+        self._run_bg(engine_ctl.list_devices, done)
+
+    def _devices_changed(self, devices: list, info):
+        if (devices, info) == (self.devices, self.info):
+            return
+        was, self.devices, self.info = self.info.installed, devices, info
+        if info.installed != was:
+            return self.refresh()
+        for d in devices:                                  # 블록 · 되돌리기는 안 건드리고 줄만 더함 (자리가 안 바뀌게 맨 끝에)
+            if d.attached and self.setup.chain_for(d.id) is None:
+                self.setup.chains.append(chains.Chain(d.id, d.label))
+        self._show_engine()
+        self._show_status()
+        self._refresh_chain_view()
+        self._show_notice()
+
+    def _find_notice(self) -> tuple | None:
+        """알릴 것 하나: (열쇠, 장치, 글, 단추). 풀린 장치 → EQ 가 안 걸린 기본 장치. '✕' 를 누른 것은 빼고."""
+        if not self.info.installed:
+            return None
+        off = set(ui_prefs.get("device_notice_off", None) or [])
+        again = {d.id.lower() for d in self.devices if d.attached} & off
+        if again:                                          # 다시 연결한 장치는 다음에 풀리면 또 알림
+            off -= again
+            ui_prefs.put("device_notice_off", sorted(off))
+        todo = [d for d in sorted(self.devices, key=lambda d: not d.default)
+                if not d.attached and d.kind != "asio" and d.id.lower() not in off]
+        for d in todo:
+            if d.backup:                                   # 우리가 연결해 뒀는데 밖에서 풀림 (직접 해제하면 기록도 지워짐)
+                why = ("Equalizer APO 가 이 장치를 가져갔어요" if "equalizerapo" in d.others else "Windows · 드라이버 업데이트 뒤에 생겨요")
+                return d.id.lower(), d, f"{d.label}: 연결이 풀려서 EQ 가 안 걸려요 ({why})", "다시 연결"
+        if todo and todo[0].default and any(d.attached for d in self.devices):
+            return todo[0].id.lower(), todo[0], f"{todo[0].label}: Windows 기본 장치인데 EQ 가 안 걸려 있어요", "연결하기"
+        return None
+
+    def _show_notice(self):
+        n = self._find_notice()
+        self._notice = None if n is None else (n[0], n[1].id)
+        if n is not None:
+            self.notice_lb.setText(n[2])
+            self.btn_notice.setText(n[3])
+        self.notice.setVisible(n is not None and not self._viewing)
+
+    def _notice_connect(self):
+        d = self._device(self._notice[1]) if self._notice else None
+        if d is not None and not d.attached:
+            self.connect_device(d)
+
+    def _notice_dismiss(self):
+        if self._notice:
+            ui_prefs.put("device_notice_off", sorted({*(ui_prefs.get("device_notice_off", None) or []), self._notice[0]}))
+        self._show_notice()
 
     def refresh(self):
         self.reload_devices()
@@ -826,8 +944,8 @@ class ProcessorWindow(QMainWindow):
                 if b is not None:
                     b.params["ae"] = before
             expanded = self.auto_expand_presets()       # 파일 통째 프리셋 → 한 블록 (안의 내용은 설정에서 바로)
-            if self.setup.vital_ab or self.setup.ai_ab:     # 원음과 비교하는 중에 앱이 꺼졌음 → 원래대로
-                self.setup.vital_ab, self.setup.ai_ab, expanded = False, "", True
+            if self.setup.vital_ab or self.setup.ai_ab or self.setup.raw_ab or self.setup.mr:     # 원음과 비교 · 노래방 중에 앱이 꺼졌음 → 원래대로
+                self.setup.vital_ab, self.setup.ai_ab, self.setup.raw_ab, self.setup.mr, expanded = False, "", False, 0.0, True
             if self.setup.rescued:                      # 설정 파일이 깨져 있었음 → 되살린 것을 바로 저장하고 알림
                 expanded, why = True, self.setup.rescued
                 QTimer.singleShot(0, lambda: QMessageBox.information(self, "설정을 되살렸어요", why + "\n\n"
@@ -844,7 +962,8 @@ class ProcessorWindow(QMainWindow):
                 self.setup.chains.append(chains.Chain(d.id, d.label))
         self._show_engine()
         self._show_status()
-        self._fill_chains()
+        self._fill_chains(self._first_chain())
+        self._show_notice()
         self._history = [(self.setup.to_json(), self._prof_snaps())]
         self.btn_undo.setEnabled(False)
         self._sync_spatial()
@@ -870,7 +989,12 @@ class ProcessorWindow(QMainWindow):
     def _show_power(self):
         on = self.chk_on.isChecked()
         self.chk_on.setIcon(power_icon("#FFFFFF" if on else theme.TEXT_OFF))
-        self.on_lb.setText("연결 전" if not self.info.installed else "EQ 켜짐" if on else "EQ 꺼짐 (원음)")
+        raw = self.setup.raw_ab
+        self.on_lb.setText("연결 전" if not self.info.installed else "원음 듣는 중" if on and raw else "EQ 켜짐" if on else "EQ 꺼짐 (원음)")
+        self.btn_ab.blockSignals(True)
+        self.btn_ab.setChecked(raw)
+        self.btn_ab.blockSignals(False)
+        self.btn_ab.setEnabled(on and self.info.installed)
 
     def _show_preamp(self):
         db = self.setup.preamp_for(self._chain())          # 자동이면 고른 장치의 값
@@ -1101,6 +1225,21 @@ class ProcessorWindow(QMainWindow):
             or ("" if c.device else "  ·  비어 있음")
         return f"{mark}  " + ("(꺼짐) " if not c.enabled else "") + name + tail
 
+    def _first_chain(self) -> int | None:
+        """앱을 켜고 처음 채울 때만: 지난번에 골라 둔 장치 줄 (그 줄이 없어졌으면 None = 하던 대로)."""
+        if self._device_restored:
+            return None
+        self._device_restored = True
+        last = ui_prefs.get("last_device", None)
+        if not isinstance(last, str):
+            return None
+        return next((i for i, c in enumerate(self.setup.chains) if c.device.lower() == last), None)
+
+    def _remember_device(self):
+        c = self._chain()
+        if c is not None and ui_prefs.get("last_device", None) != c.device.lower():
+            ui_prefs.put("last_device", c.device.lower())
+
     def _fill_chains(self, select: int | None = None):
         """장치 줄 목록: 블록이 있는 줄만 (+ 지금 고른 줄). 빈 줄은 '+ 장치 추가…' 메뉴에서 다시 골라요."""
         keep = self._chain_pos() if select is None else select
@@ -1114,22 +1253,27 @@ class ProcessorWindow(QMainWindow):
         for i in vis:
             self.chain_cb.addItem(self._chain_title(self.setup.chains[i]), i)
         self.chain_cb.insertSeparator(self.chain_cb.count())
-        self.chain_cb.addItem("+ 장치 추가…", "add")                  # 맨 밑칸: 누르면 장치 고르는 메뉴
+        self.chain_cb.addItem("+ 장치 추가…", "add")                  # 맨 밑 두 칸: 누르면 장치 고르는 메뉴
+        self.chain_cb.addItem("− 장치 빼기…", "remove")
         self.chain_cb.setCurrentIndex(max(0, self._cb_index(keep)))
         self._chain_idx = self.chain_cb.currentIndex()
         self.chain_cb.blockSignals(False)
         self._filling = False
+        if select is not None:
+            self._remember_device()
         self._show_preamp()
         self._fill_blocks()
 
     def _on_chain_cb(self, i: int):
-        if self.chain_cb.itemData(i) == "add":                    # '+ 장치 추가…' → 고르던 장치는 그대로 두고 메뉴
+        what = self.chain_cb.itemData(i)
+        if what in ("add", "remove"):                             # '+ 장치 추가…' · '− 장치 빼기…' → 고르던 장치는 그대로 두고 메뉴
             self.chain_cb.blockSignals(True)
             self.chain_cb.setCurrentIndex(getattr(self, "_chain_idx", 0))
             self.chain_cb.blockSignals(False)
-            QTimer.singleShot(0, self.show_device_menu)
+            QTimer.singleShot(0, self.show_device_menu if what == "add" else self.show_remove_menu)
             return
         self._chain_idx = i
+        self._remember_device()
         self._show_preamp()
         self._fill_blocks()
 
@@ -1138,6 +1282,28 @@ class ProcessorWindow(QMainWindow):
         m = QMenu(self)
         self._device_menu(m)
         m.exec(at.mapToGlobal(at.rect().bottomLeft()))
+
+    def show_remove_menu(self):
+        m = QMenu(self)
+        self._remove_menu(m)
+        m.exec(self.chain_cb.mapToGlobal(self.chain_cb.rect().bottomLeft()))
+
+    def _hooked(self, guid: str) -> engine_ctl.Device | None:
+        """엔진이 걸린 장치 (지금 안 꽂혀 있어도)."""
+        d = self._device(guid) or next((x for x in engine_ctl.unplugged(self.devices, self.info) if x.id.lower() == guid.lower()), None)
+        return d if d is not None and d.attached else None
+
+    def _remove_menu(self, m: QMenu):
+        """뺄 수 있는 장치: 줄이 있는 것 + 줄은 없지만 엔진이 걸린 것 (뽑아 둔 것도)."""
+        rows = {c.device.lower(): (c.device, c.name) for c in self.setup.chains if c.device}
+        for d in [x for x in self.devices if x.attached] + engine_ctl.unplugged(self.devices, self.info):
+            rows.setdefault(d.id.lower(), (d.id, d.label))
+        for guid, name in rows.values():
+            d = self._device(guid)
+            text = (d.label if d else name or guid).replace("&", "&&") + ("" if d else "  — 지금 없음")
+            m.addAction(text, lambda guid=guid: self.remove_device(guid))
+        if m.isEmpty():
+            m.addAction("뺄 장치가 없어요").setEnabled(False)
 
     def _refresh_chain_view(self):
         """목록 글자 · 고른 줄 상태만 다시 (선택은 그대로)."""
@@ -1162,6 +1328,7 @@ class ProcessorWindow(QMainWindow):
             t = f"{d.label}\n○ 연결 안 됨 — '장치 연결'을 누르면 이 장치에 걸려요."
         else:
             t = f"{d.label}\n" + " ".join(self._dev_state.get(d.id.lower(), ("◐", "연결됨")))
+        self._show_mode()
         none = c is not None and not c.device and not any(x.attached for x in self.devices)     # 처음: 장치 고르는 메뉴
         self.quick.set_device(t, "장치 연결…" if none else None if d is None else ("연결 해제" if d.attached else "장치 연결"),
                               d is not None and d.attached, first=none)
@@ -1196,7 +1363,7 @@ class ProcessorWindow(QMainWindow):
             m.addAction("연결 해제" if d.attached else "장치 연결", self.connect_selected)
         m.addAction(("블록 모두 켜기" if not c.enabled else "블록 모두 끄기"), self.toggle_chain)
         if c.device:
-            m.addAction("이 장치 빼기" if d is not None and d.attached else "이 장치 줄 삭제", self.remove_chain)
+            m.addAction("이 장치 빼기", self.remove_chain)
 
     def add_device(self, d: engine_ctl.Device):
         if d.attached:
@@ -1221,23 +1388,29 @@ class ProcessorWindow(QMainWindow):
 
     def remove_chain(self):
         c = self._chain()
-        if c is None or not c.device:
+        if c is not None and c.device:
+            self.remove_device(c.device)
+
+    def remove_device(self, guid: str):
+        """장치를 뺌: 엔진이 걸려 있으면 풀고 (뽑아 둔 장치도 — 안 풀면 다시 꽂을 때 또 걸림), 줄과 블록을 지움."""
+        c, d, cur = self.setup.chain_for(guid), self._hooked(guid), self._chain()
+        known = d or self._device(guid)
+        name = known.label if known is not None and known.present else c.name if c is not None else known.label if known else guid
+        cur = cur.device if cur is not None else ""
+        q = f"'{name}' 을(를) 뺄까요?"
+        if gone := [f"{t} {n}개" for t, n in (("블록", len(c.blocks)), ("모드", len(c.modes))) if n] if c is not None else []:
+            q += f"\n이 장치의 {' · '.join(gone)}도 지워요."
+        if d is not None:
+            q += "\n관리자 확인 창이 한 번 뜨고, 소리가 몇 초 끊겨요."
+        if QMessageBox.question(self, "장치 빼기", q) != QMessageBox.StandardButton.Yes:
             return
-        d = self._device(c.device)
-        if d is not None and d.attached:
-            q = f"{d.label} 에서 엔진을 빼고 원래 상태로 돌릴까요?" + (f"\n이 장치의 블록 {len(c.blocks)}개도 지워요." if c.blocks else "")
-            if QMessageBox.question(self, "장치 빼기", q) != QMessageBox.StandardButton.Yes:
-                return
-            if not self.disconnect_device(d):
-                return
-        elif QMessageBox.question(self, "장치 줄 삭제", f"'{c.name}' 줄과 그 안의 블록 {len(c.blocks)}개를 지울까요?") \
-                != QMessageBox.StandardButton.Yes:
+        if d is not None and not self.disconnect_device(d):
             return
-        c = self.setup.chain_for(c.device)
+        c = self.setup.chain_for(guid)
         if c is not None:
             self.setup.chains.remove(c)
-        self._fill_chains(select=0)
-        self._changed("뺐어요")
+        self._fill_chains(select=self._chain_index(cur))
+        self._changed("장치를 뺐어요")
 
     # ================= 블록 목록 =================
     def _rows(self) -> list[tuple[chains.Block, list, int, bool]]:
@@ -1938,6 +2111,7 @@ class ProcessorWindow(QMainWindow):
             w.setVisible(b is not None and b.kind == k and not multi)
         self.multi_w.setVisible(multi)
         self.detail_hint.setVisible(b is None)
+        self.btn_big.setVisible(b is not None or self._big is not None)
         title = "블록 설정"
         if b is not None:
             title = (b.label() if b.params.get("source") else (b.params.get("name") or "그룹")) if b.kind == "group" \
@@ -2004,10 +2178,11 @@ class ProcessorWindow(QMainWindow):
                 "그룹 안이라 파일을 통째로 걸어요. '블록으로 펼치기'를 누르면 그 자리에 블록으로 풀려요." if in_group else
                 "장치 · 조건(If)에 따라 채널을 바꾸는 줄이 있어서 파일을 통째로 걸어요 (그대로 엔진이 읽어요).")
         elif k == "vst":
-            self.ed_vst_name.setText(f"{p.get('name', '')}   ({p.get('kind', '')})\n{p.get('path', '')}")
+            self.ed_vst_name.setText(f"{p.get('name', '')}   ({p.get('kind', '')})\n{p.get('path', '')}" if p.get("path") else
+                                     "아직 플러그인을 안 골랐어요.")
             self.ed_vst_edit.setEnabled(self._editor is None and engine_ctl.vst_exe() is not None)
             if self._editor is None:
-                self.ed_vst_msg.setText("" if p.get("chunk") else
+                self.ed_vst_msg.setText("" if p.get("chunk") or not p.get("path") else
                                         "저장된 설정이 없어서 플러그인 기본값으로 돌아요 — '편집 창'에서 맞추고 닫으면 저장돼요.")
         elif k == "convolution":
             self.ed_conv_lb.setText(p.get("file") or "파일을 고르세요")
@@ -2191,7 +2366,7 @@ class ProcessorWindow(QMainWindow):
                 if not blocks:
                     continue
                 g = chains.Block.new("group", name=b.params["name"][:40], source=b.params["name"], ch=b.params.get("ch", ""))
-                g.enabled = b.enabled
+                g.enabled, g.id = b.enabled, b.id        # id 그대로: 모드에 적힌 켜짐이 이어지게
                 g.children = blocks
                 c.blocks[i] = g
                 n += 1
@@ -2362,7 +2537,7 @@ class ProcessorWindow(QMainWindow):
         if group is None:
             g = chains.Block.new("group", name=b.params.get("name", "프리셋")[:40], source=b.params.get("name", ""),
                                  ch=b.params.get("ch", ""))
-            g.enabled = b.enabled
+            g.enabled, g.id = b.enabled, b.id
             g.children = blocks
             lst[i] = g
             sel = g
@@ -2589,6 +2764,7 @@ class ProcessorWindow(QMainWindow):
     def _changed(self, msg: str = ""):
         if msg:
             toast(self, msg)
+        self._keep_modes()
         self._sync_spatial()
         self._save_timer.start()
         self._graph_timer.start()
@@ -2616,6 +2792,26 @@ class ProcessorWindow(QMainWindow):
         self._graph_timer.start()
         toast(self, "전역 EQ 켬" if on else "전역 EQ 끔 (원음)")
 
+    # ---------- 원음과 비교 (EQ 와 같은 크기로) ----------
+    def _setup_key(self) -> str:
+        """지금 설정 (비교 중이라는 것 · 앱이 스스로 다시 계산하는 자동 프리앰프는 빼고)."""
+        d = json.loads(self.setup.to_json())
+        for k in ("raw_ab",) + (("preamp_db", "preamp_dev") if self.setup.preamp_auto else ()):
+            d.pop(k, None)
+        return json.dumps(d)
+
+    def _compare(self, on: bool):
+        self._keep_modes()
+        self.setup.raw_ab = bool(on)
+        self._raw_key = self._setup_key() if on else ""
+        self._show_power()
+        toast(self, "원음 — 크기는 EQ 와 맞췄어요" if on else "EQ 를 다시 걸었어요")
+        self.apply(quiet=True)
+
+    def end_compare(self):
+        if self.setup.raw_ab:
+            self.btn_ab.setChecked(False)
+
     def _on_bypass(self, on: bool):
         self.setup.vst_bypass = bool(on)
         self._fill_blocks()
@@ -2629,22 +2825,29 @@ class ProcessorWindow(QMainWindow):
             if not quiet:
                 QMessageBox.information(self, "적용", "먼저 오른쪽 '장치 연결…'으로 듣는 장치를 연결해 주세요.")
             return False
+        self._keep_modes()
+        if self.setup.raw_ab and self._setup_key() != self._raw_key:      # 비교하다가 무언가 바꿈 → 바꾼 소리가 들리게 비교 끝
+            self.setup.raw_ab = False
+            self._show_power()
         if self._busy:
             self._again = True
             return True
         self._busy = True
         self._remember()
         setup = chains.Setup.from_json(self.setup.to_json())       # 스레드에 넘길 복사본
+        setup.key, setup.ahead = self.setup.key, self.setup.ahead      # 저장 안 하는 값
         info = self.info
         live = self._live_text() if setup.preamp_auto else ""
         folder = chains.folder_of(info)
         attached = [d.id.lower() for d in self.devices if d.attached]
+        m, c = self._eng_eq, self._chain()                         # 그래프를 엔진으로 재 뒀으면 (VST 까지) 그걸로 음량을 맞춤
+        measured = {c.device: m[2]} if setup.raw_ab and m is not None and c is not None and m[0] == self._graph_gen and m[1] is c else None
 
         def job():
             if setup.preamp_auto:                                  # 결과가 0 dB 를 넘는 만큼 내림
                 known = {s.guid.lower(): s.channels for s in engine_ctl.read_status(info)}
                 chains.set_auto_preamp(setup, folder, lambda: live, named_profile_text, {d: known.get(d, 0) for d in attached})
-            return chains.save(setup, info, profile_text=named_profile_text) + ((setup.preamp_db, setup.preamp_dev),)
+            return chains.save(setup, info, profile_text=named_profile_text, measured=measured) + ((setup.preamp_db, setup.preamp_dev),)
 
         def done(res, err):
             self._busy = False
@@ -2657,14 +2860,16 @@ class ProcessorWindow(QMainWindow):
                     self.setup.preamp_db, self.setup.preamp_dev = pre
                     self._show_preamp()
                     if self._history and not (self.points.dragging or self.stems.points.dragging):
-                        self._history[-1] = (self.setup.to_json(), self._history[-1][1])
+                        self._history[-1] = (self.snap_text(), self._history[-1][1])
                     self._graph_timer.start()
                 self.err_lb.setText("")
                 self.apply_lb.setText(f"보냈어요 ({time.strftime('%H:%M:%S')})" + (" · " + " · ".join(notes) if notes else ""))
                 self._applied_at = time.time() - 0.5
                 self._watch_left = 20
                 self._watch.start()
-                if not quiet:
+                if setup.raw_ab and notes:
+                    toast(self, notes[0], 4500)            # 크기를 다 못 맞춤
+                elif not quiet:
                     toast(self, "적용했어요")
             if self._again:
                 self._again = False
@@ -2676,14 +2881,19 @@ class ProcessorWindow(QMainWindow):
         return True
 
     # ---------- 되돌리기 ----------
+    def snap_text(self) -> str:
+        """되돌리기에 남길 설정 (비교 · 노래방 중이라는 것은 빼고)."""
+        s = self.setup
+        ab = s.vital_ab, s.ai_ab, s.raw_ab, s.mr
+        s.vital_ab, s.ai_ab, s.raw_ab, s.mr = False, "", False, 0.0
+        text = s.to_json()
+        s.vital_ab, s.ai_ab, s.raw_ab, s.mr = ab
+        return text
+
     def _remember(self):
         if self.points.dragging or self.stems.points.dragging or self._measuring:        # 점을 끄는 중: 놓았을 때 한 번만 남김 · 소음계로 재는 중
             return
-        s = self.setup
-        ab = s.vital_ab, s.ai_ab
-        s.vital_ab, s.ai_ab = False, ""                    # 비교하는 중이라는 것은 되돌리기에 안 남김
-        snap = (s.to_json(), self._prof_snaps())
-        s.vital_ab, s.ai_ab = ab
+        snap = (self.snap_text(), self._prof_snaps())
         if not self._history or self._history[-1] != snap:
             self._history.append(snap)
             del self._history[:-60]
@@ -2738,7 +2948,9 @@ class ProcessorWindow(QMainWindow):
             return
         self._history.pop()
         keep_c, keep_b = self._chain_pos(), self.block_list.currentRow()
+        mr, key, ahead = self.setup.mr, self.setup.key, self.setup.ahead
         self.setup = chains.Setup.from_json(self._history[-1][0])
+        self.setup.mr, self.setup.key, self.setup.ahead = mr, key, ahead      # 노래방은 되돌리기와 상관없음
         self._restore_profiles(self._history[-1][1])
         self._show_engine()
         self._fill_chains(select=keep_c)
@@ -2759,7 +2971,7 @@ class ProcessorWindow(QMainWindow):
         folder = chains.folder_of(self.info)
         try:
             s = chains.parse(Path(path).read_text("utf-8"), folder)
-            s.vital_ab, s.ai_ab = False, ""
+            s.vital_ab, s.ai_ab, s.raw_ab, s.mr = False, "", False, 0.0
             self._save_timer.stop()
             cur = folder / chains.CHAINS_JSON
             if self.setup.to_json() != s.to_json():       # 아직 저장 안 한 것까지 남기고
@@ -2807,7 +3019,7 @@ class ProcessorWindow(QMainWindow):
                 from ..state import AppState
                 from .autoeq_window import AutoEqWindow
                 from .tab_device import DeviceTab
-                self.ae = AutoEqWindow(DeviceTab(AppState(), personal=False), lambda *_: self.open_calibration())
+                self.ae = AutoEqWindow(DeviceTab(AppState(), personal=False))
                 self.ae.state.subscribe(self._on_ae_state)
             finally:
                 QApplication.restoreOverrideCursor()
@@ -2904,10 +3116,10 @@ class ProcessorWindow(QMainWindow):
         try:
             st = self._phone_state()
         except (OSError, ValueError) as e:
-            QMessageBox.warning(self, "폰으로 보내기", f"프로필을 못 읽었어요: {e}")
+            QMessageBox.warning(self, "폰으로 보정값 보내기", f"프로필을 못 읽었어요: {e}")
             return
         if st is None or (not st.all_filters() and not st.balance):
-            QMessageBox.information(self, "폰으로 보내기", "보낼 보정값이 없어요. 먼저 Auto EQ 로 기기 측정을 고르거나 "
+            QMessageBox.information(self, "폰으로 보정값 보내기", "보낼 보정값이 없어요. 먼저 Auto EQ 로 기기 측정을 고르거나 "
                                                       "개인화 프로필을 가져오세요.")
             return
         self._spatial_into(st)
@@ -3168,7 +3380,7 @@ class ProcessorWindow(QMainWindow):
 
     def _kick_engine_graph(self):
         req = getattr(self, "_eng_req", None)
-        if req is None or getattr(self, "_eng_running", False) or self._busy or self._save_timer.isActive():
+        if req is None or getattr(self, "_eng_running", False) or self._busy or self._save_timer.isActive() or self.setup.raw_ab:
             return                                         # 저장이 끝나면 apply 가 다시 부름
         self._eng_req = None
         gen, c, r = req
@@ -3181,14 +3393,23 @@ class ProcessorWindow(QMainWindow):
 
         def done(res, err):
             self._eng_running = False
-            if gen == self._graph_gen and self._chain() is c:
+            if self.setup.raw_ab:                          # 재는 사이에 '원음과 비교'를 켬 → 원음을 쟀을 수 있으니 끝난 뒤 다시
+                self._eng_req = self._eng_req or req
+            elif gen == self._graph_gen and self._chain() is c:
                 db, msg = res if res else (None, str(err))
                 if db is None:
                     self._draw_graph(c, r.db, r.preamp, r.skipped, f"엔진으로 재지 못했어요: {msg}")
                 else:
                     db.setdefault("R", db["L"])
                     cross = {k: db.pop(k) for k in ("LR", "RL") if k in db}
-                    self._draw_graph(c, db, r.preamp, self._stems_skip, "VST 까지 포함해 잰 결과", cross)
+                    # 반대쪽으로 넘어가는 소리가 있으면(크로스피드) 같은 쪽 곡선만으로는 크기를 알 수 없음 → 파이썬 곡선으로 맞춤
+                    crossed = any(float(np.max(v)) > self.CROSS_FLOOR for v in cross.values())
+                    self._eng_eq = None if crossed else (gen, c, (db["L"], db["R"]))
+                    note = "VST 까지 포함해 잰 결과"
+                    if chains.ripples(self.setup, c):      # (음량을 맞추는 _eng_eq 는 잰 그대로)
+                        db, cross = ({k: chains.smooth(v, 9) for k, v in x.items()} for x in (db, cross))
+                        note += " (1/6 옥타브로 부드럽게)"
+                    self._draw_graph(c, db, r.preamp, self._stems_skip, note, cross)
             self._kick_engine_graph()
         self._run_bg(lambda: ar.engine_response(cfg, GRID, guid, chs), done)
 
@@ -3228,7 +3449,7 @@ class ProcessorWindow(QMainWindow):
         else:
             p.set_curve("eq_l", None, theme.ACCENT)
             p.set_curve("eq_r", None, theme.BLUE)
-            p.set_curve("eq", eq["L"], theme.ACCENT, 2, name="EQ")
+            p.set_curve("eq", eq["L"], theme.ACCENT, 2.6, name="EQ", fill=True)
         self.points.merge_with(None if two else eq["L"])   # 고른 블록 선이 EQ 선과 같은 모양이면 EQ 선 하나로
         g = self._graph_measurement(c)
         self.btn_graph_clear.setVisible(g is not None)
@@ -3372,32 +3593,126 @@ class ProcessorWindow(QMainWindow):
         self.chk_bypass.setChecked(not self.setup.vst_bypass)
         return self.setup.vst_bypass
 
+    def _listening(self) -> str:
+        """지금 듣는 장치 (id): 연결한 장치 가운데 소리가 나는 것 → Windows 기본 장치 → '보정' 탭에서 고른 것."""
+        att = sorted((d for d in self.devices if d.attached), key=lambda d: not d.default)
+        for d in att:
+            try:
+                lv = self._meter_reader.read(d.id)
+            except (OSError, ValueError):
+                lv = None
+            if lv is not None and max(lv.inp, default=0.0) > 0.001:      # -60 dB
+                return d.id
+        if att and att[0].default:
+            return att[0].id
+        c = self._chain()
+        return c.device if c is not None else ""
+
+    # ---------- 모드 ----------
+    def _keep_modes(self):
+        for c in self.setup.chains:
+            chains.keep_mode(c)
+
+    def use_mode(self, c: chains.Chain, mode_id: str) -> str | None:
+        """모드로 바꾸고 바로 적용. 모드 이름 (없는 모드가면 None)."""
+        s = chains.use_mode(c, mode_id)
+        if s is None:
+            return None
+        c.enabled = True                                   # '블록 모두 끄기' 해 둔 장치여도 고른 모드가 들리게
+        self.setup.vital_ab = False
+        self._fill_blocks()
+        self.stems.tick()
+        self._sync_spatial()
+        self.apply(quiet=True)
+        toast(self, f"모드: {s.name}" + (f" · {c.name}" if c.device and sum(bool(x.modes) for x in self.setup.chains) > 1 else ""))
+        return s.name
+
+    def tick_apps(self):
+        """모드에 정해 둔 프로그램이 켜지고 꺼졌는지 (정해 둔 게 없으면 안 봄)."""
+        if not self._ready_apps():
+            return
+        names = auto_mode.running()
+        if names is None:
+            return
+        for c, mode_id in self.auto_mode.step(self.setup, names):
+            self.use_mode(c, mode_id)
+        back = self.auto_mode.saved()
+        if back != (ui_prefs.get("mode_auto") or {}):
+            ui_prefs.put("mode_auto", back)
+
+    def _ready_apps(self) -> bool:
+        """모드를 고치는 중 · 소음계로 재는 중 · 점을 끄는 중에는 다음 번에."""
+        return (self.auto_mode.used(self.setup) or bool(self.auto_mode.saved())) and self.can_switch()
+
+    def can_switch(self) -> bool:
+        """저절로 (프로그램에 따라 · 폰 리모컨) 모드를 바꿔도 되는 때."""
+        return self.modes.editor is None and not (self._measuring or self.points.dragging or self.stems.points.dragging)
+
+    def mode_at(self, i: int) -> str | None:
+        """단축키 Ctrl+Alt+1~9: 지금 듣는 장치의 i 번째 모드로."""
+        c = chains.mode_chain(self.setup, self._listening())
+        return self.use_mode(c, c.modes[i].id) if c is not None and 0 <= i < len(c.modes) else None
+
+    def _mode_menu(self, m: QMenu | None = None, device: str | None = None) -> QMenu:
+        """모드 고르기 (왼쪽 띠 · 트레이): 그 장치의 모드, 이어서 '모든 장치'의 모드."""
+        m = m or QMenu(self)
+        c = self._chain() if device is None else self.setup.chain_for(device)
+        main = self.setup.main_chain()
+        both = [x for x in ((c, main) if c is not main else (main,)) if x is not None and x.modes]
+        for x in both:
+            if len(both) > 1:
+                m.addAction(x.name if x.device else "모든 장치").setEnabled(False)
+            hot = x is chains.mode_chain(self.setup, self._listening())
+            for i, s in enumerate(x.modes):
+                key = s.key or (f"Ctrl+Alt+{i + 1}" if hot and i < 9 else "")
+                a = m.addAction(s.name.replace("&", "&&") + (f"\t{key}" if key else ""), lambda *_a, x=x, s=s: self.use_mode(x, s.id))
+                a.setCheckable(True)
+                a.setChecked(s.id == x.mode)
+        return m
+
+    def _show_mode(self):
+        """왼쪽 띠의 모드 이름 · 모드 탭 · 단축키 (모드를 안 만들었으면 아무것도 안 보임)."""
+        c = self._chain()
+        c = c if c is not None and c.modes else self.setup.main_chain()
+        s = chains.mode_of(c)
+        name = s.name if s is not None else "모드 고르기"
+        self.btn_mode.setText(self.btn_mode.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, 76).replace("&", "&&"))
+        self.btn_mode.setToolTip(f"모드: {name}" + (f" ({c.name if c.device else '모든 장치'})" if s is not None else "") + "\n누르면 다른 모드로 바꿔요")
+        self.btn_mode.setVisible(bool(c.modes))
+        self.modes.refresh()
+        self.tray.set_modes(max(len(x.modes) for x in self.setup.chains), tuple((m.id, m.key) for x in self.setup.chains for m in x.modes if m.key))
+
     def cycle_profile(self) -> str | None:
-        name = chains.cycle_profile(self.setup, [f.stem for f in list_profiles()])
+        name = chains.cycle_profile(self.setup, [f.stem for f in list_profiles()], self._listening())
         if name is not None:
             self._fill_blocks()
             self.apply(quiet=True)
         return name
 
     def set_profile(self, name: str):
-        for _c, b in self.setup.blocks("profile"):
+        b = chains.profile_block(self.setup, self._listening())
+        if b is not None:
             b.params["profile"] = name
             b.enabled = True
-            break
         else:
             self.setup.main_chain().blocks.insert(0, chains.Block.new("profile", profile=name, ae={}))
         self._fill_blocks()
         self.apply(quiet=True)
 
     def current_profile(self) -> str | None:
-        for _c, b in self.setup.blocks("profile", True):
-            return b.params.get("profile") or chains.LIVE
-        return None
+        b = chains.profile_block(self.setup, self._listening())
+        return b.params.get("profile") or chains.LIVE if b is not None and b.enabled else None
 
     # ================= 닫기 =================
     # ---------- 탭 ----------
-    def add_page(self, name: str, widget: QWidget) -> int:
-        """위 탭 하나 더 ('보정' · 'DSP' · 앞으로 늘어날 기능)."""
+    def add_page(self, name: str, widget: QWidget, scroll: bool = False) -> int:
+        """위 탭 하나 더 ('보정' · 'DSP' · 앞으로 늘어날 기능). scroll: 큰 탭 하나 때문에 창 전체가 못 줄어들지 않게, 모자란 만큼 스크롤."""
+        if scroll:
+            area = QScrollArea()
+            area.setWidgetResizable(True)
+            area.setFrameShape(QFrame.Shape.NoFrame)
+            area.setWidget(widget)
+            widget = area
         self.pages.addWidget(widget)
         return self.tabs.addTab(name)
 
@@ -3440,7 +3755,9 @@ class ProcessorWindow(QMainWindow):
         if ok:
             self._engine_old = None
             self._meter_reader.close()
-            toast(self, "엔진을 새 버전으로 바꿨어요")
+            self.apply(quiet=True)                      # 새 엔진이 읽는 눈금으로 설정을 다시 씀 (Vital DSP)
+            wall = {"wallpaper32.exe", "wallpaper64.exe"} & (auto_mode.running() or set())      # 소리 서비스가 다시 시작되면 예전 연결을 붙들고 있음
+            toast(self, "엔진을 새 버전으로 바꿨어요" + ("\n월페이퍼가 음악에 반응하지 않으면 월페이퍼 엔진을 껐다 켜 주세요" if wall else ""), 7000 if wall else 2200)
         self.updater.show_state()
         return ok
 
@@ -3483,6 +3800,8 @@ class ProcessorWindow(QMainWindow):
 
     def hideEvent(self, e):
         super().hideEvent(e)
+        if not e.spontaneous():                         # 트레이로: 단추가 안 보이는데 원음으로 남지 않게 (최소화는 그대로)
+            self.end_compare()
         self._meter_shown = False
         self.run_meter()
 
@@ -3548,13 +3867,15 @@ class ProcessorWindow(QMainWindow):
             self.cal.hide()
         if self.ae is not None:
             self.ae.hide()
-        if (self.setup.vital_ab or self.setup.ai_ab) and self.info.installed:      # 비교하다가 끄면 다시 걸어 두고
-            self.setup.vital_ab, self.setup.ai_ab = False, ""
+        if (self.setup.vital_ab or self.setup.ai_ab or self.setup.raw_ab or self.setup.mr) and self.info.installed:      # 비교 · 노래방 중에 끄면 다시 걸어 두고
+            self.setup.vital_ab, self.setup.ai_ab, self.setup.raw_ab, self.setup.mr = False, "", False, 0.0
             try:
                 chains.save(self.setup, self.info, profile_text=named_profile_text)
             except OSError:
                 pass
+        self.phone_remote.shutdown()
         self.stems.shutdown()
+        self.level.shutdown()
         self.lyrics.shutdown()
         self.backdrop.shutdown()
         tray.shutdown()

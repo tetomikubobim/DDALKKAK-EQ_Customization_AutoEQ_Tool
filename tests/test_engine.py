@@ -11,6 +11,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+os.environ["APPDATA"] = tempfile.mkdtemp()             # chains.save 가 백업을 남기므로 사용자의 진짜 폴더를 안 쓰게
 
 from app.core import engine_ctl  # noqa: E402
 from app.core.balance import ChannelEQ  # noqa: E402
@@ -278,7 +279,7 @@ def test_meter_reader():
     assert ctypes.sizeof(engine_ctl._MeterShm) == 24 + 64 + 32 and ctypes.sizeof(engine_ctl._MeterBands) == 8 + 48 * 4
     guid = "{AAAA-%d}" % os.getpid()
     name = f"Local\\DDALKKAK_EQ_meter_aaaa-{os.getpid()}_post-mix"
-    h = k.CreateFileMappingW(ctypes.c_void_p(-1), None, 0x04, 0, ctypes.sizeof(engine_ctl._MeterShm) + ctypes.sizeof(engine_ctl._MeterBands), name)
+    h = k.CreateFileMappingW(ctypes.c_void_p(-1), None, 0x04, 0, sum(ctypes.sizeof(x) for x in (engine_ctl._MeterShm, engine_ctl._MeterBands, engine_ctl._MeterLevel)), name)
     assert h
     v = k.MapViewOfFile(h, 0x0002, 0, 0, 0)
     shm = engine_ctl._MeterShm.from_address(v)
@@ -298,8 +299,14 @@ def test_meter_reader():
         b.seq, b.v[0], b.v[47], b.v[3] = 1, 0.5, 0.25, float("nan")
         lv = r.read(guid)
         assert len(lv.bands) == 48 and lv.bands[0] == 0.5 and lv.bands[47] == 0.25 and lv.bands[3] == 0.0
+        # 버전 3: 곡 음량 맞춤이 잰 칸
+        assert r.level(guid) is None and ctypes.sizeof(engine_ctl._MeterLevel) == 8 + 64 * 8
+        x = engine_ctl._MeterLevel.from_address(v + ctypes.sizeof(engine_ctl._MeterShm) + ctypes.sizeof(engine_ctl._MeterBands))
+        shm.version, x.seq, x.gain, x.v[63], x.peak[0] = 3, 70, -2.5, 0.125, 0.75
+        seq, gain, ms, peak = r.level(guid)
+        assert (seq, gain, len(ms), ms[63], peak[0]) == (70, -2.5, 64, 0.125, 0.75)
         shm.tick = k.GetTickCount64() - 5000
-        assert r.read(guid) is None, "오래된 값 = 소리 없음"
+        assert r.read(guid) is None and r.level(guid) is None, "오래된 값 = 소리 없음"
         shm.tick = k.GetTickCount64()
         assert r.read(guid) is not None and r.read("{other}") is None
     finally:
@@ -307,6 +314,32 @@ def test_meter_reader():
         k.UnmapViewOfFile(v)
         k.CloseHandle(h)
 
+
+
+def test_level_writer():
+    """곡 음량 맞춤: 앱이 엔진의 제어 메모리(engine/apo/Level.h 의 CtlShm)에 크기를 씀. 엔진이 없으면 아무 일도 없음."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    import struct
+    k = engine_ctl.MeterReader()._k32
+    k.CreateFileMappingW.restype = ctypes.c_void_p
+    k.CreateFileMappingW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_wchar_p]
+    guid = "{BBBB-%d}" % os.getpid()
+    w = engine_ctl.LevelWriter()
+    assert w.write(guid, -3, 100) is False
+    h = k.CreateFileMappingW(ctypes.c_void_p(-1), None, 0x04, 0, 72, f"Local\\DDALKKAK_EQ_ctl_bbbb-{os.getpid()}_post-mix")
+    v = k.MapViewOfFile(h, 0x0002, 0, 0, 0)
+    try:
+        assert ctypes.sizeof(engine_ctl._CtlShm) in (64, 72) and w.write(guid, -3, 100) is False, "엔진이 아직 준비 안 됨"
+        ctypes.memmove(v, struct.pack("<II", engine_ctl.CTL_MAGIC, 1), 8)
+        assert w.write(guid, -3.5, 150) and w.write(guid.upper(), -3.5, 150) and len(w._open) == 1
+        gain, glide, tick = struct.unpack("<fIQ", ctypes.string_at(v + 8, 16))
+        assert (gain, glide) == (-3.5, 150) and abs(tick - k.GetTickCount64()) < 1000
+    finally:
+        w.close()
+        k.UnmapViewOfFile(v)
+        k.CloseHandle(h)
 
 
 def test_engine_update_detect():

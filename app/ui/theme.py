@@ -24,6 +24,10 @@ LIGHT = dict(
     ACCENT_SOFT="#FBE7EA",
     ACCENT_SOFT2="#F7D3D9",  # 옅은 로즈 호버
     ACCENT_OFF="#EEC3C9",    # 꺼진 primary 버튼
+    ACCENT_TOP="#EA6878",    # 채운 버튼 · 노브 호의 밝은 쪽 (위에서 아래로 ACCENT 까지)
+    ACCENT_TEXT="#B53547",   # 옅은 로즈 바탕 위 글자
+    KNOB_TOP="#FFFFFF",      # 노브 몸통 (위 → 아래)
+    KNOB_BOTTOM="#E9E9EF",
     ORANGE_SOFT="#FFF4E5",   # 주의 안내 바탕
     ORANGE_LINE="#F6DDBA",
     BLUE_SOFT="#EAF2FC",     # 정보 안내 바탕
@@ -47,6 +51,7 @@ LIGHT = dict(
     ORANGE="#B04F00",
     RED="#D70015",
     BLUE="#0062C4",
+    PICK="#C27A00",          # 그래프에서 고른 블록만의 선 (EQ 왼쪽 = ACCENT · 오른쪽 = BLUE 와 안 겹치게)
 )
 DARK = dict(
     BG="#161618", SURFACE="#2A2A2D", SIDEBAR="#1F1F22", CARD="#232326",
@@ -55,12 +60,13 @@ DARK = dict(
     TEXT="#F2F2F7", TEXT2="#C9C9CF", TEXT3="#9A9AA1", TEXT_OFF="#6C6C73", TEXT_GHOST_OFF="#5E5E65",
     ACCENT="#E5566A", ACCENT_HOVER="#EE6A7C", ACCENT_PRESS="#CC4658",
     ACCENT_SOFT="#47262D", ACCENT_SOFT2="#583039", ACCENT_OFF="#5C3A40",
+    ACCENT_TOP="#EC6A7C", ACCENT_TEXT="#FFA3B0", KNOB_TOP="#55555C", KNOB_BOTTOM="#303035",
     ORANGE_SOFT="#3A2D1C", ORANGE_LINE="#5A4424", BLUE_SOFT="#1C2A3B", BLUE_LINE="#2D4562",
     RED_SOFT="#3D1F23", RED_LINE="#6A2E36",
     GRID="#303034", GROOVE="#45454B", GROOVE_OFF="#38383D", HANDLE="#E8E8ED", HANDLE_LINE="#6A6A70",
     SCROLL="#4A4A50", SCROLL_HOVER="#5E5E65", TIP_BG="#3A3A3F", TIP_TEXT="#F2F2F7",
-    PLOT_BG="#1E1E21", PLOT_AXIS="#55555C", INK="#EDEDF2", GRAY_CURVE="#9A9AA1",
-    GREEN="#5CCB78", ORANGE="#FFA54A", RED="#FF6B6B", BLUE="#5AA6FF",
+    PLOT_BG="#232326", PLOT_AXIS="#55555C", INK="#EDEDF2", GRAY_CURVE="#9A9AA1",
+    GREEN="#5CCB78", ORANGE="#FFA54A", RED="#FF6B6B", BLUE="#5AA6FF", PICK="#FFC24A",
 )
 DARK_MODE = False
 globals().update(LIGHT)
@@ -70,6 +76,12 @@ SP1, SP2, SP3, SP4, SP5 = 4, 8, 12, 16, 24
 RADIUS = 10               # 버튼 · 입력칸
 RADIUS_CARD = 14
 PAGE_MARGIN = 22
+
+# ---- 노래방 점수판 (밝게 · 어둡게와 상관없이 늘 어두운 무대) ----
+KARA_BG, KARA_TEXT, KARA_PANEL = "#0B0912", "#FFFFFF", ("#251B3A", "#120E1E")
+KARA_TIERS = {"100": ("#FFB300", "#FFF0A0"), "90": ("#FF4F81", "#FFC46B"), "70": ("#E5566A", "#FF9FC0"), "50": ("#3FA9F5", "#7DF0D8"),
+              "30": ("#6C7BD9", "#A8C4FF"), "0": ("#5B6B8C", "#9FB3D1"), "none": ("#8A8FA3", "#D5D9E6")}      # (진한 색, 밝은 색)
+KARA_CONFETTI = ("#FF4F81", "#FFC93C", "#4DD8C8", "#5AA6FF", "#B388FF", "#FFFFFF")
 
 FONT_FAMILIES = ["Segoe UI", "Noto Sans KR", "Malgun Gothic"]   # 영문은 Segoe, 한글은 Noto → 맑은 고딕
 
@@ -84,6 +96,8 @@ QToolTip {{ background: {TIP_BG}; color: {TIP_TEXT}; border: none; padding: 7px 
 /* ---- 사이드바 ---- */
 QWidget#sidebar {{ background: {SIDEBAR}; border-right: 1px solid {LINE}; }}
 QLabel#appTitle {{ font-size: 20px; font-weight: 800; color: {TEXT}; padding: 4px 10px 0 10px; }}
+QLabel#mainTitle {{ font-size: 21px; font-weight: 800; padding: 0 0 2px 4px; }}
+QLabel#mainVer {{ font-size: 11px; color: {TEXT3}; padding: 6px 0 0 0; }}
 QLabel#appSub {{ font-size: 11px; color: {TEXT3}; padding: 0 10px 12px 10px; }}
 QLabel#navHeader {{ font-size: 11px; font-weight: 700; color: {TEXT3}; padding: 12px 10px 6px 10px; }}
 QListWidget#nav {{ background: transparent; border: none; outline: 0; padding: 0; }}
@@ -99,13 +113,14 @@ QLabel[role="muted"] {{ color: {TEXT3}; font-size: 12px; }}
 /* ---- 글자 ---- */
 QLabel {{ background: transparent; }}
 QLabel[role="hint"] {{ color: {TEXT2}; font-size: 12px; }}
-QLabel[role="heading"] {{ font-size: 20px; font-weight: 800; margin: 2px 0 2px 0; }}
+QLabel[role="heading"] {{ font-size: 20px; font-weight: 800; padding: 2px 0; qproperty-indent: 0; }}
 QLabel[role="section"] {{ font-size: 14px; font-weight: 700; }}
 QLabel[role="title"] {{ font-size: 17px; font-weight: 700; }}
 QLabel[role="callout"] {{ color: {ORANGE}; background: {ORANGE_SOFT}; border: 1px solid {ORANGE_LINE};
                          border-radius: {RADIUS}px; padding: 9px 12px; font-weight: 600; }}
 QLabel[role="info"] {{ color: {BLUE}; background: {BLUE_SOFT}; border: 1px solid {BLUE_LINE};
                       border-radius: {RADIUS}px; padding: 9px 12px; }}
+QFrame#notice {{ background: {ORANGE_SOFT}; border: 1px solid {ORANGE_LINE}; border-radius: {RADIUS}px; }}
 QLabel[role="help"] {{ color: {TEXT3}; font-weight: 700; }}
 QLabel[role="help"]:hover {{ color: {ACCENT}; }}
 
@@ -121,12 +136,13 @@ QPushButton:checked:hover {{ background: {ACCENT_HOVER}; border-color: {ACCENT_H
 QPushButton:disabled {{ background: {FILL}; color: {TEXT_OFF}; border-color: {FILL}; }}
 QPushButton[role="small"] {{ padding: 4px 0; font-size: 14px; font-weight: 700; }}
 QPushButton[role="primary"] {{
-    background: {ACCENT}; color: white; font-weight: 700; padding: 7px 18px; border: 1px solid {ACCENT};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {ACCENT_TOP}, stop:1 {ACCENT});
+    color: white; font-weight: 700; padding: 7px 18px; border: 1px solid {ACCENT};
 }}
 QPushButton[role="primary"]:hover {{ background: {ACCENT_HOVER}; border-color: {ACCENT_HOVER}; }}
 QPushButton[role="primary"]:pressed {{ background: {ACCENT_PRESS}; }}
 QPushButton[role="primary"]:disabled {{ background: {ACCENT_OFF}; color: white; border-color: {ACCENT_OFF}; }}
-QPushButton[role="soft"] {{ background: {ACCENT_SOFT}; color: {ACCENT_PRESS}; border: 1px solid {ACCENT_SOFT}; font-weight: 600; }}
+QPushButton[role="soft"] {{ background: {ACCENT_SOFT}; color: {ACCENT_TEXT}; border: 1px solid {ACCENT_SOFT}; font-weight: 600; }}
 QPushButton[role="soft"]:hover {{ background: {ACCENT_SOFT2}; border-color: {ACCENT_SOFT2}; }}
 QPushButton[role="ghost"] {{ background: transparent; border: 1px solid transparent; color: {TEXT2}; }}
 QPushButton[role="ghost"]:hover {{ background: {FILL}; color: {TEXT}; }}
@@ -138,6 +154,18 @@ QPushButton[role="soft"]:checked, QPushButton[role="ghost"]:checked {{ backgroun
 
 QWidget#actRow QPushButton {{ padding: 6px 11px; }}
 QPushButton#cardBtn {{ padding: 4px 6px; }}
+QFrame#stepper {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: {RADIUS}px; }}
+QFrame#stepper QPushButton {{ min-height: 30px; padding: 0; }}
+QLabel#stepName {{ color: {TEXT2}; }}
+QLabel#stepValue {{ color: {TEXT}; }}
+QFrame#modeCard {{ background: {CARD}; border: 2px solid {LINE}; border-radius: {RADIUS_CARD}px; }}
+QFrame#modeCard:hover, QFrame#modeCard:focus {{ border-color: {BORDER_HOVER}; }}
+QPushButton#modeDev {{ padding: 3px 9px; background: {FILL}; border: 1px solid {FILL}; color: {TEXT2}; font-size: 12px; }}
+QPushButton#modeDev:hover {{ background: {FILL_HOVER}; color: {TEXT}; }}
+QFrame#modeCard[on="true"] {{ background: {ACCENT_SOFT}; border-color: {ACCENT}; }}
+QLabel#modeChip {{ background: {ACCENT}; color: white; border-radius: 11px; padding: 0 9px; font-size: 12px; font-weight: 700; }}
+QPushButton#modeAdd {{ min-height: 380px; background: transparent; border: 2px dashed {BORDER}; border-radius: {RADIUS_CARD}px; color: {TEXT2}; font-size: 14px; font-weight: 600; }}
+QPushButton#modeAdd:hover {{ border-color: {ACCENT}; color: {ACCENT_TEXT}; }}
 QWidget#peqRow {{ border-radius: 8px; }}
 QWidget#peqRow[selected="true"] {{ background: {ACCENT_SOFT}; }}
 QPushButton#bigBtn {{ font-size: 15px; padding: 11px 30px; border-radius: 12px; }}
@@ -156,7 +184,7 @@ QComboBox[role="compact"]::drop-down {{ width: 18px; }}
 QSpinBox[role="compact"], QDoubleSpinBox[role="compact"] {{ padding-left: 5px; padding-right: 18px; }}
 QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: center right; width: 26px; border: none; }}
 QComboBox::down-arrow {{ image: url("{icons}/down.svg"); width: 10px; height: 6px; }}
-QSpinBox, QDoubleSpinBox {{ padding-right: 22px; }}
+QSpinBox, QDoubleSpinBox {{ padding-right: 22px; qproperty-alignment: "AlignCenter"; }}      /* 왼쪽 여백은 안 먹어서 테두리에 붙음 */
 QSpinBox::up-button, QDoubleSpinBox::up-button {{
     subcontrol-origin: border; subcontrol-position: top right; width: 20px; border: none;
     border-top-right-radius: {RADIUS}px; background: transparent; margin-top: 2px;
@@ -185,6 +213,7 @@ QCheckBox::indicator:hover {{ border-color: {ACCENT}; }}
 QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; image: url("{icons}/check.svg"); }}
 QCheckBox::indicator:disabled {{ background: {FILL}; border-color: {LINE}; }}
 
+QSlider:horizontal {{ min-height: 22px; }}      /* 손잡이 위아래가 안 잘리게 */
 QSlider::groove:horizontal {{ height: 4px; background: {GROOVE}; border-radius: 2px; }}
 QSlider::sub-page:horizontal {{ background: {ACCENT}; border-radius: 2px; }}
 QSlider::sub-page:horizontal:disabled {{ background: {GROOVE_OFF}; }}
@@ -206,10 +235,10 @@ QToolButton#power {{
     min-width: 24px; max-width: 24px; min-height: 24px; max-height: 24px; padding: 0; border-radius: 12px;
     border: 1px solid {LINE}; background: {SURFACE}; color: {TEXT_OFF}; font-size: 13px; font-weight: 700;
 }}
-QToolButton#power:checked {{ background: {ACCENT}; border-color: {ACCENT}; color: #FFFFFF; }}
+QToolButton#power:checked {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {ACCENT_TOP}, stop:1 {ACCENT}); border-color: {ACCENT}; color: #FFFFFF; }}
 QToolButton#power:hover {{ border-color: {ACCENT}; }}
 QToolButton#bigPower {{ background: {FILL}; border: 2px solid {BORDER}; border-radius: 29px; }}
-QToolButton#bigPower:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
+QToolButton#bigPower:checked {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {ACCENT_TOP}, stop:1 {ACCENT}); border: 4px solid {ACCENT_SOFT2}; }}
 QToolButton#bigPower:hover {{ border-color: {ACCENT}; }}
 QToolButton#bigPower:disabled {{ background: {FILL}; border-color: {LINE}; }}
 QToolButton#chBox {{ min-width: 16px; padding: 2px 5px; border-radius: 6px; font-weight: 600; font-size: 12px;
@@ -247,14 +276,15 @@ QGroupBox::title {{
 }}
 QFrame#card {{ background: {CARD}; border: 1px solid {LINE}; border-radius: {RADIUS_CARD}px; }}
 QTabWidget::pane {{ border: none; background: {BG}; }}
-QTabBar#mainTabs::tab {{ background: transparent; color: {TEXT2}; border: none; border-radius: 0; padding: 6px 4px 7px 4px;
-    margin-right: 18px; font-size: 15px; font-weight: 700; border-bottom: 3px solid transparent; }}
-QTabBar#mainTabs::tab:selected {{ color: {TEXT}; border-bottom: 3px solid {ACCENT}; }}
-QTabBar#mainTabs::tab:hover {{ color: {ACCENT}; }}
+QTabBar#mainTabs::tab {{ background: transparent; color: {TEXT2}; border: none; border-radius: 16px; padding: 6px 15px 7px 15px;
+    margin-right: 4px; font-size: 14px; font-weight: 700; }}
+QTabBar#mainTabs::tab:selected {{ background: {ACCENT_SOFT}; color: {ACCENT_TEXT}; }}
+QTabBar#mainTabs::tab:hover:!selected {{ background: {FILL_HOVER}; color: {TEXT}; }}
 QTabBar::tab {{ background: {FILL}; border-radius: 8px; padding: 6px 14px; margin-right: 4px; }}
 QTabBar::tab:selected {{ background: {ACCENT}; color: white; }}
 QScrollArea {{ border: none; background: transparent; }}
 QScrollArea > QWidget > QWidget {{ background: transparent; }}
+QAbstractScrollArea::corner {{ background: transparent; border: none; }}
 QSplitter::handle {{ background: transparent; }}
 QSplitter::handle:horizontal {{ width: 8px; }}
 QSplitter::handle:vertical {{ height: 8px; }}

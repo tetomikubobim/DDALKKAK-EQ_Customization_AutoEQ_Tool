@@ -23,6 +23,7 @@ from .tab_export import ExportTab
 from .music import MusicStore
 from . import theme
 from .theme import role
+from .common import ElideCombo
 
 
 class CalibrationWindow(QMainWindow):
@@ -84,7 +85,7 @@ class CalibrationWindow(QMainWindow):
             return role(QLabel(text), "muted")
 
         bar.addWidget(muted("프로필"))
-        self.profile_cb = QComboBox()
+        self.profile_cb = ElideCombo()
         self.profile_cb.setMinimumWidth(150)
         self._shrinkable(self.profile_cb, 14)
         bar.addWidget(self.profile_cb)
@@ -108,7 +109,7 @@ class CalibrationWindow(QMainWindow):
         bar.addStretch(1)
         # ---- 재생 묶음 (오른쪽) ----
         bar.addWidget(muted("출력"))
-        self.dev_cb = QComboBox()
+        self.dev_cb = ElideCombo()
         self.dev_cb.setMinimumWidth(120)
         self.dev_cb.setMaximumWidth(280)
         self._shrinkable(self.dev_cb, 16)            # 장치 이름이 길어도 창이 넓어지지 않게
@@ -225,8 +226,8 @@ class CalibrationWindow(QMainWindow):
         self.dev_cb.blockSignals(True)
         self.dev_cb.clear()
         self.dev_cb.addItem("시스템 기본 장치", None)
-        for idx, name in AudioEngine.output_devices():
-            self.dev_cb.addItem(name, idx)
+        for _i, name in AudioEngine.output_devices():
+            self.dev_cb.addItem(name, name)
         self.dev_cb.blockSignals(False)
 
     def _device(self, i):

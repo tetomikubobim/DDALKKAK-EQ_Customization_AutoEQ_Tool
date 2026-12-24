@@ -210,8 +210,13 @@ def measure_position(out_device, in_device, out_channels: int, speakers: list[in
     import sounddevice as sd
     x = sweep.signal()
     play, starts = plan_playback(x, out_channels, speakers, sweep.fs, gap_s=max(gap_s, ir_seconds))
-    rec = sd.playrec(play, sweep.fs, input_mapping=[in_channel + 1], device=(in_device, out_device),
-                     dtype="float32", blocking=True)[:, 0].astype(np.float64)
+    from . import audio_devices
+    audio_devices.hold(sweep)
+    try:
+        rec = sd.playrec(play, sweep.fs, input_mapping=[in_channel + 1], device=(in_device, out_device),
+                         dtype="float32", blocking=True)[:, 0].astype(np.float64)
+    finally:
+        audio_devices.release(sweep)
     peak = float(np.max(np.abs(rec)))
     if peak >= 0.99:
         raise RuntimeError("마이크 입력이 너무 커서 잘렸어요 (클리핑). 스윕 음량이나 마이크 입력을 낮춰 주세요.")

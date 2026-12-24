@@ -3,6 +3,7 @@
 #pragma once
 
 #include "../core/Engine.h"
+#include "Level.h"
 #include "Meter.h"
 #include "Spectrum.h"
 #include "StemLink.h"
@@ -32,7 +33,7 @@ public:
 	// 오디오 스레드. 지금 아무것도 안 바꾸는지 (걸린 게 없음 — 받은 값을 그대로 내보내도 됨)
 	bool Transparent() const
 	{
-		return current_ && current_->Empty() && !fading_ && !pending_.load(std::memory_order_relaxed);
+		return current_ && current_->Empty() && !current_->LevelMatch() && !level_.Active() && !fading_ && !pending_.load(std::memory_order_relaxed);
 	}
 	// 입력이 조용한 블록: 남은 꼬리(리버브·BRIR·지연)가 있으면 0 을 넣어 처리하고 true, 없으면 false (그대로 조용히)
 	bool ProcessSilent(float* out, int frames);
@@ -105,6 +106,11 @@ private:
 	// 레벨 미터 (공유 메모리)
 	HANDLE meterMap_ = nullptr;
 	MeterShm* meter_ = nullptr;
+	void OpenControl(const std::wstring& id);
+	const float* MatchLevel(const float* in, int frames);   // 오디오 스레드: 재고 · 늦추고 · 크기를 맞춘 입력 (안 쓰면 in 그대로)
+	HANDLE ctlMap_ = nullptr;
+	CtlShm* ctl_ = nullptr;
+	LevelStage level_;
 	SpectrumTap spectrum_;                // 오디오 스레드 몫
 	float inPeak_[kMeterChannels] = {};   // 오디오 스레드 몫 (블록 전 입력 — 제자리 처리라 먼저 잼)
 };

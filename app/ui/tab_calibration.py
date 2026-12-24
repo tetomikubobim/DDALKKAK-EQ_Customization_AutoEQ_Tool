@@ -1924,7 +1924,7 @@ class CalibrationTab(QWidget):
         self.bal_idx = min(max(self.bal_idx, 0), len(keys) - 1)
         key = keys[self.bal_idx]
         fc = dict(BAL_BANDS)[key]
-        what = " (채널 전체)" if key == "1k" else ""
+        what = " 전체" if key == "1k" else ""
         self.bal_band_lb.setText(f"{self.bal_idx + 1}/{len(keys)} · " + (f"{fc / 1000:g}kHz" if fc >= 1000 else f"{fc:g}Hz") + what)
         v = band_value(self.state.balance, key)
         self.bal_slider.blockSignals(True)

@@ -138,6 +138,39 @@ begin
   end;
 end;
 
+{ 작업 표시줄에 고정한 바로가기는 Windows 가 옛 아이콘을 기억함 → 바로가기를 다시 읽으라고 알림 (바로가기는 안 바꿈) }
+procedure SHChangeNotify(Event: Integer; Flags: Cardinal; Item: String; Item2: Integer);
+  external 'SHChangeNotify@shell32.dll stdcall';
+
+procedure RefreshIcon(Path: String);
+begin
+  SHChangeNotify($2000, $1005, Path, 0);               { SHCNE_UPDATEITEM, SHCNF_PATHW or SHCNF_FLUSH }
+  Log('RefreshIcon: ' + Path);
+end;
+
+procedure CurStepChanged(Step: TSetupStep);
+var
+  Dir: String;
+  F: TFindRec;
+begin
+  if Step <> ssPostInstall then
+    Exit;
+  try
+    RefreshIcon(ExpandConstant('{app}\DDALKKAK_EQ.exe'));
+    Dir := ExpandConstant('{userappdata}\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\');
+    if FindFirst(Dir + '*.lnk', F) then
+      try
+        repeat
+          RefreshIcon(Dir + F.Name);
+        until not FindNext(F);
+      finally
+        FindClose(F);
+      end;
+  except
+    Log('RefreshIcon: ' + GetExceptionMessage);        { 그림만의 일이라 설치는 그대로 끝냄 }
+  end;
+end;
+
 { ---- 제거 ---- }
 function InitializeUninstall: Boolean;
 begin

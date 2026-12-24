@@ -8,8 +8,9 @@
 namespace ddk
 {
 inline constexpr uint32_t kMeterMagic = 0x4D4B4444;   // "DDKM"
-inline constexpr uint32_t kMeterVersion = 2;      // 2: 스펙트럼 (bands)
+inline constexpr uint32_t kMeterVersion = 3;      // 2: 스펙트럼 (bands), 3: 음량 (level — Level.h)
 inline constexpr int kMeterChannels = 8;
+inline constexpr int kLevelSlots = 64;                // 0.1초씩
 inline constexpr int kMeterBands = 48;                // 로그 간격 대역 (kBandLow ~ kBandHigh)
 inline constexpr double kBandLow = 40.0, kBandHigh = 16000.0;
 
@@ -27,5 +28,9 @@ struct MeterShm
 	uint32_t bandCount;
 	uint32_t bandSeq;       // 새로 계산할 때마다 +1
 	float bands[kMeterBands];        // 출력의 대역별 진폭 (사인 1.0 = 1.0)
+	uint32_t levelSeq;      // 다 잰 0.1초 칸의 수 (마지막 칸 = (levelSeq - 1) % kLevelSlots) — 음량 맞춤이 켜져 있을 때만 늘어남
+	float levelGain;        // 지금 걸린 크기 (dB)
+	float level[kLevelSlots];        // 들어온 소리의 K 가중 평균 제곱
+	float levelPeak[kLevelSlots];    // 그 칸의 피크 (선형)
 };
 }  // namespace ddk

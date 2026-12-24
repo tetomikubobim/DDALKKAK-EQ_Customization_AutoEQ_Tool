@@ -150,6 +150,62 @@ def list_devices() -> tuple[list[Device], EngineInfo]:
     return parse_list(r.stdout.decode("utf-8", "replace"))
 
 
+def endpoint_name(guid: str) -> tuple[str, str] | None:
+    """Windows 가 기억하는 출력 장치의 (장치 이름, 연결 이름). 뽑혀 있어도 나옴, Windows 가 잊은 장치면 None."""
+    if os.name != "nt":
+        return None
+    import winreg
+    out = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render" + "\\" + guid + r"\Properties",
+                            0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+            for name in ("{b3f8fa53-0004-438e-9003-51a46e139bfc},6", "{a45c254e-df1c-4efd-8020-67d146a850e0},2"):
+                try:
+                    out.append(str(winreg.QueryValueEx(k, name)[0]))
+                except OSError:
+                    out.append("")
+    except OSError:
+        return None
+    return out[0], out[1]
+
+
+def unplugged(devices: list[Device], info: EngineInfo) -> list[Device]:
+    """엔진이 걸린 채 지금은 안 꽂힌 장치 (list_devices 에는 꽂힌 것만 나옴). 그냥 두면 다시 꽂을 때 또 걸림."""
+    if not info.installed:
+        return []
+    have, out = {d.id.lower() for d in devices}, []
+    for f in sorted((config_path(info).parent.parent / "backup").glob("*.txt")):      # DdkSetup 이 걸 때 남기는 원래 상태
+        guid = "{" + f.stem + "}"
+        if guid.lower() not in have and (n := endpoint_name(guid)) is not None:
+            out.append(Device(guid, n[0], n[1] or guid, attached=True, backup=True, present=False))
+    return out
+
+
+def device_stamp() -> tuple | None:
+    """출력 장치가 바뀌었는지 가볍게 보는 표시 (꽂기 · 빼기 · 기본 장치 · 걸린 효과). 레지스트리를 읽기만 함 (3 ms 쯤).
+    달라지면 list_devices 로 제대로 읽음. 못 읽으면 None."""
+    if os.name != "nt":
+        return None
+    import winreg
+    read = winreg.KEY_READ | winreg.KEY_WOW64_64KEY
+    out = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render", 0, read) as root:
+            for i in range(winreg.QueryInfoKey(root)[0]):
+                name = winreg.EnumKey(root, i)
+                with winreg.OpenKey(root, name, 0, read) as k:
+                    state, changed = winreg.QueryValueEx(k, "DeviceState")[0], winreg.QueryInfoKey(k)[2]      # 기본 장치로 고르면 여기 값이 바뀜
+                    try:
+                        with winreg.OpenKey(k, "FxProperties", 0, read) as fx:
+                            fx_changed = winreg.QueryInfoKey(fx)[2]
+                    except OSError:
+                        fx_changed = 0
+                out.append((name, state, changed, fx_changed))
+    except OSError:                                      # 읽는 사이에 장치가 빠짐 등 → 다음에 다시
+        return None
+    return tuple(out)
+
+
 def installed_dll(value: str = "EngineDll") -> Path | None:
     """지금 등록된 엔진 DLL (레지스트리 EngineDll · AsioDll — 관리자 권한 없이 읽음)."""
     if os.name != "nt":
@@ -522,6 +578,69 @@ class MeterReader:
                 bands = [b if 0.0 <= b < 1e4 else 0.0 for b in x.v]
         n = max(1, min(8, shm.channels))
         return MeterLevels(n, shm.sampleRate, list(shm.inPeak[:n]), list(shm.outPeak[:n]), shm.clips, age, bands)
+
+    def level(self, guid: str | None) -> tuple[int, float, list, list] | None:
+        """곡 음량 맞춤: (다 잰 0.1초 칸 수, 지금 걸린 dB, 평균 제곱 64칸, 피크 64칸). 소리가 안 나거나 예전 엔진이면 None."""
+        if self.read(guid) is None or _MeterShm.from_buffer_copy(ctypes.string_at(self._view, ctypes.sizeof(_MeterShm))).version < 3:
+            return None
+        at = self._view + ctypes.sizeof(_MeterShm) + ctypes.sizeof(_MeterBands)
+        x = _MeterLevel.from_buffer_copy(ctypes.string_at(at, ctypes.sizeof(_MeterLevel)))
+        return x.seq, x.gain, list(x.v), list(x.peak)
+
+
+LEVEL_SLOTS = 64
+LEVEL_DELAY_S = 0.1                   # 곡 음량 맞춤이 미리 보느라 늦추는 만큼 (engine/apo/Level.h kLookSec)
+CTL_MAGIC = 0x434B4444
+
+
+class _MeterLevel(ctypes.Structure):
+    """버전 3부터 _MeterBands 바로 뒤에."""
+    _fields_ = [("seq", ctypes.c_uint32), ("gain", ctypes.c_float), ("v", ctypes.c_float * LEVEL_SLOTS), ("peak", ctypes.c_float * LEVEL_SLOTS)]
+
+
+class _CtlShm(ctypes.Structure):
+    _fields_ = [("magic", ctypes.c_uint32), ("version", ctypes.c_uint32), ("gain", ctypes.c_float), ("glide", ctypes.c_uint32),
+                ("tick", ctypes.c_uint64), ("guard", ctypes.c_float), ("song", ctypes.c_uint32), ("song_ms", ctypes.c_uint32),
+                ("playing", ctypes.c_uint32), ("reserved", ctypes.c_uint32 * 6)]
+
+
+class LevelWriter:
+    """장치마다 곡 음량 맞춤의 크기를 엔진에 써 줌 (engine/apo/Level.h). 엔진이 없으면 아무 일도 안 함."""
+
+    def __init__(self):
+        self._open: dict[str, tuple[int, int]] = {}          # 장치 → (핸들, 주소)
+        self._k = MeterReader()._k32
+
+    def write(self, guid: str, gain_db: float, glide_ms: int, guard: float = 0.0, song: int = 0, song_ms: int = 0, playing: bool = True) -> bool:
+        """guard = 나갈 때 이보다 큰 소리(LUFS)는 엔진이 바로 줄임 (0 = 안 함), song = 곡마다 다른 값, song_ms = 그 곡이 이미 나온 시간."""
+        k = self._k
+        if k is None:
+            return False
+        got = self._open.get(guid.lower())
+        if got is None:
+            gid = "".join(c for c in guid.lower() if c.isalnum() or c == "-")
+            for ns in ("Global\\", "Local\\"):
+                h = k.OpenFileMappingW(0x0006, 0, f"{ns}DDALKKAK_EQ_ctl_{gid}_{METER_STAGES[0]}")      # 읽고 쓰기
+                v = k.MapViewOfFile(h, 0x0006, 0, 0, ctypes.sizeof(_CtlShm)) if h else None
+                if v and _CtlShm.from_address(v).magic == CTL_MAGIC:
+                    got = self._open[guid.lower()] = (h, v)
+                    break
+                if v:
+                    k.UnmapViewOfFile(v)
+                if h:
+                    k.CloseHandle(h)
+        if got is None:
+            return False
+        c = _CtlShm.from_address(got[1])
+        c.gain, c.glide, c.guard, c.playing, c.song_ms = float(gain_db), int(glide_ms), float(guard), int(playing), int(song_ms)
+        c.song, c.tick = song & 0xFFFFFFFF, k.GetTickCount64()
+        return True
+
+    def close(self):
+        for h, v in self._open.values():
+            self._k.UnmapViewOfFile(v)
+            self._k.CloseHandle(h)
+        self._open = {}
 
 
 # ---------- 부하 기록 (오디오 서비스 안에서 잰 블록 처리 시간) ----------

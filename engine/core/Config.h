@@ -3,6 +3,8 @@
 #pragma once
 
 #include "Biquad.h"
+#include "DeEsser.h"
+#include "KeyShift.h"
 #include "Vital.h"
 
 #include <string>
@@ -62,6 +64,8 @@ struct Op
 		Vst,
 		Loudness,      // LoudnessCorrection (볼륨에 따라 바뀜)
 		Vital,         // VitalDSP
+		DeEsser,
+		KeyShift,      // 음정 바꾸기 (노래방). 고른 채널을 같이, 늘 같은 만큼 늦음
 		Dither,
 		Limiter,       // 안전 리미터 (디더 앞, 모든 채널 같이)
 		StemSplit,     // 스템 분리 (맨 앞에만): 장치 채널 = 늦춘 원음, channels = 스템 가상 채널 12개
@@ -83,6 +87,8 @@ struct Op
 	bool vstStereoInput = false;
 	double loudPhon = 80, loudDb = 0, loudAmount = 1;       // LoudnessCorrection
 	VitalParams vital;                                      // VitalDSP
+	DeEsserParams deEsser;                                  // DeEsser
+	double semitones = 0;                                   // KeyShift
 	int ditherBits = 0;                                     // Dither
 	bool ditherHighPass = false;
 	double ceilingDb = 0;                                   // Limiter
@@ -99,6 +105,7 @@ struct Program
 	std::vector<std::wstring> channelNames;   // 장치 채널 + 가상 채널
 	int deviceChannels = 2;
 	std::vector<Op> ops;
+	bool levelMatch = false;                  // LevelMatch: On — 곡 음량 맞춤 (apo/Level.h, 처리는 EngineHost 가 맨 앞에서)
 	std::vector<Diagnostic> diagnostics;
 	std::vector<std::wstring> files;          // 읽은 설정 파일 (바뀌면 다시 읽음)
 	std::vector<std::wstring> registryKeys;   // readReg* 로 읽은 키

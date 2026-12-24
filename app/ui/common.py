@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QPointF, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QPainter, QPixmap
-from PySide6.QtWidgets import (QLabel, QFrame, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
+from PySide6.QtCore import QPointF, QRect, QSize, Qt, QTimer
+from PySide6.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (QComboBox, QLabel, QFrame, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
                                QVBoxLayout, QHBoxLayout, QWidget, QMessageBox, QApplication, QSizePolicy)
 
 import html
@@ -198,6 +198,69 @@ class EditGuard:
             st.keep_rest_edits()
 
 
+class _Legend(QWidget):
+    """그래프 위쪽 줄의 범례 — 곡선을 가리지 않게 그래프 밖에, 좁으면 다음 줄로. 이름을 누르면 그 곡선을 숨기고, 다시 누르면 보임."""
+    LINE, SAMPLE, GAP = 18, 20, 16
+
+    def __init__(self, plot):
+        super().__init__(plot)
+        self.plot = plot
+        self.items: dict[str, tuple[str, QPen | None, tuple]] = {}      # 열쇠 → (이름, 견본 (None = 곡선의 펜), 그래프 항목들)
+        self.rects: dict[str, QRect] = {}
+        f = self.font()
+        f.setPixelSize(12)
+        self.setFont(f)
+
+    def put(self, key: str, name: str, items: tuple, pen: QPen | None = None):
+        self.items[key] = (name, pen, items)
+        self.place()
+
+    def drop(self, key: str):
+        if self.items.pop(key, None) is not None:
+            self.place()
+
+    def place(self):
+        """줄을 나누고, 그 높이만큼 그래프를 내림."""
+        x0 = x = int(self.plot.getAxis("left").width()) + 2
+        right, row, fm = self.plot.width() - 8, 0, self.fontMetrics()
+        self.rects = {}
+        for key, (name, _pen, _items) in self.items.items():
+            w = self.SAMPLE + 6 + fm.horizontalAdvance(name)
+            if x > x0 and x + w > right:
+                x, row = x0, row + 1
+            self.rects[key] = QRect(x, row * self.LINE, w, self.LINE)
+            x += w + self.GAP
+        h = (row + 1) * self.LINE + 4 if self.rects else 0
+        self.setGeometry(0, 0, self.plot.width(), h)
+        lay = self.plot.plotItem.layout
+        if lay.getContentsMargins()[1] != h:
+            lay.setContentsMargins(0, h, RIGHT_PAD, 0)
+        self.update()
+
+    def paintEvent(self, _e):  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        for key, r in self.rects.items():
+            name, pen, items = self.items[key]
+            p.setOpacity(1.0 if items[0].isVisible() else 0.35)
+            p.setPen(pen if pen is not None else items[0].opts["pen"])
+            p.drawLine(r.x(), r.center().y() + 1, r.x() + self.SAMPLE, r.center().y() + 1)
+            p.setPen(QColor(theme.TEXT2))
+            p.drawText(r.adjusted(self.SAMPLE + 6, 0, 2, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, name)
+
+    def mousePressEvent(self, e):  # noqa: N802
+        for key, r in self.rects.items():
+            if r.contains(e.position().toPoint()):
+                items = self.items[key][2]
+                on = not items[0].isVisible()
+                for it in items:
+                    it.setVisible(on)
+                return self.update()
+
+
+RIGHT_PAD = 14                 # 그래프 오른쪽 끝 '20k' 글자 자리
+
+
 class FRPlot(pg.PlotWidget):
     """로그 주파수 축 그래프. y_range 를 안 주면 앱 전체 '세로 범위' 설정을 따름 (바꾸면 같이 바뀜)."""
 
@@ -223,12 +286,13 @@ class FRPlot(pg.PlotWidget):
             FRPlot._followers.add(self)
         self.setYRange(*y_range, padding=0)
         self.getAxis("bottom").setTicks([[(np.log10(f), _tick_label(f)) for f in FREQ_TICKS]])
-        self.plotItem.layout.setContentsMargins(0, 0, 14, 0)     # 오른쪽 끝 '20k' 글자 자리
+        self.plotItem.layout.setContentsMargins(0, 0, RIGHT_PAD, 0)
         self.setLabel("left", y_label)
         self.setMouseEnabled(x=False, y=True)
         self.setMinimumHeight(260)
-        self.legend = self.addLegend(offset=(10, 10))
+        self.legend = _Legend(self)
         self._curves: dict[str, pg.PlotDataItem] = {}
+        self._fills: dict[str, str] = {}                 # 채운 곡선 → 색
         self._names: dict[str, str] = {}
         self._bands: dict = {}
         self._wm: QPixmap | None = None
@@ -253,10 +317,7 @@ class FRPlot(pg.PlotWidget):
             tip.setColor(theme.TEXT)
         lg = self.__dict__.get("legend")
         if lg is not None:
-            try:
-                lg.setLabelTextColor(theme.TEXT2)
-            except Exception:  # noqa: BLE001
-                pass
+            lg.update()
 
     def set_watermark(self, path, opacity: float = 0.12, scale: float = 0.3, margin: int = 10):
         """그래프 영역 왼쪽 아래에 반투명 그림을 작게 깔아 둠 (곡선보다 뒤). 파일이 없으면 조용히 생략.
@@ -291,29 +352,44 @@ class FRPlot(pg.PlotWidget):
 
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
+        if self.__dict__.get("legend") is not None:
+            self.legend.place()
         if self.__dict__.get("_wm") is not None:      # 부모 __init__ 중에도 불려서 아직 없을 수 있음
             self.resetCachedContent()
 
     def set_curve(self, key: str, y: np.ndarray | None, color: str, width: float = 2,
-                  dash: bool = False, name: str | None = None, x: np.ndarray = GRID):
+                  dash: bool = False, name: str | None = None, x: np.ndarray = GRID, fill: bool = False):
+        """fill = 0 dB 선과의 사이를 은은하게 채움 (0 에서 멀수록 진하게)."""
         if y is None:
             if key in self._curves:
-                item = self._curves.pop(key)
-                self.legend.removeItem(item)
-                self.removeItem(item)
+                self.removeItem(self._curves.pop(key))
+                self._fills.pop(key, None)
+                self.legend.drop(key)
             return
         pen = pg.mkPen(color, width=width, style=Qt.PenStyle.DashLine if dash else Qt.PenStyle.SolidLine)
         label = name or key
         if key in self._curves and self._names.get(key) != label:      # 범례 이름이 바뀌면 다시 만듦
-            item = self._curves.pop(key)
-            self.legend.removeItem(item)
-            self.removeItem(item)
+            self.removeItem(self._curves.pop(key))
+            self._fills.pop(key, None)
+            self.legend.drop(key)
         self._names[key] = label
         if key in self._curves:
             self._curves[key].setData(x, y)
             self._curves[key].setPen(pen)
+            self.legend.update()
         else:
-            self._curves[key] = self.plot(x, y, pen=pen, name=name or key)
+            self._curves[key] = self.plot(x, y, pen=pen)
+            self.legend.put(key, label, (self._curves[key],))
+        if fill and self._fills.get(key) != color:
+            self._fills[key] = color
+            g = QLinearGradient(QPointF(0, 15), QPointF(0, -15))           # 그래프 좌표 (dB)
+            for at, a in ((0.0, 85), (0.5, 10), (1.0, 85)):
+                c = QColor(color)
+                c.setAlpha(a)
+                g.setColorAt(at, c)
+            self._curves[key].setFillLevel(0)
+            self._curves[key].setFillBrush(QBrush(g))
+            self._curves[key].setZValue(-5)                                # 다른 선 뒤에
 
     def set_point_editor(self, editor):
         """점 편집 켜기(editor) / 끄기(None). 켜면 pyqtgraph 기본 우클릭 메뉴는 끔."""
@@ -333,10 +409,14 @@ class FRPlot(pg.PlotWidget):
             it = pg.PlotDataItem(x, y, pen=None, symbol="o", symbolSize=size,
                                  symbolBrush=pg.mkBrush(color), symbolPen=pg.mkPen(theme.PLOT_BG, width=1.5))
             it.setZValue(20)
+            it.dot_color = color
             self.addItem(it)
             self._curves[key] = it
         else:
             it.setData(x, y)
+            if it.dot_color != color:
+                it.setSymbolBrush(pg.mkBrush(color))
+                it.dot_color = color
 
     def set_tip(self, text: str | None, hz: float = 1000.0, db: float = 0.0):
         """그래프 위 작은 글씨 (점 끌 때 값 표시). text=None 이면 숨김."""
@@ -357,14 +437,13 @@ class FRPlot(pg.PlotWidget):
         """회색 띠 (취향 범위). band = (위, 아래) 또는 None."""
         if band is None:
             if key in self._bands:
-                up_i, lo_i, fill, proxy = self._bands.pop(key)
-                self.legend.removeItem(proxy)
-                for it in (fill, up_i, lo_i):
+                for it in self._bands.pop(key):
                     self.removeItem(it)
+                self.legend.drop(key)
             return
         up, lo = band
         if key in self._bands:
-            up_i, lo_i, _, _ = self._bands[key]
+            _, up_i, lo_i = self._bands[key]
             up_i.setData(GRID, up)
             lo_i.setData(GRID, lo)
             return
@@ -374,11 +453,8 @@ class FRPlot(pg.PlotWidget):
         fill = pg.FillBetweenItem(up_i, lo_i, brush=pg.mkBrush(*color))
         self.addItem(fill)
         fill.setZValue(-10)
-        # 범례에는 띠(FillBetweenItem)를 직접 넣으면 안 됨: 범례 견본이 item.opts 를 읽는데 띠에는 없어서
-        # 그릴 때마다 에러 → 하얀 화면/크래시. 대신 화면에 안 올리는 굵은 회색 선을 견본으로 씀
-        proxy = pg.PlotDataItem(pen=pg.mkPen(color[:3], width=8))
-        self.legend.addItem(proxy, name or key)
-        self._bands[key] = (up_i, lo_i, fill, proxy)
+        self._bands[key] = (fill, up_i, lo_i)
+        self.legend.put(key, name or key, self._bands[key], pg.mkPen(color[:3], width=8))      # 띠는 펜이 없어서 굵은 선을 견본으로
 
 
 last_toast = ""
@@ -493,6 +569,19 @@ class StatusLine(QLabel):
         return QSize(0, self.fontMetrics().height() + 2)
 
     minimumSizeHint = sizeHint
+
+
+class ElideCombo(QComboBox):
+    """칸보다 긴 이름은 글자 중간에서 잘리지 않고 '…' 로."""
+
+    def paintEvent(self, _e):  # noqa: N802
+        from PySide6.QtWidgets import QStyle, QStyleOptionComboBox, QStylePainter
+        p, o = QStylePainter(self), QStyleOptionComboBox()
+        self.initStyleOption(o)
+        r = self.style().subControlRect(QStyle.ComplexControl.CC_ComboBox, o, QStyle.SubControl.SC_ComboBoxEditField, self)
+        o.currentText = self.fontMetrics().elidedText(o.currentText, Qt.TextElideMode.ElideRight, r.width() - 4)
+        p.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, o)
+        p.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, o)
 
 
 class ElideLabel(QLabel):

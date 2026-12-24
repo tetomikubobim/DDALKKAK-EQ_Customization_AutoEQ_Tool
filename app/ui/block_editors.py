@@ -528,8 +528,10 @@ class Dial(QDial):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._wheel = 0
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.on_step = lambda n: self.setValue(self.value() + n)
         self.snap = 0                                  # 끌 때 0 에서 이만큼 안이면 0 에 멈춤
+        self.mark: int | None = None                   # 호에 점으로 표시할 값
 
     def wheelEvent(self, e):  # noqa: N802
         d = e.angleDelta().y() or e.angleDelta().x()
@@ -558,6 +560,60 @@ class Dial(QDial):
         if self.value() and abs(self.value()) < self.snap:
             self.setValue(0)
 
+    # ---------- 그리기: 바깥 호(지금 값만큼 채움) + 둥근 몸통 + 바늘 ----------
+    START, SWEEP = 240.0, 300.0                        # QDial 이 마우스를 읽는 각도와 같게 (왼쪽 아래 → 오른쪽 아래)
+
+    def _angle(self, v: int) -> float:
+        return self.START - self.SWEEP * (v - self.minimum()) / max(1, self.maximum() - self.minimum())
+
+    def paintEvent(self, _e):  # noqa: N802
+        import math
+        from PySide6.QtCore import QPointF, QRectF
+        from PySide6.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPen
+        s, on = float(min(self.width(), self.height())), self.isEnabled()
+        c = QPointF(self.width() / 2, self.height() / 2)
+        w = max(3.5, s * 0.06)
+        big = s / 2 - w / 2 - 1
+        r = big - w / 2 - max(3.0, s * 0.055)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        box = QRectF(c.x() - big, c.y() - big, big * 2, big * 2)
+
+        def arc(a: float, b: float, brush):
+            p.setPen(QPen(brush, w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawArc(box, round(a * 16), round((b - a) * 16))
+        arc(self.START, self.START - self.SWEEP, QBrush(QColor(theme.GROOVE if on else theme.FILL)))
+        zero = 0 if self.minimum() < 0 < self.maximum() else self.minimum()      # + · - 가 있는 노브는 0 에서부터 채움
+        now = self._angle(self.value())
+        if self.value() != zero:
+            g = QLinearGradient(box.topLeft(), box.bottomLeft())
+            g.setColorAt(0, QColor(theme.ACCENT_TOP if on else theme.GROOVE_OFF))
+            g.setColorAt(1, QColor(theme.ACCENT if on else theme.GROOVE_OFF))
+            arc(self._angle(zero), now, QBrush(g))
+
+        def at(deg: float, dist: float) -> QPointF:
+            t = math.radians(deg)
+            return QPointF(c.x() + dist * math.cos(t), c.y() - dist * math.sin(t))
+        if self.mark is not None:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(theme.TEXT if on else theme.TEXT_OFF))
+            p.drawEllipse(at(self._angle(self.mark), big), w * 0.55, w * 0.55)
+        if on:                                         # 그림자
+            p.setPen(Qt.PenStyle.NoPen)
+            for k, a in ((2.6, 10), (1.6, 14), (0.8, 18)):
+                p.setBrush(QColor(0, 0, 0, a))
+                p.drawEllipse(QPointF(c.x(), c.y() + k), r + k * 0.5, r + k * 0.5)
+        g = QLinearGradient(QPointF(c.x(), c.y() - r), QPointF(c.x(), c.y() + r))
+        g.setColorAt(0, QColor(theme.KNOB_TOP if on else theme.FILL))
+        g.setColorAt(1, QColor(theme.KNOB_BOTTOM if on else theme.FILL))
+        hot = on and (self.underMouse() or self.hasFocus())
+        p.setPen(QPen(QColor(theme.ACCENT if hot else theme.BORDER if on else theme.LINE), 1))
+        p.setBrush(QBrush(g))
+        p.drawEllipse(c, r, r)
+        p.setPen(QPen(QColor(theme.ACCENT if on else theme.TEXT_OFF), max(2.4, s * 0.042), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(at(now, r * 0.48), at(now, r * 0.78))
+        p.end()
+
 
 class Knob(QWidget):
     """노브 + 값 글자 (리버브 양 등). step = 스크롤 한 칸에 움직이는 양."""
@@ -572,7 +628,6 @@ class Knob(QWidget):
         self.dial = Dial()
         self.dial.on_step = lambda n: self.dial.setValue(self.dial.value() + n * step)
         self.dial.setRange(lo, hi)
-        self.dial.setNotchesVisible(True)
         self.dial.setFixedSize(size, size)
         self.value_lb = QLabel("")
         self.value_lb.setAlignment(Qt.AlignmentFlag.AlignHCenter)
@@ -602,8 +657,9 @@ class ReverbEditor(QWidget):
         self.knob = Knob("리버브 양", 1, 100)
         lay.addWidget(self.knob, 0, Qt.AlignmentFlag.AlignTop)
         col = QVBoxLayout()
-        col.addWidget(hint("작은 방의 짧은 울림을 더해요. 가운데 소리(보컬)의 음색 · 크기는 그대로예요. "
-                           "크로스피드와 같이 쓰도록 맞춰 만든 울림이에요."))
+        self.hint_lb = hint("작은 방의 짧은 울림을 더해요. 가운데 소리(보컬)의 음색 · 크기는 그대로예요. "
+                            "크로스피드와 같이 쓰도록 맞춰 만든 울림이에요.")
+        col.addWidget(self.hint_lb)
         self.warn_lb = QLabel("")
         self.warn_lb.setWordWrap(True)
         self.warn_lb.setStyleSheet(f"color: {theme.ORANGE};")
@@ -633,27 +689,47 @@ def _hz(v: float) -> str:
 
 
 class VitalEditor(QWidget):
-    """Vital DSP: 노브 여덟 개."""
+    """Vital DSP: 노브 여덟 개, 항목마다 켜고 끄는 스위치 다섯 개 (끈 항목의 노브는 흐리게)."""
+    # 차례 · 이름은 원본 기기와 같게
+    OWNER = {"bass": "bass_on", "bass_comp": "bass_on", "mid_hi": "mid_hi_on", "lc_gain": "lc_on", "lc_freq": "lc_on",
+             "expander": "expander_on", "drive": "harmonics_on"}
+    HEAD = {"drive", "bass", "mid_hi", "lc_freq", "expander"}      # 이름 자리에 스위치가 있는 노브
     LOG = {"mid_hi", "lc_freq"}                       # 주파수: 노브 0~TOP 을 로그로 (0.1 kHz 가 어디서든 한 칸 넘게)
     TOP = 4000
     KNOBS = (
-        ("process", "강도", "전체 세기. 올릴수록 저음과 고음이 살아나고 답답한 중역이 내려가요.\n저음 · Mid-Hi Tune 은 이 값을 올린 만큼 걸려요."),
-        ("bass", "저음", "왼쪽(Soft) = 깊고 둥근 저음, 오른쪽(Tight) = 단단하고 타격감 있는 저음 (50 Hz 에서 위상이 반 바퀴 돌아요).\n"
-                        "가운데 = 저음을 안 건드림."),
-        ("bass_comp", "저음 컴프레서", "'저음' 노브가 더한 저음만 눌러서 큰 저음이 튀지 않게 해요. 원래 저음과 고음은 그대로예요."),
-        ("mid_hi", "Mid-Hi Tune", "이 주파수부터 위는 올리고, 그 아래 중역은 살짝 내려요. 보통 2~8 kHz.\n"
-                                  "끄면 올리기 · 내리기 · 이쪽 배음이 모두 빠지고, 강도는 저음 세기로만 쓰여요."),
-        ("lc_freq", "LC-EQ 주파수", "'LC-EQ 세기'로 살릴 고음이 시작되는 곳. 낮추면 목소리의 또렷함, 높이면 공기감."),
-        ("lc_gain", "LC-EQ 세기", "고음을 더 선명하게. 강도가 0 이어도 따로 걸려요."),
-        ("expander", "Stereo Expander", "좌우가 다른 소리를 반대쪽에 뒤집어 섞어서 무대를 넓혀요. 가운데 소리는 그대로예요."),
-        ("harmonics", "배음", "진공관 배음. 중고역은 강도를, 저음까지 포함한 전체는 Stereo Expander 를 올린 만큼 붙어요. 0 = 없음."),
+        ("drive", "Drive", "배음을 더해서 소리를 진하고 따뜻하게 해요.\n"
+                          "올리면: 배음이 진해지고, Bass Comp 도 저음을 더 세게 눌러요.\n"
+                          "Process · Intensity · Stereo Expander 중 하나는 올려져 있어야 들려요.\n"
+                          "흰 점: 원본 기기에서 Drive 를 높였을 때와 비슷한 정도예요."),
+        ("bass", "Bass", "저음의 느낌을 정해요. 세기는 Process 를 따라가요.\n"
+                        "왼쪽(Soft)으로 돌리면: 저음이 깊고 풍성해져요.\n"
+                        "오른쪽(Tight)으로 돌리면: 저음이 짧고 단단해져요. 조금만 돌리면 오히려 줄어요.\n"
+                        "흰 점(Soft 30): 원래 저음과 비슷해요. 가운데 0 은 원본 기기처럼 킥이 얇아져요."),
+        ("bass_comp", "Bass Comp", "Bass 로 키운 저음이 너무 커질 때 눌러 줘요.\n"
+                                  "올리면: 큰 저음을 더 세게 눌러서 고르게 들려요. 작은 저음과 고음은 그대로예요."),
+        ("mid_hi", "Mid-Hi Tune", "고음을 어디서부터 살릴지 정해요. 세기는 Process 를 따라가요.\n"
+                                  "낮추면: 목소리 높이부터 고음까지 넓게 살아나서 밝고 또렷해져요.\n"
+                                  "높이면: 중역이 넓게 내려가고 맨 위 고음만 살아나요.\n"
+                                  "보통 2~8 kHz 로 써요."),
+        ("process", "Process", "Bass 와 Mid-Hi Tune 을 얼마나 세게 걸지 정해요.\n"
+                              "올리면: 중역이 내려가고 고음이 살아나서 소리가 또렷해져요.\n"
+                              "80 을 넘기면 100 Hz 근처가 비어서 소리가 얇아질 수 있어요."),
+        ("lc_freq", "LC-EQ", "고음을 키우는 EQ 예요. 이 노브는 몇 Hz 위로 키울지만 정하고, 얼마나 키울지는 Intensity 로 정해요.\n"
+                            "낮추면(2~4 kHz): 목소리와 악기가 앞으로 나와서 또렷해져요. 많이 키우면 쏘는 소리가 나요.\n"
+                            "높이면(8 kHz 위): 심벌처럼 아주 높은 소리만 커져서 시원하게 들려요."),
+        ("lc_gain", "Intensity", "LC-EQ 로 고음을 얼마나 키울지 정해요. 최대 약 6 dB 예요.\n"
+                                "0 이면 LC-EQ 가 안 걸려요. Process 와는 상관없이 따로 걸려요."),
+        ("expander", "Stereo Expander", "좌우로 벌어진 소리를 키워서 무대를 넓혀요.\n"
+                                        "올리면: 양옆 악기가 더 바깥에서 들려요. 가운데 있는 보컬은 그대로예요."),
     )
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.on_change = lambda msg="": None
+        self.on_switch = lambda key, on: None
         self.block: chains.Block | None = None
         self.knobs: dict[str, Knob] = {}
+        self.switches: dict[str, QCheckBox] = {}
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         row = QHBoxLayout()
@@ -661,11 +737,13 @@ class VitalEditor(QWidget):
         for key, title, tip in self.KNOBS:
             _n, lo, hi, _d = vital.PARAMS[key]
             log = key in self.LOG
-            if key == "mid_hi":
-                self.chk_mid = QCheckBox(title)
-                self.chk_mid.toggled.connect(self._set_mid)
+            chk = None
+            if key in self.HEAD:
+                sw = self.OWNER[key]
+                chk = self.switches[sw] = QCheckBox(title)
+                chk.toggled.connect(lambda on, sw=sw: self.on_switch(sw, on))
             k = self.knobs[key] = Knob(title, 0 if log else lo, self.TOP if log else hi, size=62,
-                                       title_w=self.chk_mid if key == "mid_hi" else None,
+                                       title_w=chk,
                                        fmt=(lambda v, key=key: _hz(self.value(key, v))) if log else
                                        self._bass_text if key == "bass" else None)
             k.setToolTip(tip)
@@ -674,6 +752,9 @@ class VitalEditor(QWidget):
                 k.dial.on_step = lambda n, k=k, key=key: k.dial.setValue(self.pos(key, self.value(key, k.dial.value()) + 100 * n))
             elif key == "bass":
                 k.dial.snap = 3                          # 끌 때 가운데에 잘 멈추게
+                k.dial.mark = vital.BASS_FLAT
+            elif key == "drive":
+                k.dial.mark = vital.DRIVE_REAL
             k.dial.valueChanged.connect(lambda v, key=key: self._set(key, v))
             row.addWidget(k, 1)
         lay.addLayout(row)
@@ -701,22 +782,19 @@ class VitalEditor(QWidget):
         _n, lo, hi, _d = vital.PARAMS[key]
         return int(round(cls.TOP * math.log(min(hi, max(lo, value)) / lo) / math.log(hi / lo)))
 
-    def load(self, block: chains.Block):
+    def load(self, block: chains.Block, on: bool = True):
+        """on = False: 다 꺼진 것으로 보임."""
         self.block = block
-        for key, v in vital.clean(block.params).items():
-            if key in self.knobs:
-                self.knobs[key].set(self.pos(key, v))
-            else:                                        # mid_hi_on
-                self.chk_mid.blockSignals(True)
-                self.chk_mid.setChecked(bool(v))
-                self.chk_mid.blockSignals(False)
-                self.knobs["mid_hi"].dial.setEnabled(bool(v))
-
-    def _set_mid(self, on: bool):
-        self.knobs["mid_hi"].dial.setEnabled(on)
-        if self.block is not None:
-            self.block.params["mid_hi_on"] = int(on)
-            self.on_change("Mid-Hi Tune 을 " + ("켰어요" if on else "껐어요"))
+        p = vital.clean(block.params)
+        for key, k in self.knobs.items():
+            k.set(self.pos(key, p[key]))
+        for sw, chk in self.switches.items():
+            chk.blockSignals(True)
+            chk.setChecked(on and bool(block.params.get(sw, 1)))
+            chk.blockSignals(False)
+        for key, k in self.knobs.items():
+            use = [self.OWNER[key]] if key in self.OWNER else ["bass_on", "mid_hi_on", "harmonics_on"]      # Process
+            k.dial.setEnabled(any(self.switches[s].isChecked() for s in use))
 
     def _set(self, key: str, pos: int):
         v = self.value(key, pos)
@@ -726,6 +804,37 @@ class VitalEditor(QWidget):
 
 
 PHON_MIN, PHON_MAX = 50, 90                  # 기준 음압 범위 (dB SPL)
+
+
+class DeEsserEditor(QWidget):
+    """디에서: 세기 · 주파수."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.on_change = lambda msg="": None
+        self.block: chains.Block | None = None
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        row = QHBoxLayout()
+        self.amount = Knob("세기", 0, 100, size=64)
+        self.amount.dial.setToolTip("올릴수록 작은 'ㅅ' 소리까지, 더 많이 줄여요. 너무 올리면 발음이 뭉개지고 심벌이 어두워져요")
+        self.freq = Knob("주파수", 40, 100, fmt=lambda v: _hz(v * 100), size=64)
+        self.freq.dial.setToolTip("쏘는 소리가 있는 곳. 남자 목소리는 5~6 kHz, 여자 목소리는 7~8 kHz 쯤이에요")
+        row.addWidget(self.amount)
+        row.addWidget(self.freq)
+        lay.addLayout(row)
+        self.amount.dial.valueChanged.connect(lambda v: self._set("amount", int(v)))
+        self.freq.dial.valueChanged.connect(lambda v: self._set("freq", int(v) * 100))
+
+    def load(self, block: chains.Block):
+        self.block, p = block, block.params
+        self.amount.set(int(p.get("amount", 50)))
+        self.freq.set(round(int(p.get("freq", 7000)) / 100))
+
+    def _set(self, key: str, v):
+        if self.block is not None and self.block.params.get(key) != v:
+            self.block.params[key] = v
+            self.on_change("")
 
 
 class LoudnessEditor(QWidget):
@@ -739,15 +848,15 @@ class LoudnessEditor(QWidget):
         self._loading = False
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        self.knob = Knob("세기", 0, 100)
+        self.knob = Knob("세기", 0, 100, size=72)
         lay.addWidget(self.knob, 0, Qt.AlignmentFlag.AlignTop)
         col = QVBoxLayout()
         self.on_calibrate = lambda block: None      # 창이 넣어 줌: 소음계로 맞추기
-        self.ref = _spin(-60, 30, 1, 1, " dB", 96)
+        self.ref = _spin(-60, 30, 1, 1, " dB", 90)
         self.ref.setToolTip("이 볼륨에서는 보정이 없고, 이보다 낮출수록 저음과 초고음을 더 살려요")
         self.btn_now = QPushButton("지금 볼륨으로")
         self.btn_now.setToolTip("평소 '크게 듣는' 볼륨으로 맞춘 뒤 누르세요")
-        self.phon = _spin(PHON_MIN, PHON_MAX, 0, 1, " dB", 96)
+        self.phon = _spin(PHON_MIN, PHON_MAX, 0, 1, " dB", 90)
         self.phon.setToolTip("기준 볼륨일 때 듣는 자리의 음압 (dB SPL). 모르면 75 그대로 두세요.")
         self.btn_cal = QPushButton("소음계로 맞추기…")
         self.btn_cal.setToolTip("핑크 노이즈를 틀고 소음계로 재서 기준 볼륨 · 기준 음압을 정해요")
@@ -884,7 +993,7 @@ class LevelMeter(QWidget):
 
     def paintEvent(self, _e):
         import math
-        from PySide6.QtGui import QPainter, QColor, QFont
+        from PySide6.QtGui import QPainter, QColor, QFont, QLinearGradient
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         W, H = self.width(), self.height()
@@ -906,14 +1015,17 @@ class LevelMeter(QWidget):
             x = x0 + i * (bw + gap)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(theme.FILL))
-            p.drawRoundedRect(x, top, bw, h, 3, 3)
+            p.drawRoundedRect(x, top, bw, h, 5, 5)
             if self.active and i < len(self.levels):
                 v = self.levels[i]
                 d = 20 * math.log10(v) if v > 1e-6 else -120.0
                 y = self._y(d, top, h)
-                col = theme.RED if d > 0 else theme.GREEN          # 0 dB 를 넘을 때(피크)만 빨강
-                p.setBrush(QColor(col))
-                p.drawRoundedRect(x, y, bw, bot - y, 3, 3)
+                col = QColor(theme.RED if d > 0 else theme.GREEN)          # 0 dB 를 넘을 때(피크)만 빨강
+                g = QLinearGradient(0, top, 0, bot)
+                g.setColorAt(0, col.lighter(135))
+                g.setColorAt(1, col)
+                p.setBrush(g)
+                p.drawRoundedRect(x, y, bw, bot - y, min(5, (bot - y) / 2), min(5, (bot - y) / 2))
                 if i < len(self.hold) and self.hold[i] > self.LO:
                     yh = self._y(self.hold[i], top, h)
                     p.setBrush(QColor(theme.TEXT2))

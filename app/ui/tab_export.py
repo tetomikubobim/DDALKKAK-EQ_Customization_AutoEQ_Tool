@@ -452,7 +452,7 @@ class ExportTab(QWidget):
 
     def _send_phone(self):
         if not self.state.all_filters() and not self.state.balance:
-            QMessageBox.information(self, "폰으로 주고받기", "보낼 보정값이 없어요. 기기 보정 탭에서 먼저 AutoEQ 를 해 주세요.")
+            QMessageBox.information(self, "폰으로 보정값 보내기", "보낼 보정값이 없어요. 기기 보정 탭에서 먼저 AutoEQ 를 해 주세요.")
             return
         from .phone_dialog import PhoneDialog
         dlg = PhoneDialog(self, self.state)

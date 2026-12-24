@@ -20,7 +20,8 @@ def hz_text(f: float) -> str:
 
 
 class GraphPoints:
-    CURVE = "고른 블록 (점을 끌어 고치기)"
+    CURVE = "지금 고른 블록만 따로 (점을 끌어 고치기)"
+    COLOR = "PICK"                                      # 그 선의 색 (theme 의 이름)
     LIVE_MS = 200                                       # 끄는 동안 소리에 보내는 간격
 
     def __init__(self, win, plot):
@@ -156,10 +157,11 @@ class GraphPoints:
         self._last = (self._curve(on) if on else self._flat()) if ed is not None else None
         if self.rest is not None and self._last is not None:
             p.set_curve("edit", None, theme.BLUE)        # EQ 선만 (끄는 동안에도 EQ 선이 따라 움직임)
-            p.set_curve("eq", self._last + self.rest, theme.ACCENT, 2, name="EQ")
+            p.set_curve("eq", self._last + self.rest, theme.ACCENT, 2.6, name="EQ", fill=True)
         else:
-            p.set_curve("edit", self._last if on and ed is not None else None, theme.BLUE, 1.2, name=self.CURVE)
-        for key, lst, color in (("pts", on, theme.BLUE), ("pts_off", off, theme.TEXT_OFF)):
+            p.set_curve("edit", self._last if on and ed is not None else None, getattr(theme, self.COLOR), 1.6, name=self.CURVE)
+        dot = theme.BLUE if self.rest is not None else getattr(theme, self.COLOR)      # 점은 올라가 있는 선에 맞춤
+        for key, lst, color in (("pts", on, dot), ("pts_off", off, theme.TEXT_OFF)):
             hz = [float(f.get("fc", 1000)) for f in lst]
             p.set_markers(key, hz, [self._y(f) + self._shift(h) for f, h in zip(lst, hz)], color)
 

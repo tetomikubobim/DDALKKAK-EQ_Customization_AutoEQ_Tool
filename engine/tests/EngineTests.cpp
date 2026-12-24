@@ -21,12 +21,23 @@
 #include <sstream>
 #include <functional>
 #include <random>
+#include <memory>
 #include <string>
 #include <vector>
 
 using namespace ddk;
 
 static int g_fail = 0, g_pass = 0;
+
+// 상태 파일 · 터진 기록이 진짜 폴더(ProgramData)에 섞이지 않게
+static void OwnStatusDir()
+{
+	wchar_t tmp[MAX_PATH];
+	GetTempPathW(MAX_PATH, tmp);
+	const std::wstring dir = std::wstring(tmp) + L"ddk_test_status";
+	CreateDirectoryW(dir.c_str(), nullptr);
+	SetEnvironmentVariableW(L"DDK_STATUS_DIR", dir.c_str());
+}
 
 static void Check(bool ok, const std::wstring& what)
 {
@@ -1050,7 +1061,7 @@ static void TestHostLoad()
 		SetEnvironmentVariableW(L"DDK_TEST_TIMER", nullptr);
 		Check(seen, L"load file keeps updating while a plug-in posts timer messages");
 	}
-	SetEnvironmentVariableW(L"DDK_STATUS_DIR", nullptr);
+	OwnStatusDir();
 	DeleteFileW(loadPath.c_str());
 	DeleteFileW((dir + L"\\abcd-1234_post-mix.txt").c_str());
 	DeleteFileW(cfg.c_str());
@@ -1106,7 +1117,7 @@ static void TestHostMeter()
 				Check(std::fabs(v->inPeak[0] - 0.5f) < 0.01f && v->inPeak[1] < 1e-6f, L"meter input peak L -6 dBFS, R silent");
 				Check(std::fabs(v->outPeak[0] - 0.25f) < 0.01f, L"meter output peak after Preamp -6 dB");
 				Check(v->tick > 0 && v->clips == 0, L"meter tick and no clips");
-				Check(v->version == 2 && v->bandCount == kMeterBands && v->bandSeq > 0, L"meter carries the spectrum");
+				Check(v->version == kMeterVersion && v->bandCount == kMeterBands && v->bandSeq > 0, L"meter carries the spectrum");
 				float before = v->outPeak[0];
 				std::vector<float> z(480 * 2, 0.0f);
 				for (int i = 0; i < 100; i++)   // 1 초 조용
@@ -1119,7 +1130,7 @@ static void TestHostMeter()
 		}
 		h.Stop();
 	}
-	SetEnvironmentVariableW(L"DDK_STATUS_DIR", nullptr);
+	OwnStatusDir();
 	DeleteFileW((dir + L"\\abcd-5678_post-mix_load.txt").c_str());
 	DeleteFileW((dir + L"\\abcd-5678_post-mix.txt").c_str());
 	DeleteFileW(cfg.c_str());
@@ -1315,7 +1326,474 @@ static std::vector<double> SineOut(const std::wstring& line, double hz, double a
 	return out;
 }
 
+
 static double Db(double v) { return 20 * std::log10(v + 1e-300); }
+
+static void TestKeyShift()
+{
+	wprintf(L"[key shift]\n");
+	Program p = Load(L"KeyShift: Semitones -2.5");
+	Check(p.errorCount() == 0 && p.ops.size() == 1 && p.ops[0].semitones == -2.5, L"KeyShift parses");
+	Check(Load(L"KeyShift: Semitones 13").errorCount() == 1 && Load(L"KeyShift: x").errorCount() == 1, L"KeyShift bad number");
+	const double tau = 6.283185307179586;
+	auto run = [](double semi, double fs, int block, int channels, const std::vector<std::vector<double>>& in) {
+		KeyShift k;
+		k.Init(semi, fs, channels);
+		auto out = in;
+		for (size_t at = 0; at < out[0].size(); at += static_cast<size_t>(block))
+		{
+			double* x[2] = {&out[0][at], channels > 1 ? &out[1][at] : nullptr};
+			k.Process(x, static_cast<int>((std::min)(out[0].size() - at, static_cast<size_t>(block))));
+		}
+		return out;
+	};
+	auto tone = [&](const std::vector<double>& x, double hz, double fs, size_t from, size_t to) {   // Hann 창으로 그 주파수의 크기와 위상
+		std::complex<double> a = 0;
+		double w = 0;
+		for (size_t i = from; i < to; i++)
+		{
+			const double h = 0.5 - 0.5 * std::cos(tau * static_cast<double>(i - from) / static_cast<double>(to - from));
+			a += x[i] * h * std::polar(1.0, -tau * hz * static_cast<double>(i) / fs);
+			w += h;
+		}
+		return a * 2.0 / w;
+	};
+	for (double fs : {44100.0, 48000.0, 96000.0})
+	{
+		const int L = KeyShift::LatencyFor(fs), n = static_cast<int>(fs * 2);
+		Check(L < 0.13 * fs, L"latency under 0.13 s");
+		std::vector<std::vector<double>> in(2, std::vector<double>(static_cast<size_t>(n)));
+		const double notes[4] = {110, 440, 554.37, 3000};
+		for (int i = 0; i < n; i++)
+			for (double f : notes)
+			{
+				in[0][static_cast<size_t>(i)] += 0.1 * std::sin(tau * f * i / fs);
+				in[1][static_cast<size_t>(i)] += 0.05 * std::sin(tau * f * i / fs + 0.7);
+			}
+		auto same = run(0, fs, 480, 2, in);
+		double worst = 0;
+		for (int i = L; i < n; i++)
+			worst = (std::max)(worst, std::fabs(same[0][static_cast<size_t>(i)] - in[0][static_cast<size_t>(i - L)]));
+		Check(worst == 0, L"0 semitones: only later");
+		for (double semi : {-6.0, -3.0, -1.0, 1.0, 2.0, 6.0})
+		{
+			auto out = run(semi, fs, 480, 2, in);
+			const double r = std::pow(2.0, semi / 12);
+			const size_t a = static_cast<size_t>(n) / 2, b = static_cast<size_t>(n);
+			std::vector<double> rest(out[0].begin(), out[0].end());
+			for (double f : notes)
+			{
+				const auto l = tone(out[0], f * r, fs, a, b), q = tone(out[1], f * r, fs, a, b);
+				Check(std::fabs(Db(std::abs(l) / 0.1)) < 0.3, L"every note moved, same loudness");
+				double ph = std::arg(q / l) - 0.7;
+				Check(std::fabs(ph) < 0.05 && std::fabs(Db(std::abs(q) / std::abs(l)) + 6.02) < 0.2, L"left and right keep their relation");
+				for (size_t i = a; i < b; i++)
+					rest[i] -= (l * std::polar(1.0, tau * f * r * static_cast<double>(i) / fs)).real();
+			}
+			double noise = 0;
+			for (size_t i = a + 1000; i < b - 1000; i++)
+				noise += rest[i] * rest[i];
+			const double db = 10 * std::log10(noise / static_cast<double>(b - a) / 0.02 + 1e-30);
+			Check(db < -40, L"little else added");
+			if (db >= -40)
+				wprintf(L"  fs %g semi %g: rest %.1f dB\n", fs, semi, db);
+		}
+		// 박자는 그대로: 0.25초마다 나는 짧은 소리가 Latency 만큼만 늦게
+		std::vector<std::vector<double>> beat(1, std::vector<double>(static_cast<size_t>(n)));
+		for (int i = 0; i < n; i++)
+		{
+			const double t = std::fmod(i / fs, 0.25) - 0.1;
+			beat[0][static_cast<size_t>(i)] = std::exp(-t * t / (2 * 0.012 * 0.012)) * std::sin(tau * 700 * i / fs);
+		}
+		for (double semi : {-5.0, 5.0})
+		{
+			auto out = run(semi, fs, 441, 1, beat);
+			for (int k = 3; k < 6; k++)
+			{
+				double e = 0, m = 0;
+				for (int i = static_cast<int>(k * 0.25 * fs) + L; i < static_cast<int>((k + 1) * 0.25 * fs) + L && i < n; i++)
+					e += out[0][static_cast<size_t>(i)] * out[0][static_cast<size_t>(i)], m += (i - L - k * 0.25 * fs) * out[0][static_cast<size_t>(i)] * out[0][static_cast<size_t>(i)];
+				Check(std::fabs(m / e / fs - 0.1) < 0.004, L"beats stay in time");
+			}
+		}
+		auto fine = run(3, fs, 64, 2, in), coarse = run(3, fs, 4096, 2, in);
+		Check(fine == coarse, L"block size does not matter");
+		LARGE_INTEGER q0, q1, qf;
+		QueryPerformanceFrequency(&qf);
+		QueryPerformanceCounter(&q0);
+		run(3, fs, 480, 2, in);
+		QueryPerformanceCounter(&q1);
+		wprintf(L"  fs %g: %.2f %% of real time, %.0f ms late\n", fs, 100.0 * static_cast<double>(q1.QuadPart - q0.QuadPart) / static_cast<double>(qf.QuadPart) / 2, 1000.0 * L / fs);
+	}
+	// 조용해지면 완전히 0, 다시 처음부터
+	{
+		std::vector<std::vector<double>> in(1, std::vector<double>(96000, 0.0));
+		for (int i = 0; i < 20000; i++)
+			in[0][static_cast<size_t>(i)] = 0.3 * std::sin(tau * 500 * i / 48000);
+		auto out = run(4, 48000, 480, 1, in);
+		double left = 0;
+		for (size_t i = 40000; i < out[0].size(); i++)
+			left = (std::max)(left, std::fabs(out[0][i]));
+		Check(left < 1e-9, L"silence stays silent");
+	}
+	// 앱이 쓰는 줄 (app/core/stems.py lines): 보컬은 빠지고, 드럼은 음이 그대로, 나머지만 옮겨지고, 둘이 같은 때 나옴
+	{
+		Program q = Load(L"StemSplit: Delay 600 Auto\nCopy: L=L+-1*VOCL+-1*DRUML R=R+-1*VOCR+-1*DRUMR\nChannel: L R\nKeyShift: Semitones 2\n"
+			L"Channel: DRUML DRUMR\nKeyShift: Semitones 0\nChannel: all\nCopy: L=L+DRUML R=R+DRUMR\nChannel: all");
+		Check(q.errorCount() == 0 && q.diagnostics.empty(), L"the app's karaoke lines parse");
+		Engine e;
+		e.Build(q, 48000, 480);
+		StemFrame f;
+		e.SetStemSource(&f);
+		const int n = 96000;
+		std::vector<float> dry(960), drum(480), voc(480), zero(480), out(960);
+		std::vector<double> all;
+		for (int t = 0; t < n; t += 480)
+		{
+			for (int i = 0; i < 480; i++)
+			{
+				const double s = (t + i) / 48000.0, hit = std::fmod(s, 0.25) < 0.02 ? 0.5 * std::sin(tau * 5000 * s) : 0;
+				drum[static_cast<size_t>(i)] = static_cast<float>(hit);
+				voc[static_cast<size_t>(i)] = static_cast<float>(0.2 * std::sin(tau * 700 * s));
+				dry[static_cast<size_t>(i) * 2] = dry[static_cast<size_t>(i) * 2 + 1] =
+					static_cast<float>(hit + voc[static_cast<size_t>(i)] + 0.2 * std::sin(tau * 1000 * s));
+			}
+			f.dry = dry.data();
+			for (int k = 0; k < 12; k++)
+				f.stems[k] = k < 2 ? drum.data() : k == 6 || k == 7 ? voc.data() : zero.data();
+			e.Process(dry.data(), 2, out.data(), 2, 480);
+			for (int i = 0; i < 480; i++)
+				all.push_back(out[static_cast<size_t>(i) * 2]);
+		}
+		const size_t a = 48000, b = 96000;
+		Check(std::fabs(Db(std::abs(tone(all, 1000 * std::pow(2.0, 2 / 12.0), 48000, a, b)) / 0.2)) < 0.3, L"the band moves");
+		Check(std::abs(tone(all, 700, 48000, a, b)) < 0.002 && std::abs(tone(all, 700 * std::pow(2.0, 2 / 12.0), 48000, a, b)) < 0.002, L"the voice is gone");
+		const size_t L = static_cast<size_t>(KeyShift::LatencyFor(48000));
+		Check(std::abs(tone(all, 5000, 48000, 60000 + L, 60960 + L)) > 0.4 && std::abs(tone(all, 5000, 48000, 61500 + L, 62460 + L)) < 0.02, L"drums keep their pitch and stay in time");
+	}
+	// 듣는 중에 키를 바꿔도 끊기지 않음 (새 엔진이 준비될 때까지 예전 소리)
+	{
+		wchar_t tmp[MAX_PATH];
+		GetTempPathW(MAX_PATH, tmp);
+		const std::wstring cfg = std::wstring(tmp) + L"ddk_key.txt";
+		auto write = [&](int semi) {
+			FILE* f = nullptr;
+			_wfopen_s(&f, (cfg + L".tmp").c_str(), L"wb");
+			fprintf(f, "KeyShift: Semitones %d\n", semi);
+			fclose(f);
+			MoveFileExW((cfg + L".tmp").c_str(), cfg.c_str(), MOVEFILE_REPLACE_EXISTING);
+		};
+		write(1);
+		EngineHost h;
+		h.Start(Stereo(), 480, cfg);
+		std::vector<float> x(960);
+		int64_t t = 0;
+		double low = 1;
+		auto blocks = [&](int n) {
+			std::vector<double> all;
+			for (int b = 0; b < n; b++)
+			{
+				for (int i = 0; i < 480; i++, t++)
+					x[static_cast<size_t>(i) * 2] = x[static_cast<size_t>(i) * 2 + 1] = static_cast<float>(0.3 * std::sin(tau * 1000 * static_cast<double>(t) / 48000));
+				h.Process(x.data(), x.data(), 480);
+				double e = 0;
+				for (int i = 0; i < 480; i++)
+					e += x[static_cast<size_t>(i) * 2] * x[static_cast<size_t>(i) * 2], all.push_back(x[static_cast<size_t>(i) * 2]);
+				low = (std::min)(low, std::sqrt(e / 480));
+			}
+			return all;
+		};
+		blocks(60);
+		low = 1;
+		write(4);
+		h.WaitForReload(3000);
+		blocks(4);
+		write(-3);                                        // 준비하는 중에 또 바꿈
+		h.WaitForReload(3000);
+		auto out = blocks(60);
+		Check(low > 0.12, L"no gap while the key changes");
+		Check(std::abs(tone(out, 1000 * std::pow(2.0, -3 / 12.0), 48000, 14400, 28800)) > 0.28, L"and the last key wins");
+		h.Stop();
+		DeleteFileW(cfg.c_str());
+	}
+}
+
+static void TestDeEsser()
+{
+	wprintf(L"[de-esser]\n");
+	Program p = Load(L"DeEsser: Amount 60 Freq 6500");
+	Check(p.errorCount() == 0 && p.ops.size() == 1 && p.ops[0].deEsser.amount == 60 && p.ops[0].deEsser.freq == 6500, L"DeEsser parses");
+	Check(Load(L"DeEsser: Amount x").errorCount() == 1, L"DeEsser bad number");
+	// 목소리 대신: 모음 = 200 Hz 톱니 비슷한 배음, 치찰음 = 7 kHz 톤. level = 전체 크기
+	auto run = [](const wchar_t* line, double voice, double ess, double level, double fs, std::vector<float>& in) {
+		Engine e;
+		e.Build(Load(line), fs, 480);
+		const int n = static_cast<int>(fs) / 480 * 480;
+		in.assign(static_cast<size_t>(n) * 2, 0.0f);
+		for (int i = 0; i < n; i++)
+		{
+			double v = 0;
+			for (int k = 1; k <= 10; k++)
+				v += voice * std::sin(6.283185307 * 200 * k * i / fs) / k;
+			v += ess * std::sin(6.283185307 * 7000 * i / fs);
+			in[static_cast<size_t>(i) * 2] = static_cast<float>(level * v);
+			in[static_cast<size_t>(i) * 2 + 1] = static_cast<float>(level * v * 0.5);
+		}
+		std::vector<float> out = in;
+		for (int at = 0; at < n; at += 480)
+			e.Process(&out[static_cast<size_t>(at) * 2], 2, &out[static_cast<size_t>(at) * 2], 2, 480);
+		return out;
+	};
+	auto tone = [](const std::vector<float>& x, double hz, double fs, int c) {
+		std::complex<double> a = 0;
+		const int n = static_cast<int>(x.size() / 2), from = n / 2;
+		for (int i = from; i < n; i++)
+			a += static_cast<double>(x[static_cast<size_t>(i) * 2 + c]) * std::polar(1.0, -6.283185307 * hz * i / fs);
+		return std::abs(a) * 2 / (n - from);
+	};
+	std::vector<float> in;
+	auto out = run(L"DeEsser: Amount 60 Freq 7000", 0.3, 0.005, 1, 48000, in);
+	Check(std::equal(out.begin() + 48000, out.end(), in.begin() + 48000), L"nothing to reduce = bit-exact");
+	double start = 0;   // 무음에서 막 시작하는 순간
+	for (size_t i = 0; i < 48000; i++)
+		start = (std::max)(start, static_cast<double>(std::fabs(out[i] - in[i])));
+	Check(start < 0.003, L"barely touches the very start (" + std::to_wstring(start) + L")");
+	double cut[3] = {};
+	int k = 0;
+	for (double level : {1.0, 0.1, 0.03})
+	{
+		out = run(L"DeEsser: Amount 60 Freq 7000", 0.1, 0.3, level, 48000, in);
+		cut[k] = Db(tone(out, 7000, 48000, 0) / tone(in, 7000, 48000, 0));
+		const double right = Db(tone(out, 7000, 48000, 1) / tone(in, 7000, 48000, 1));
+		const double low = Db(tone(out, 400, 48000, 0) / tone(in, 400, 48000, 0));
+		Check(cut[k] < -8 && cut[k] > -10 && std::fabs(right - cut[k]) < 0.01 && std::fabs(low) < 0.2, L"loud sibilance is reduced, voice stays, both sides the same (" +
+			std::to_wstring(cut[k]) + L" dB, 400 Hz " + std::to_wstring(low) + L")");
+		k++;
+	}
+	Check(std::fabs(cut[0] - cut[2]) < 0.1, L"the same at any volume");
+	for (double fs : {44100.0, 96000.0, 192000.0})
+	{
+		out = run(L"DeEsser: Amount 60 Freq 7000", 0.1, 0.3, 1, fs, in);
+		Check(std::fabs(Db(tone(out, 7000, fs, 0) / tone(in, 7000, fs, 0)) - cut[0]) < 0.3, L"the same at " + std::to_wstring(static_cast<int>(fs)) + L" Hz");
+	}
+	double weak = Db(tone(run(L"DeEsser: Amount 20 Freq 7000", 0.1, 0.3, 1, 48000, in), 7000, 48000, 0) / tone(in, 7000, 48000, 0));
+	Check(weak < -2 && weak > -4, L"Amount sets how much (" + std::to_wstring(weak) + L" dB)");
+	Engine flat;
+	flat.Build(Load(L"DeEsser: Amount 100"), 48000, 480);
+	flat.SetMeasuring(true);
+	Check(std::fabs(ImpulseDb(flat, {7000})[0]) < 1e-6, L"not in the measured response");
+}
+
+static void TestLevelMatch()
+{
+	wprintf(L"[level match]\n");
+	Check(Load(L"LevelMatch: On").levelMatch && !Load(L"LevelMatch: Off").levelMatch && Load(L"LevelMatch: On").errorCount() == 0, L"LevelMatch parses");
+	Context pre = Stereo();
+	pre.stage = L"pre-mix";
+	Check(!Load(L"LevelMatch: On", pre).levelMatch, L"only after the mix, like the rest");
+	wchar_t tmp[MAX_PATH];
+	GetTempPathW(MAX_PATH, tmp);
+	std::wstring dir = std::wstring(tmp) + L"ddk_level_" + std::to_wstring(GetCurrentProcessId());
+	CreateDirectoryW(dir.c_str(), nullptr);
+	std::wstring cfg = dir + L"\\config.txt";
+	auto write = [&](const char* text) {
+		FILE* f = nullptr;
+		if (_wfopen_s(&f, cfg.c_str(), L"wb") == 0 && f)
+			fputs(text, f), fclose(f);
+	};
+	write("LevelMatch: On\n");
+	SetEnvironmentVariableW(L"DDK_STATUS_DIR", dir.c_str());
+	Context ctx = Stereo();
+	ctx.deviceGuid = L"{ABCD-1EE1}";
+	auto map = [](const wchar_t* what, DWORD access, size_t size) -> void* {
+		for (const wchar_t* ns : {L"Global\\", L"Local\\"})
+			if (HANDLE h = OpenFileMappingW(access, FALSE, (std::wstring(ns) + L"DDALKKAK_EQ_" + what + L"_abcd-1ee1_post-mix").c_str()))
+			{
+				void* v = MapViewOfFile(h, access, 0, 0, size);
+				CloseHandle(h);
+				return v;
+			}
+		return nullptr;
+	};
+	{
+		EngineHost h;
+		h.Start(ctx, 480, cfg);
+		auto* m = static_cast<const MeterShm*>(map(L"meter", FILE_MAP_READ, sizeof(MeterShm)));
+		auto* c = static_cast<CtlShm*>(map(L"ctl", FILE_MAP_WRITE, sizeof(CtlShm)));
+		Check(m && c && c->magic == kCtlMagic, L"the app can open the control memory");
+		if (m && c)
+		{
+			int t = 0;
+			std::vector<float> in(960), out(960);
+			auto late = [&](int from) {   // out 이 정확히 0.1초 늦은 원음인지
+				float worst = 0;
+				for (int i = from; i < 480; i++)
+				{
+					const int at = t - 480 + i - 4800;
+					worst = (std::max)(worst, std::fabs(out[static_cast<size_t>(i) * 2] - (at < 0 ? 0.0f : 0.5f * static_cast<float>(std::sin(6.283185307 * 1000 * at / 48000)))));
+				}
+				return worst;
+			};
+			auto play = [&](int blocks) {
+				double worst = 0;   // 옆 샘플과의 크기 비율이 튀는지는 마지막 크기로
+				for (int b = 0; b < blocks; b++)
+				{
+					for (int i = 0; i < 480; i++, t++)
+						in[static_cast<size_t>(i) * 2] = 0.5f * static_cast<float>(std::sin(6.283185307 * 1000 * t / 48000)), in[static_cast<size_t>(i) * 2 + 1] = 0;
+					out = in;
+					h.Process(out.data(), out.data(), 480);
+				}
+				for (float v : out)
+					worst = (std::max)(worst, static_cast<double>(std::fabs(v)));
+				return Db(worst / 0.5);
+			};
+			play(5);
+			Check(late(0) == 0, L"silent for the first 0.1 s (no leak of the undelayed sound)");
+			play(100);
+			Check(late(0) == 0 && !h.Transparent(), L"no request yet = the original, 0.1 s late");
+			Check(m->levelSeq == 10, L"one slot per 0.1 s");
+			const double lufs = -0.691 + 10 * std::log10(m->level[9]);
+			Check(std::fabs(lufs + 9.03) < 0.1 && std::fabs(m->levelPeak[9] - 0.5) < 1e-3, L"1 kHz -6 dBFS on one side = -9.0 LUFS (" + std::to_wstring(lufs) + L")");
+			c->glideMs = 500, c->gainDb = -6, c->tick = GetTickCount64();
+			const double mid = play(25), end = play(30);
+			Check(mid < -2 && mid > -4 && std::fabs(end + 6) < 0.05 && std::fabs(m->levelGain + 6) < 1e-3, L"glides to the wanted level (" + std::to_wstring(mid) + L", " + std::to_wstring(end) + L" dB)");
+			Check(std::fabs(-0.691 + 10 * std::log10(m->level[(m->levelSeq - 1) % kLevelSlots]) - lufs) < 0.1, L"measures before the change");
+			c->gainDb = std::numeric_limits<float>::quiet_NaN();
+			play(5);
+			Check(std::fabs(play(1) + 6) < 0.05, L"ignores a broken value");
+			c->glideMs = 0, c->gainDb = -500;
+			play(10);
+			Check(std::fabs(m->levelGain - kLevelMin) < 1e-3, L"keeps the level in range");
+			c->gainDb = 4;
+			play(5);
+			Check(std::fabs(play(5) - 4) < 0.05, L"raises a quiet song");
+			c->gainDb = 9;   // 0.5 를 9 dB 키우면 넘침
+			play(10);
+			float top = 0;
+			for (float v : out)
+				top = (std::max)(top, std::fabs(v));
+			Check(top <= 0.9901f && top > 0.97f && std::fabs(play(30) - Db(0.99 / 0.5)) < 0.05, L"never raises into clipping");
+			c->gainDb = -6, c->tick = GetTickCount64() - 20000;   // 앱이 꺼짐
+			play(10);
+			const double back = play(500);
+			Check(std::fabs(back) < 1e-6 && late(0) == 0, L"returns to the original when the app is gone");
+			c->tick = GetTickCount64(), c->glideMs = 0;
+			play(10);
+			write("Preamp: 0 dB\n");
+			Check(h.WaitForReload(5000), L"reload");
+			play(300);   // 스템이 늦춰 뒀을 소리까지 지나면 완전히 빠짐
+			const uint32_t seq = m->levelSeq;
+			play(20);
+			Check(out == in && m->levelSeq == seq, L"off = original, not measured");
+			// 한 번에 긴 블록
+			write("LevelMatch: On\n");
+			Check(h.WaitForReload(5000), L"reload");
+			play(10);
+			std::vector<float> longer(9600 * 2, 0.25f);
+			c->tick = GetTickCount64();
+			h.Process(longer.data(), longer.data(), 9600);
+			Check(std::fabs(longer.back() - 0.25 * std::pow(10.0, -6 / 20.0)) < 1e-4, L"long blocks too");
+		}
+		if (m)
+			UnmapViewOfFile(m);
+		if (c)
+			UnmapViewOfFile(c);
+		h.Stop();
+	}
+	OwnStatusDir();
+	DeleteFileW((dir + L"\\abcd-1ee1_post-mix_load.txt").c_str());
+	DeleteFileW((dir + L"\\abcd-1ee1_post-mix.txt").c_str());
+	DeleteFileW(cfg.c_str());
+	RemoveDirectoryW(dir.c_str());
+}
+
+// 0.1초 미리 보고 큰 소리를 나가기 전에 줄이는지 (LevelStage 를 바로)
+static void TestLevelGuard()
+{
+	wprintf(L"[level guard]\n");
+	const double fs = 48000;
+	auto m = std::make_unique<MeterShm>();
+	auto run = [&](LevelStage& st, CtlShm& c, double amp, int blocks, std::vector<float>& out, int& t) {
+		std::vector<float> x(960);
+		for (int b = 0; b < blocks; b++)
+		{
+			for (int i = 0; i < 480; i++, t++)
+				x[static_cast<size_t>(i) * 2] = x[static_cast<size_t>(i) * 2 + 1] = static_cast<float>(amp * std::sin(6.283185307 * 1000 * t / fs));
+			const float* y = st.Run(x.data(), 480, true, &c, m.get());
+			for (int i = 0; i < 480; i++)
+				out.push_back(y[static_cast<size_t>(i) * 2]);
+		}
+	};
+	auto top = [](const std::vector<float>& v, size_t from, size_t to) {
+		float p = 0;
+		for (size_t i = from; i < to && i < v.size(); i++)
+			p = (std::max)(p, std::fabs(v[i]));
+		return Db(p);
+	};
+	// 1 kHz 두 쪽 진폭 a = 20log10(a) LUFS. 조용하다가 0.8 (-1.9 LUFS) 이 갑자기 들어옴, 막을 크기 -8
+	for (float boost : {0.0f, 6.0f})
+	{
+		LevelStage st;
+		st.Init(fs, 2, 480, 2.2);
+		CtlShm c = {};
+		c.gainDb = boost, c.glideMs = 300, c.guardLufs = -8, c.song = 1, c.playing = 1;
+		std::vector<float> out;
+		int t = 0;
+		run(st, c, 0.02, 100, out, t);
+		Check(std::fabs(top(out, 40000, 48000) - (Db(0.02) + boost)) < 0.05, L"quiet part keeps its level");
+		const size_t on = out.size() + 4800;   // 큰 소리가 나가기 시작하는 자리
+		run(st, c, 0.8, 100, out, t);
+		const double first = top(out, on, on + 960), rest = top(out, on + 960, out.size());
+		Check(first < -7.0 && std::fabs(rest + 8) < 0.15, L"a sudden loud part is already down when it comes out (" + std::to_wstring(first) + L", " + std::to_wstring(rest) + L" dB)");
+		run(st, c, 0.1, 100, out, t);
+		Check(std::fabs(top(out, out.size() - 4800, out.size()) - (Db(0.1) + st.Db())) < 0.05 && std::fabs(st.Db() - (-8 - Db(0.8))) < 0.15, L"stays there for the rest of the song");
+		// 새 곡: 앞 곡의 큰 소리는 잊고, 이미 나온 만큼만 되돌아봄
+		c.song = 2, c.songMs = 700;
+		run(st, c, 0.1, 100, out, t);
+		Check(std::fabs(st.Db() - boost) < 1e-6, L"the next song starts over");
+		c.playing = 0;
+		run(st, c, 0.8, 50, out, t);
+		Check(std::fabs(st.Db() - boost) < 1e-6 || boost > 0, L"paused: other sounds do not change it");
+		run(st, c, 0.1, 50, out, t);
+		run(st, c, 0.8, 100, out, t);
+		c.playing = 1, c.song = 3, c.songMs = 700;   // 앱이 늦게 알림: 새 곡은 이미 0.7초 나옴
+		run(st, c, 0.8, 5, out, t);
+		Check(std::fabs(st.Db() - (-8 - Db(0.8))) < 0.15, L"looks back at what already played of the new song");
+		c.guardLufs = std::numeric_limits<float>::quiet_NaN(), c.song = 4, c.songMs = 0, c.gainDb = 0;
+		run(st, c, 0.3, 60, out, t);
+		Check(std::fabs(st.Db()) < 1e-6, L"a broken guard is ignored");
+	}
+	// 스템처럼 스스로 늦추는 쪽: GainFor 가 같은 소리에 같은 배수를 줌
+	{
+		LevelStage st;
+		st.Init(fs, 2, 480, 2.2);
+		CtlShm c = {};
+		c.guardLufs = -8, c.song = 1, c.playing = 1;
+		std::vector<float> in, out, other;
+		std::vector<float> x(960);
+		const int D = 28800;   // 0.6초
+		for (int b = 0; b < 300; b++)
+		{
+			for (int i = 0; i < 480; i++)
+			{
+				const int k = b * 480 + i;
+				in.push_back(static_cast<float>((k < 60000 ? 0.05 : 0.8) * std::sin(0.13 * k)));
+				x[static_cast<size_t>(i) * 2] = x[static_cast<size_t>(i) * 2 + 1] = in.back();
+			}
+			const float* y = st.Run(x.data(), 480, true, &c, m.get());
+			for (int i = 0; i < 480; i++)
+			{
+				const int at = b * 480 + i - D;
+				out.push_back(y[static_cast<size_t>(i) * 2]);
+				other.push_back(at < 0 ? 0.0f : in[static_cast<size_t>(at)] * st.GainFor(i - D));
+			}
+		}
+		float worst = 0;
+		for (size_t i = D; i < out.size(); i++)
+			worst = (std::max)(worst, std::fabs(other[i] - out[i - D + 4800]));
+		Check(worst < 1e-6f, L"a longer delay gets the same gain for the same sound (" + std::to_wstring(worst) + L")");
+	}
+}
 
 static void TestVital()
 {
@@ -1333,50 +1811,68 @@ static void TestVital()
 	for (double v : resp(L"VitalDSP: Process 0 Bass 80 LCGain 0 Expander 0 Harmonics 0", {20, 50, 200, 1000, 5000, 20000}))
 		worst = (std::max)(worst, std::fabs(v));
 	Check(worst < 1e-4, L"Process 0 = untouched");
-	// 매뉴얼의 응답 그래프 (Process 최대, Mid-Hi Tune 3.5 kHz): 가운데 · Soft 최대와 약하게 · Tight 최대와 약하게
-	struct Curve { const wchar_t* bass; std::vector<std::pair<double, double>> pts; double tol; };
-	for (const Curve& c : {Curve{L"0", {{20, 0}, {100, -2.8}, {300, -3}, {1000, -4.6}, {2000, -5.3}, {4000, -3.8}, {8000, 0}, {20000, 3.1}}, 1.2},
-			 Curve{L"-100", {{20, 17.7}, {50, 20.7}, {70, 19.6}, {100, 17.2}, {200, 7.7}, {300, 1.9}, {1000, -4.2}}, 1.5},
-			 Curve{L"-36", {{20, 5.8}, {50, 8.2}, {100, 3.1}, {200, -0.8}, {300, -2}, {500, -3.3}}, 1.8},
-			 Curve{L"100", {{20, 7.5}, {50, 14}, {100, 10}, {200, 5.1}, {300, 3.1}, {500, 1.2}, {1000, -2.2}}, 1},
-			 Curve{L"20", {{20, 0.7}, {50, 1.9}, {100, 2.7}, {200, 2.1}, {300, 1.5}, {500, 0}, {1000, -2.8}}, 1}})
+	// 실물 MK2-T 의 저음 실측 곡선 (audiodrom.net, Process 12/20): Bass 가운데 · Soft 40·60·100 % · Tight 40·60·80·100 %
+	struct Curve { const wchar_t* bass; std::vector<std::pair<double, double>> pts; };
+	for (const Curve& c : {Curve{L"0", {{22, .2}, {40, -3.2}, {60, -7.3}, {80, -4.5}, {100, -1.6}, {150, -.5}, {300, -.35}}},
+			 Curve{L"-40", {{20, 2.2}, {40, 2.1}, {60, .1}, {80, -1.5}, {100, -1.85}, {200, -1}, {300, -.7}}},
+			 Curve{L"-60", {{21, 3.1}, {40, 4.3}, {60, 2.6}, {80, .6}, {100, -.7}, {200, -1.1}, {300, -.75}}},
+			 Curve{L"-100", {{21, 7}, {40, 9.8}, {55, 9.9}, {80, 6}, {100, 3.9}, {150, -.1}, {300, -.7}}},
+			 Curve{L"40", {{20, -1}, {33, -4}, {48.5, -15}, {60, -8.5}, {80, -2.8}, {130, -.5}, {300, -.15}}},
+			 Curve{L"60", {{20, -1}, {40, -2.4}, {60, -.8}, {80, .3}, {150, .7}, {300, .3}}},
+			 Curve{L"80", {{20, -.9}, {40, -.5}, {60, .9}, {100, 1.5}, {200, .8}, {300, .5}}},
+			 Curve{L"100", {{20, 0}, {40, 3.7}, {58, 4.7}, {100, 3}, {200, 1.2}, {300, .6}}}})
 	{
 		std::vector<double> fs;
 		for (auto& q : c.pts)
 			fs.push_back(q.first);
-		auto r = resp(std::wstring(L"VitalDSP: Process 100 MidHi 3500 Bass ") + c.bass, fs);
+		auto r = resp(std::wstring(L"VitalDSP: Process 51.7 MidHi 5000 Bass ") + c.bass, fs);
 		double err = 0;
 		for (size_t i = 0; i < fs.size(); i++)
-			err = (std::max)(err, std::fabs(r[i] - c.pts[i].second));
-		Check(err < c.tol, std::wstring(L"response matches the hardware manual, bass ") + c.bass + L" (max err " + std::to_wstring(err) + L" dB)");
+			err = (std::max)(err, std::fabs((std::max)(r[i] + 4.14, -12.0) - (std::max)(c.pts[i].second, -12.0)));
+		Check(err < 2.4, std::wstring(L"bass curve matches the measured hardware, bass ") + c.bass + L" (max err " + std::to_wstring(err) + L" dB)");
 	}
-	// Mid-Hi Tune 을 끝까지 올리면 16 kHz 근처가 깊게 파임 (샘플레이트가 달라도)
+	// Mid-Hi Tune 눈금: Tube 모델 매뉴얼의 그래프 (Process 최대, 5.5 kHz 에서 읽은 값)
+	double off = 0;
+	for (auto& q : {std::make_pair(1000, -3.1), std::make_pair(1500, -3.3), std::make_pair(2500, -3.6), std::make_pair(3000, -4.4), std::make_pair(5000, -6.3),
+			 std::make_pair(8000, -9.7), std::make_pair(14000, -12.5), std::make_pair(22000, -13.2)})
+		off = (std::max)(off, std::fabs(resp(L"VitalDSP: Process 100 Bass -30 MidHi " + std::to_wstring(q.first), {5500})[0] - q.second));
+	Check(off < 2.5, L"Mid-Hi Tune scale matches the measured curves (max err " + std::to_wstring(off) + L" dB)");
+	// 14 kHz 필터가 샘플레이트가 달라도 아날로그 식과 같음
 	for (double fs : {44100.0, 48000.0, 96000.0, 192000.0})
-	{
-		Engine e;
-		e.Build(Load(L"VitalDSP: Process 100 MidHi 22000"), fs, 480);
-		e.SetMeasuring(true);
-		auto r = ImpulseDb(e, {1000, 4000, 8000, 12000, 16000}, fs);
-		const double want[] = {-4.8, -6.8, -8, -10.3, -13.9};
-		double err = 0;
-		for (int i = 0; i < 5; i++)
-			err = (std::max)(err, std::fabs(r[static_cast<size_t>(i)] - want[i]));
-		Check(err < 1.7, L"Mid-Hi Tune 22 kHz at " + std::to_wstring(static_cast<int>(fs)) + L" (max err " + std::to_wstring(err) + L" dB)");
-	}
-	// Mid-Hi Tune 끔: 저음만 남고 나머지는 원음 그대로, 중고역 배음도 없음
+		for (auto& q : {std::make_pair(L"1000", 0.245), std::make_pair(L"5000", 0.37), std::make_pair(L"22000", 0.752)})
+		{
+			Engine e;
+			e.Build(Load(std::wstring(L"VitalDSP: Process 100 BassOn 0 MidHi ") + q.first), fs, 480);
+			e.SetMeasuring(true);
+			const std::vector<double> at = {200, 1000, 3000, 6000, 10000, 16000};
+			auto r = ImpulseDb(e, at, fs);
+			double err = 0;
+			for (size_t i = 0; i < at.size(); i++)
+			{
+				const std::complex<double> s(0, at[i] / 14450), h = 1.0 - 0.72 * (1.0 + 1.25 * s) / (s * s + s / q.second + 1.0);
+				err = (std::max)(err, std::fabs(r[i] - Db(std::abs(h))));
+			}
+			Check(err < 1, L"Mid-Hi Tune " + std::wstring(q.first) + L" at " + std::to_wstring(static_cast<int>(fs)) + L" (max err " + std::to_wstring(err) + L" dB)");
+		}
+	// 끄기: Bass 를 끄면 저음은 중역과 같은 크기, Mid-Hi 를 끄면 저음만 남고 나머지는 원음 그대로 · 중고역 배음도 없음
+	auto noBass = resp(L"VitalDSP: Process 60 BassOn 0 Bass 80", {20, 57, 200});
+	Check(std::fabs(noBass[0] - noBass[2]) < 0.1 && std::fabs(noBass[1] - noBass[2]) < 0.1, L"BassOn 0 = bass untouched");
 	worst = 0;
-	for (double v : resp(L"VitalDSP: Process 100 MidHiOn 0 Harmonics 50", {20, 50, 200, 1000, 5000, 20000}))
+	for (double v : resp(L"VitalDSP: Process 100 MidHiOn 0 BassOn 0 Harmonics 50", {20, 50, 200, 1000, 5000, 20000}))
 		worst = (std::max)(worst, std::fabs(v));
-	Check(worst < 1e-4, L"MidHiOn 0 = flat without bass");
-	auto onlyBass = resp(L"VitalDSP: Process 100 MidHiOn 0 Bass -100", {50, 10000});
-	Check(std::fabs(onlyBass[0] - 22) < 1.2 && std::fabs(onlyBass[1]) < 0.3, L"MidHiOn 0 keeps the bass (" + std::to_wstring(onlyBass[0]) + L" dB)");
+	Check(worst < 1e-4, L"both off = flat");
+	auto onlyBass = resp(L"VitalDSP: Process 100 MidHiOn 0 Bass -100", {57, 1000, 10000});
+	Check(onlyBass[0] > 18 && std::fabs(onlyBass[1]) < 1 && std::fabs(onlyBass[2]) < 0.3,
+		L"MidHiOn 0 keeps the bass (" + std::to_wstring(onlyBass[0]) + L" dB)");
 	Check(Db(SineOut(L"VitalDSP: Process 100 MidHiOn 0 Harmonics 50", 3000, 0.2, {6000})[0]) < -110, L"MidHiOn 0 = no mid-hi harmonics");
-	// Tight 를 조금만 돌려도, 강도를 올리는 중에도 50 Hz 근처가 푹 꺼지지 않음 (위상이 뒤집히는 구간)
-	double dip = 100;
-	for (const wchar_t* s : {L"Process 100 Bass 1", L"Process 1 Bass 100", L"Process 30 Bass 30", L"Process 60 Bass 10"})
-		for (double v : resp(std::wstring(L"VitalDSP: ") + s, {20, 30, 40, 50, 60, 80, 100, 150, 250}))
-			dip = (std::min)(dip, v);
-	Check(dip > -5, L"tight bass never cancels (lowest " + std::to_wstring(dip) + L" dB)");
+	auto t0 = resp(L"VitalDSP: Process 100 Bass 0", {20, 50, 100, 300}), t1 = resp(L"VitalDSP: Process 100 Bass 1", {20, 50, 100, 300});
+	off = 0;
+	for (size_t i = 0; i < 4; i++)
+		off = (std::max)(off, std::fabs(t0[i] - t1[i]));
+	Check(off < 0.8, L"tight bass starts smoothly (" + std::to_wstring(off) + L" dB)");
+	// LC-EQ: 실물 Mk3-T 녹음 (세기 8/10 에서 +4.8 dB → 최대 +5.7)
+	auto lc = resp(L"VitalDSP: Process 0 LCGain 80 LCFreq 2600", {100, 15000}), lcMax = resp(L"VitalDSP: Process 0 LCGain 100 LCFreq 2600", {15000});
+	Check(std::fabs(lc[0]) < 0.1 && std::fabs(lc[1] - 4.8) < 0.3 && std::fabs(lcMax[0] - 5.7) < 0.3, L"LC-EQ matches the measured level (" + std::to_wstring(lc[1]) + L" dB)");
 	// 저음 컴프레서: 큰 저음만 누르고 작은 소리 · 고음은 그대로
 	const std::wstring bass = L"VitalDSP: Process 100 Bass -60 ";
 	auto level = [&](const std::wstring& line, double hz, double amp) { return Db(SineOut(line, hz, amp, {hz})[0] / amp); };
@@ -1385,6 +1881,26 @@ static void TestVital()
 	const double high = level(bass, 8000, 0.2) - level(bass + L"BassComp 80", 8000, 0.2);
 	Check(loud > 5 && std::fabs(quiet) < 0.1 && std::fabs(high) < 0.05, L"bass compressor (loud " + std::to_wstring(loud) + L", quiet " +
 		std::to_wstring(quiet) + L", high " + std::to_wstring(high) + L")");
+	const double pushed = level(bass + L"BassComp 40", 50, 0.05) - level(bass + L"BassComp 40 CompDrive 12", 50, 0.05);
+	const double same = level(bass, 50, 0.05) - level(bass + L"CompDrive 12", 50, 0.05);
+	Check(pushed > 2 && std::fabs(same) < 1e-6, L"CompDrive pushes the bass compressor only (" + std::to_wstring(pushed) + L" dB)");
+	// 풀리는 속도: 큰 저음이 끝나고 30 ms 뒤에는 거의 돌아옴 (실물 약 15 ms)
+	{
+		Engine e;
+		e.Build(Load(bass + L"BassComp 80"), 48000, 480);
+		std::vector<float> x(48000 * 2);
+		for (int i = 0; i < 48000; i++)
+			x[static_cast<size_t>(i) * 2] = x[static_cast<size_t>(i) * 2 + 1] = static_cast<float>((i < 24000 ? 0.2 : 0.002) * std::sin(2 * 3.14159265358979 * 50 * i / 48000));
+		for (size_t i = 0; i < 48000; i += 480)
+			e.Process(&x[i * 2], 2, &x[i * 2], 2, 480);
+		auto top = [&](int from, int to) { float m = 0; for (int i = from; i < to; i++) m = (std::max)(m, std::fabs(x[static_cast<size_t>(i) * 2])); return Db(m); };
+		const double back = top(47000, 48000) - top(24000 + 4800, 24000 + 5760);
+		Check(std::fabs(back) < 1, L"bass compressor releases fast (" + std::to_wstring(back) + L" dB)");
+	}
+	// LC 코일: LC-EQ 를 올린 만큼만, 홀수(3차) 배음, 저음은 깨끗하게
+	const std::wstring coil = L"VitalDSP: Process 0 LCFreq 3000 Harmonics 30 LCGain ";
+	auto c0 = SineOut(coil + L"0", 4000, 0.2, {8000, 12000}), c1 = SineOut(coil + L"60", 4000, 0.2, {8000, 12000}), c2 = SineOut(coil + L"60", 60, 0.2, {120, 180});
+	Check(Db(c0[1]) < -110 && Db(c1[1]) > -80 && Db(c1[0]) < -110 && Db(c2[1]) < -110, L"LC coil adds odd harmonics (" + std::to_wstring(Db(c1[1])) + L" dBFS)");
 	// 배음: 0 이면 없음. Mid-Hi 쪽은 중고역에만, Stereo Expander 쪽은 저음에도. 짝수(2차)가 홀수(3차)보다 큼
 	const std::wstring mid = L"VitalDSP: Process 100 Harmonics 50", both = mid + L" Expander 50";
 	auto clean = SineOut(L"VitalDSP: Process 100 Expander 50", 3000, 0.2, {6000, 9000});
@@ -1395,6 +1911,7 @@ static void TestVital()
 	auto e60 = SineOut(both, 60, 0.2, {60, 120, 180});
 	Check(Db(e60[1] / e60[0]) > -45 && e60[1] > e60[2], L"expander tube adds bass harmonics (" + std::to_wstring(Db(e60[1] / e60[0])) + L" dB)");
 	// 접혀 내려온 소리(에일리어싱): 11 kHz 의 3 · 4 · 5차가 들리는 대역으로 안 돌아옴. 샘플레이트마다
+	const std::wstring all = both + L" LCFreq 3000 LCGain 100";
 	for (double fs : {44100.0, 48000.0, 96000.0, 192000.0})
 	{
 		std::vector<double> fold;
@@ -1406,15 +1923,15 @@ static void TestVital()
 				fold.push_back(f);
 		}
 		double top = 1e-9;
-		for (double v : SineOut(both, 11000, 0.5, fold, 1, fs))
+		for (double v : SineOut(all, 11000, 0.5, fold, 1, fs))
 			top = (std::max)(top, v);
 		Check(Db(top) < -75, L"no aliasing at " + std::to_wstring(static_cast<int>(fs)) + L" (" + std::to_wstring(Db(top)) + L" dBFS)");
 	}
 	// Stereo Expander: 가운데 소리는 그대로, 한쪽 소리는 반대쪽에 뒤집혀, 합(모노)은 그대로
 	const std::wstring wide = L"VitalDSP: Process 0 Expander 100";
 	Check(std::fabs(SineOut(wide, 1000, 0.2, {1000}, 1)[0] - 0.2) < 1e-6, L"expander keeps the centre");
-	Check(std::fabs(SineOut(wide, 1000, 0.2, {1000}, -1)[0] - 0.4) < 1e-6, L"expander doubles the sides");
-	Check(std::fabs(SineOut(wide, 1000, 0.2, {1000}, 0)[0] - 0.3) < 1e-6, L"expander feeds the difference back");
+	Check(std::fabs(SineOut(wide, 1000, 0.2, {1000}, -1)[0] - 0.46) < 1e-6, L"expander widens the sides 2.3 times");
+	Check(std::fabs(SineOut(wide, 1000, 0.2, {1000}, 0)[0] - 0.33) < 1e-6, L"expander feeds the difference back");
 	Engine one;
 	one.Build(Load(L"Channel: L\nVitalDSP: Process 100 Bass -50 Expander 100 Harmonics 50"), 48000, 480);
 	std::vector<float> b(960, 0.1f);
@@ -1639,6 +2156,73 @@ static void TestStems()
 				worst = (std::max)(worst, std::fabs(out[i * 2 + c] - in(t - total + i - delay, c) * g));
 		return worst;
 	};
+	{   // 곡 음량 맞춤과 같이: 스템이 켜지면 스템 지연만 (0.1초를 더 안 늦춤), 크기는 늦춘 소리의 제자리에
+		FILE* f = nullptr;
+		_wfopen_s(&f, cfg.c_str(), L"wb");
+		fprintf(f, "LevelMatch: On\nStemSplit: Delay 300\nCopy: L=L+-VOCL R=R+-VOCR\nChannel: VOCL VOCR\nPreamp: -200 dB\nChannel: all\nCopy: L=L+VOCL R=R+VOCR\n");
+		fclose(f);
+		EngineHost h;
+		h.Start(ctx, 480, cfg);
+		HANDLE map = nullptr;
+		for (const wchar_t* ns : {L"Global\\", L"Local\\"})
+			if (!map)
+				map = OpenFileMappingW(FILE_MAP_WRITE, FALSE, (std::wstring(ns) + L"DDALKKAK_EQ_ctl_57e1-test_" + ctx.stage).c_str());
+		auto* c = map ? static_cast<CtlShm*>(MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, sizeof(CtlShm))) : nullptr;
+		Check(c != nullptr, L"level control opens");
+		if (c)
+		{
+			std::vector<float> out;
+			run(h, nullptr, 40, out);
+			Check(matches(out, 4800, 4800, 1) < 1e-7, L"level match alone: 0.1 s late");
+			FakeStems fake;
+			Check(fake.Open(L"57e1-test"), L"shared memory opens");
+			fake.Ready(true);
+			run(h, &fake, 80, out);
+			Check(matches(out, 4800, 14400, 0.5) < 1e-6, L"with stems: only the stem delay");
+			c->gainDb = -6.0206f, c->glideMs = 0, c->tick = GetTickCount64();
+			run(h, &fake, 15, out);
+			Check(matches(out, 480, 14400, 0.5) < 1e-6, L"the new level waits for its own sound");
+			run(h, &fake, 60, out);
+			Check(matches(out, 4800, 14400, 0.25) < 1e-5, L"then dry and stems both change");
+			UnmapViewOfFile(c);
+		}
+		if (map)
+			CloseHandle(map);
+		h.Stop();
+	}
+	write("0", "6000");
+	{   // 노래방: 6초 늦추고, 스템은 2초쯤만 늦게 옴
+		EngineHost h;
+		h.Start(ctx, 480, cfg);
+		FakeStems fake;
+		std::vector<float> out;
+		Check(fake.Open(L"57e1-test"), L"shared memory opens (6 s)");
+		fake.Ready(true);
+		run(h, &fake, 670, out, 96000);
+		Check(matches(out, 9600, 288000, 1) < 1e-6 && fake.s->missed.load() == 0, L"6 s late, stems line up");
+		// 곡을 옮김: 늦춰 둔 옛 소리는 안 나오고, 옮긴 자리부터 다시
+		auto loudest = [&](size_t from, size_t to) {
+			double top = 0;
+			for (size_t i = from * 2; i < to * 2; i++)
+				top = (std::max)(top, static_cast<double>(std::fabs(out[i])));
+			return top;
+		};
+		const uint64_t cut = fake.s->writePos.load() - 24000;   // 0.5초 전에 옮겼음을 이제 앎
+		fake.s->hushTo.store(cut);
+		fake.s->hushGen.store(fake.s->gen.load() + 1);
+		run(h, &fake, 2, out, 96000);
+		Check(matches(out, 960, 288000, 1) < 1e-6, L"hush: another stream's mark is ignored");
+		fake.s->hushGen.store(fake.s->gen.load());
+		const uint64_t began = fake.s->writePos.load();
+		run(h, &fake, 640, out, 96000);
+		const size_t back = static_cast<size_t>(cut + 288000 - began);
+		Check(loudest(0, 480) > 0.1 && loudest(1000, back) < 1e-9, L"hush: the old sound fades out and stays away");
+		Check(loudest(back, back + 960) > 0.1 && matches(out, 9600, 288000, 1) < 1e-6 && fake.s->missed.load() == 0, L"hush: the new place comes in on time");
+		fake.s->hushTo.store(fake.s->writePos.load() + 480000);
+		run(h, &fake, 20, out, 96000);
+		Check(matches(out, 9600, 288000, 1) < 1e-6, L"hush: a mark past the sound received so far is ignored");
+		h.Stop();
+	}
 	write("0", "100");
 	{
 		EngineHost h;
@@ -1759,8 +2343,10 @@ static void TestStems()
 		Check(leak < 1e-7 && matches(out, 4800, 9600, 0.5) < 1e-6, L"a new stream starts delayed");
 		h3.Stop();
 	}
-	SetEnvironmentVariableW(L"DDK_STATUS_DIR", nullptr);
+	OwnStatusDir();
 	{
+		Check(LoadConfigText(L"StemSplit: Delay 6000", L"t", L"", Context()).diagnostics.empty(), L"karaoke delay is allowed");
+		Check(StemMaxFrames(48000) == 312000 && StemMaxFrames(192000) < kStemRing - 4096 && StemMaxFrames(192000) >= 422400, L"delay fits the ring");
 		Program p = LoadConfigText(L"Preamp: -3 dB\nStemSplit: Delay 600\nStemSplit: Delay 5", L"t", L"", Context());
 		Check(p.diagnostics.size() == 2 && p.errorCount() == 1, L"warns about processing before it, rejects a bad delay");
 	}
@@ -1836,6 +2422,7 @@ int wmain()
 {
 	SetConsoleOutputCP(CP_UTF8);
 	_wsetlocale(LC_ALL, L".UTF8");
+	OwnStatusDir();
 	TestExpr();
 	TestBiquad();
 	TestConfig();
@@ -1845,6 +2432,10 @@ int wmain()
 	TestHostLoad();
 	TestHostMeter();
 	TestSpectrum();
+	TestDeEsser();
+	TestKeyShift();
+	TestLevelMatch();
+	TestLevelGuard();
 	TestLoudness();
 	TestVital();
 	TestDither();

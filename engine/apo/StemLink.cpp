@@ -69,13 +69,14 @@ bool StemLink::Open(const std::wstring& deviceGuid, double sampleRate, int chann
 	maxFrames_ = maxFrames;
 	fade_ = (std::max)(1, static_cast<int>(sampleRate * 0.02));
 	stemFade_ = (std::max)(1, static_cast<int>(sampleRate * 0.01));
-	cap_ = static_cast<size_t>(kStemMaxDelay * sampleRate) + static_cast<size_t>(maxFrames) + 16;
+	cap_ = static_cast<size_t>(StemMaxFrames(sampleRate)) + static_cast<size_t>(maxFrames) + 16;
 	line_.assign(cap_ * static_cast<size_t>(channels), 0.0f);
 	dry_.assign(static_cast<size_t>(maxFrames) * channels, 0.0f);
 	for (auto& s : stems_)
 		s.assign(static_cast<size_t>(maxFrames), 0.0f);
 	pos_ = 0;
 	mix_ = stemGain_ = 0;
+	hush_ = 1;
 	quietIn_ = quietOut_ = 0;
 	return true;
 }
@@ -97,7 +98,7 @@ void StemLink::Close()
 		CloseHandle(map_), map_ = nullptr;
 }
 
-void StemLink::Step(const float* in, int frames, double delayMs, bool gentle, StemFrame& out)
+void StemLink::Step(const float* in, int frames, double delayMs, bool gentle, StemFrame& out, const float* through, const LevelStage* level)
 {
 	out.dry = nullptr;
 	if (!shm_ || frames <= 0 || frames > maxFrames_)
@@ -120,9 +121,9 @@ void StemLink::Step(const float* in, int frames, double delayMs, bool gentle, St
 	}
 	shm_->ownerTick.store(now, std::memory_order_relaxed);
 	uint32_t want = delayMs > 0
-		? static_cast<uint32_t>((std::min)(delayMs / 1000.0, kStemMaxDelay) * fs_) : 0;
+		? static_cast<uint32_t>((std::min)(delayMs / 1000.0 * fs_, static_cast<double>(StemMaxFrames(fs_)))) : 0;
 	shm_->wanted.store(want ? 1u : 0u, std::memory_order_relaxed);
-	if (gentle && mix_ == 1 && want && want != delay_)
+	if (gentle && mix_ == 1 && want && want != delay_ && (std::max)(want, delay_) <= 2.2 * fs_)   // 노래방의 긴 지연은 켜고 끌 때 바로
 	{
 		const bool longer = want > delay_;
 		if (longer ? quietOut_ >= static_cast<uint64_t>(fs_ * 0.06) : quietIn_ >= delay_)
@@ -175,6 +176,9 @@ void StemLink::Step(const float* in, int frames, double delayMs, bool gentle, St
 	const bool haveStems = shm_->stemGen.load(std::memory_order_acquire) == gen_;
 	const uint64_t stemEnd = haveStems ? shm_->stemPos.load(std::memory_order_acquire) : 0;
 	const double dm = 1.0 / fade_, dg = 1.0 / stemFade_;
+	uint64_t hushTo = shm_->hushGen.load(std::memory_order_acquire) == gen_ ? shm_->hushTo.load(std::memory_order_relaxed) : 0;
+	if (hushTo > pos_ + frames)   // 아직 받지도 않은 소리까지는 안 끔 (값이 이상해도 소리가 계속 안 나오는 일이 없게)
+		hushTo = 0;
 	uint64_t missed = 0;
 	for (int i = 0; i < frames; i++)
 	{
@@ -183,15 +187,17 @@ void StemLink::Step(const float* in, int frames, double delayMs, bool gentle, St
 		double gate = 0;
 		if (idx >= static_cast<int64_t>(start_))
 			gate = gated_ ? (std::min)(1.0, static_cast<double>(idx - static_cast<int64_t>(start_) + 1) * dm) : 1.0;
-		const float* live = in + static_cast<size_t>(i) * ch_;
+		const float* live = (through ? through : in) + static_cast<size_t>(i) * ch_;
 		const float* old = idx >= 0 ? &line_[(static_cast<size_t>(idx) % cap_) * ch_] : nullptr;
-		const double wet = mix_ * gate;
+		hush_ = idx < static_cast<int64_t>(hushTo) ? (std::max)(0.0, hush_ - dm) : (std::min)(1.0, hush_ + dm);
+		const double wet = mix_ * gate * hush_;
+		const float lv = level ? level->GainFor(i - static_cast<int64_t>(delay_)) : 1.0f;
 		float top = 0;
 		for (int c = 0; old && c < ch_; c++)
 			top = (std::max)(top, std::fabs(old[c]));
 		quietOut_ = top < kQuiet ? quietOut_ + 1 : 0;
 		for (int c = 0; c < ch_; c++)
-			dry_[static_cast<size_t>(i) * ch_ + c] = static_cast<float>(live[c] * (1.0 - mix_) + (old ? old[c] * wet : 0.0));
+			dry_[static_cast<size_t>(i) * ch_ + c] = static_cast<float>(live[c] * (1.0 - mix_) + (old ? old[c] * lv * wet : 0.0));
 		// 스템이 곧 끊기면 미리 줄이고(10 ms), 다시 오면 서서히
 		const bool ok = idx >= 0 && static_cast<uint64_t>(idx) + stemFade_ < stemEnd &&
 			stemEnd - static_cast<uint64_t>(idx) < kStemRing - 4096;
@@ -201,7 +207,7 @@ void StemLink::Step(const float* in, int frames, double delayMs, bool gentle, St
 		const float g = static_cast<float>(stemGain_ * wet);
 		const uint32_t k = static_cast<uint32_t>(idx) & mask;
 		for (int s = 0; s < kStemChannels; s++)
-			stems_[s][static_cast<size_t>(i)] = g > 0 && idx >= 0 ? shm_->stem[s][k] * g : 0.0f;
+			stems_[s][static_cast<size_t>(i)] = g > 0 && idx >= 0 ? shm_->stem[s][k] * lv * g : 0.0f;
 	}
 	if (missed)
 		shm_->missed.fetch_add(missed, std::memory_order_relaxed);

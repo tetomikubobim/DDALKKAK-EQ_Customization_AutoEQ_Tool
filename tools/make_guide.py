@@ -266,11 +266,11 @@ def at(w, *xs):
 def page_start():
     w = window()
     q = w.quick
-    meter = at(w, w.chk_on, w.on_lb, w.pre_knob, w.chk_pre_auto, w.chk_limiter)
+    meter = at(w, w.chk_on, w.on_lb, w.btn_ab, w.pre_knob, w.chk_pre_auto, w.chk_limiter)
     return annotate(grab(w), "시작하기", "① → ② 만 하면 끝이에요. 처음 켜면 시작 안내가 그대로 따라 하게 해 줘요", [
         (at(w, q.dev_lb, q.btn_connect), "장치 연결", "듣는 장치(헤드폰 · 스피커)를 연결하면 컴퓨터 소리 전체에 EQ 가 걸려요. 관리자 승인이 한 번 떠요."),
         (at(w, q.btn_search), "헤드폰 · 이어폰 찾기", "이름으로 찾아 고르면 자동으로 보정돼요."),
-        (meter, "켜고 끄기 · 음량", "전원을 눌러 원래 소리와 비교해 보세요. '자동'은 소리가 깨지지 않게 음량을 맞춰요."),
+        (meter, "켜고 끄기 · 음량", "'원음과 비교'를 누르면 같은 크기로 원래 소리를 들려줘요. '자동'은 소리가 깨지지 않게 음량을 맞춰요."),
         (at(w, w.block_list), "블록", "걸려 있는 효과 목록이에요. 끌어서 순서를 바꾸고, '+ 추가'로 PEQ · VST 등을 더 넣어요."),
         (at(w, w.plot), "결과", "지금 들리는 소리의 모양이에요. PEQ 블록을 고르면 점을 끌어 바로 고쳐요."),
     ])
@@ -326,15 +326,21 @@ def page_dsp():
             c.blocks.append(chains.Block.new(kind, on=True))
     w._fill_blocks(select=0)
     w._changed()
+    w.resize(SIZE[0], 960)                                   # 아래 카드까지 다 보이게
     w.show_dsp()
     pump(20)
+    hide_toasts(w)
     d = w.dsp
-    return annotate(grab(w), "DSP", "보정과 따로, 소리를 꾸미는 효과예요. 카드의 '켜기'로 하나씩 켜 보세요", [
-        (at(w, d.vital), "Vital DSP", "'강도'부터 올려 보세요. 저음이 단단해지고 소리가 또렷해져요. '원음과 비교'로 확인해요."),
+    img = annotate(grab(w), "DSP", "보정과 따로, 소리를 꾸미는 효과예요. 마음에 드는 것만 하나씩 켜 보세요", [
+        (at(w, d.cards["level"]), "곡 음량 맞춤", "곡마다 다른 크기를 비슷하게 맞춰요."),
+        (at(w, d.vital), "Vital DSP", "'Process'부터 올려 보세요. 저음이 단단해지고 소리가 또렷해져요. '원음과 비교'로 확인해요."),
+        (at(w, d.cards["deesser"]), "디에서", "'ㅅ' · 'ㅊ' 소리가 쏠 때 줄여 줘요."),
         (at(w, d.cards["crossfeed"]), "크로스피드", "헤드폰 소리를 앞에 놓인 스피커처럼 바꿔요."),
         (at(w, d.cards["reverb"]), "리버브", "작은 방에서 듣는 듯한 울림을 조금 더해요."),
         (at(w, d.cards["loudness"]), "라우드니스 보정", "작은 소리로 들을 때 저음 · 고음이 약해지는 것을 채워 줘요."),
     ])
+    w.resize(*SIZE)
+    return img
 
 
 def page_stems():
@@ -359,10 +365,12 @@ def page_stems():
     s.refresh()
     pump(20)
     hide_toasts(w)
+    s.songs.song_lb.set_full("♪ 샘플 곡 — 가수 이름")           # 지금 PC 에서 나오는 진짜 곡 제목이 찍히지 않게
     img = annotate(grab(w), "스템EQ", "나오는 소리를 실시간으로 나눠서 따로 조절해요 (전용 그래픽 카드 필요)", [
         (at(w, s.chk_on), "스템 분리", "켜면 소리가 0.6초 이상 늦어져요. 음악 들을 때 켜고, 영상 · 게임 때는 끄세요."),
         (at(w, *[s.cards[k] for k in s.cards if s.cards[k].isVisible()]), "보컬 · 베이스 · 나머지 · 드럼", "음량을 바꾸거나 '음소거' · '이것만 듣기'. 보컬을 음소거하면 노래방처럼 돼요."),
         (at(w, s.eq_card), "갈래별 EQ", "고른 갈래에만 EQ 를 걸어요."),
+        (at(w, s.songs.btn_keep), "이 곡에 기억", "지금 값을 이 곡에만 저장해요. 다른 곡에서는 원래 값으로 돌아가요."),
     ])
     s.chk_on.click()
     return img
@@ -402,7 +410,7 @@ def page_lyrics():
     pump(4)
     p.stage.repaint()
     img = annotate(grab(w), "가사", "스포티파이 · 유튜브 등에서 나오는 곡의 가사를 노래에 맞춰 보여 줘요", [
-        (at(w, p.stage), "키네틱 타이포그래피", "가사가 화면 가득 움직여요. 테마 14가지가 곡마다 바뀌고, '보기'에서 직접 골라도 돼요.", "l"),
+        (at(w, p.stage), "키네틱 타이포그래피", "가사가 화면 가득 움직여요. 테마 19가지가 곡마다 바뀌고, '보기'에서 직접 골라도 돼요.", "l"),
         (at(w, p.btn_late, p.offset_lb, p.btn_early), "싱크", "가사가 빠르거나 느리면 맞춰요. 곡마다 기억해요."),
         (at(w, p.btn_tr, p.btn_pick), "번역 · 가사 고르기", "AI 번역을 붙이거나(설정에서 연결), 다른 가사로 바꿔요."),
     ])

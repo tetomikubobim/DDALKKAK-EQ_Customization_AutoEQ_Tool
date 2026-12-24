@@ -33,13 +33,14 @@ class Line:
     text: str                       # 원문 ('' = 쉼)
     subs: list[str] = field(default_factory=list)     # 같은 시각에 든 줄 (알송은 보통 발음 · 번역 차례)
     tr: str = ""                    # LLM 번역 (있으면 subs 의 번역 대신)
+    pr: str = ""                    # LLM 이 한글로 적은 발음 (있으면 subs 의 발음 대신)
 
     def to_json(self) -> dict:
-        return {"t": self.t, "text": self.text, "subs": self.subs, **({"tr": self.tr} if self.tr else {})}
+        return {"t": self.t, "text": self.text, "subs": self.subs, **({"tr": self.tr} if self.tr else {}), **({"pr": self.pr} if self.pr else {})}
 
     @staticmethod
     def from_json(d: dict) -> "Line":
-        return Line(float(d["t"]), str(d.get("text") or ""), [str(x) for x in d.get("subs") or []], str(d.get("tr") or ""))
+        return Line(float(d["t"]), str(d.get("text") or ""), [str(x) for x in d.get("subs") or []], str(d.get("tr") or ""), str(d.get("pr") or ""))
 
 
 @dataclass

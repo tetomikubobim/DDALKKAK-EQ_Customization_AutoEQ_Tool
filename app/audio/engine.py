@@ -13,6 +13,8 @@ import threading
 import numpy as np
 from scipy.signal import sosfilt
 
+from ..core import audio_devices
+
 SR = 48000
 N_SLOTS = 3
 
@@ -291,10 +293,18 @@ class AudioEngine:
         if self.playing:
             return
         import sounddevice as sd
-        self._stream = sd.OutputStream(samplerate=self.sr, channels=2, dtype="float32",
-                                       blocksize=self.block, device=self.device,
-                                       callback=self._callback, latency="low")
-        self._stream.start()
+        device = self.device
+        if isinstance(device, str):      # 이름 → 지금 번호 (꽂고 빼면 번호가 바뀜)
+            device = next((i for i, name in self.output_devices() if name == device), None)
+        audio_devices.hold(self)
+        try:
+            self._stream = sd.OutputStream(samplerate=self.sr, channels=2, dtype="float32",
+                                           blocksize=self.block, device=device,
+                                           callback=self._callback, latency="low")
+            self._stream.start()
+        except BaseException:
+            audio_devices.release(self)
+            raise
         self.playing = True
 
     def stop(self):
@@ -304,9 +314,11 @@ class AudioEngine:
                 self._stream.close()
             finally:
                 self._stream = None
+                audio_devices.release(self)
         self.playing = False
 
-    def set_device(self, device: int | None):
+    def set_device(self, device: str | None):
+        """device = output_devices() 의 이름, None = 시스템 기본 장치."""
         was = self.playing
         self.stop()
         self.device = device

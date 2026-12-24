@@ -89,10 +89,10 @@ class FirstGuide(QDialog):
         p.addWidget(self.eq_lb)
         p.addStretch(1)
         # 4. 들어 보기
-        p = self._page("음악을 틀고 EQ 를 켰다 껐다 하면서 비교해 보세요.")
+        p = self._page("음악을 틀고 EQ 와 원음을 번갈아 들어 보세요.")
         self.btn_eq = role(QPushButton(""), "primary")
         self.btn_eq.setAutoDefault(False)
-        self.btn_eq.clicked.connect(lambda: (self.ctrl.chk_on.toggle(), self.refresh()))
+        self.btn_eq.clicked.connect(self._switch)
         p.addLayout(button_row(self.btn_eq))
         self.sound_lb = status_label(theme.TEXT, bold=True)
         p.addWidget(self.sound_lb)
@@ -151,7 +151,7 @@ class FirstGuide(QDialog):
         self.eq_lb.setText("✓ 보정이 걸려 있어요." if eq else "")
         self._show_device()
         on = self.ctrl.setup.enabled
-        self.btn_eq.setText("EQ 켜짐 — 누르면 원음" if on else "EQ 꺼짐 (원음) — 누르면 켜기")
+        self.btn_eq.setText("EQ 꺼짐 (원음) — 누르면 켜기" if not on else "원음 — 누르면 EQ" if self.ctrl.setup.raw_ab else "EQ 켜짐 — 누르면 원음")
         self.btn_eq.setEnabled(info.installed and attached)
         if not attached:
             self.listen_lb.setText("아직 엔진을 연결한 장치가 없어서 소리가 안 바뀌어요. '이전'으로 돌아가 연결하거나, "
@@ -159,7 +159,7 @@ class FirstGuide(QDialog):
         elif not eq:
             self.listen_lb.setText("아직 걸린 보정이 없으면 켜도 꺼도 같은 소리예요. 나중에 오른쪽 칸의 '헤드폰 · 이어폰 찾기'나 '+ 추가'로 넣으세요.")
         else:
-            self.listen_lb.setText("켰을 때 조금 작게 들릴 수 있어요 — 올린 소리가 깨지지 않게 전체를 내리기 때문이에요. 볼륨을 올려서 비교해 보세요.")
+            self.listen_lb.setText("두 소리의 크기는 맞춰 뒀어요. EQ 를 걸면 소리가 깨지지 않게 전체를 조금 내리니, 작게 느껴지면 볼륨을 올려 들으세요.")
         if i == 3 and attached:
             self._timer.start()
             self._listen()
@@ -237,10 +237,16 @@ class FirstGuide(QDialog):
         self.refresh()
 
     # ---------- 들어 보기 ----------
+    def _switch(self):
+        """EQ ↔ 원음 (같은 크기로). EQ 가 꺼져 있으면 켜기부터."""
+        (self.ctrl.btn_ab if self.ctrl.setup.enabled else self.ctrl.chk_on).toggle()
+        self.refresh()
+
     def _listen(self):
         heard = self.ctrl.input_level() > SOUND
         self.sound_lb.setText("● 소리가 엔진을 거쳐 나오고 있어요." if heard else "○ 음악을 틀면 여기에 표시돼요.")
 
     def closeEvent(self, e):
         self._timer.stop()
+        self.ctrl.end_compare()
         super().closeEvent(e)

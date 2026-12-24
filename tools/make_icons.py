@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ICO_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 ANDROID_BG = "#1F3C88"          # 짙은 파란색
 FG_PX = 432                     # 적응형 아이콘 전경 108dp @ xxxhdpi
-FG_CONTENT = 0.66               # 안전 영역(지름 66dp/108dp) 안에 그림이 들어가게
+FG_CONTENT = 0.58               # 안전 영역(지름 66dp/108dp) 안에 그림이 들어가게
 
 
 def _qt():

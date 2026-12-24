@@ -14,7 +14,7 @@ import threading
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import lyrics_llm as llm, paths
@@ -155,7 +155,7 @@ class Store:
         if same:
             r.offset = old.offset                            # 같은 가사를 다시 받은 것: 맞춰 둔 싱크 · 번역은 그대로
             for a, b in zip(r.lines, old.lines):
-                a.tr = a.tr or b.tr
+                a.tr, a.pr = a.tr or b.tr, a.pr or b.pr
         by = self.offset_by(track) if old is not None and r.offset == old.offset else ""
         self._write(track.key, {"provider": r.provider, "title": r.title, "artist": r.artist, "item": r.item_id, "offset": r.offset,
                                 "offset_by": by if r.offset else "", "chosen": r.chosen, "duration": track.duration, "lines": [x.to_json() for x in r.lines], "look": self.look(track),
@@ -274,6 +274,9 @@ class Finder:
         self.use_fix = True                                  # 못 찾은 곡을 LLM 에 물어볼지 (화면이 설정대로 넣음)
         self._tr_out: list[tuple[Track, Result | None, str]] = []
         self._tr_busy: set[str] = set()                      # 번역하는 중인 곡 (track.key)
+        self._pr_busy: set[str] = set()                      # 발음을 적는 중인 곡
+        self._pr_fail: dict[str, float] = {}
+        self._keep = threading.Lock()                        # 번역과 발음이 같이 끝나도 서로 안 지우게
         self._look_out: list[tuple[Track, dict | None, str]] = []
         self._look_busy: set[str] = set()
         self._sync_out: list[tuple[Track, float | None, int, int]] = []
@@ -380,28 +383,42 @@ class Finder:
 
     def translate(self, track: Track, r: Result):
         """지금 가사를 (이미 번역했어도) 번역해서 저장. 곡마다 한 번씩만 돌고, 결과는 poll_translation()."""
-        if track.key in self._tr_busy:
-            return
-        self._tr_busy.add(track.key)
-        threading.Thread(target=self._translate, args=(track, r), daemon=True).start()
+        self._add_lines(track, r, "tr", llm.translate, self._tr_busy, self._tr_fail)
 
-    def _translate(self, track: Track, r: Result):
-        try:
-            tr = llm.translate(r.lines, track.title, track.artist)
-            r2 = Result(**{**r.__dict__, "lines": [Line(x.t, x.text, x.subs, t) for x, t in zip(r.lines, tr)]})
-            saved = self.store.get(track)
-            if saved is not None and [x.text for x in saved.lines] != [x.text for x in r2.lines]:
-                return                                       # 그사이 다른 가사를 골랐음
-            if saved is not None:
-                r2.offset = saved.offset                     # 번역하는 동안 맞춘 싱크는 그대로
-            self.store.put(track, r2)
-            self._tr_fail.pop(track.key, None)
-            self._tr_out.append((track, r2, ""))
-        except Exception as e:  # noqa: BLE001 - 번역이 안 되면 원문만
-            self._tr_fail[track.key] = time.monotonic() + TR_RETRY_S
-            self._tr_out.append((track, None, str(e) or type(e).__name__))
-        finally:
-            self._tr_busy.discard(track.key)
+    # ---------- 발음 (노래방) ----------
+    def pronouncing(self, track: Track | None) -> bool:
+        return track is not None and track.key in self._pr_busy
+
+    def pronounce(self, track: Track, r: Result, auto: bool = False):
+        """한글 발음 줄을 붙여서 저장. auto = 알아서 하는 것 (안 됐던 곡은 잠시 쉼). 결과는 번역과 같이 poll_translation()."""
+        if not (auto and self._pr_fail.get(track.key, 0) > time.monotonic()):
+            self._add_lines(track, r, "pr", llm.pronounce, self._pr_busy, self._pr_fail)
+
+    def _add_lines(self, track: Track, r: Result, name: str, ask, busy: set, fail: dict):
+        """AI 가 쓴 줄(name = Line 의 tr · pr)을 스레드에서 받아 붙이고 저장."""
+        if track.key in busy:
+            return
+        busy.add(track.key)
+
+        def work():
+            try:
+                got = ask(r.lines, track.title, track.artist)
+                with self._keep:
+                    r2 = Result(**{**r.__dict__, "lines": [replace(x, **{name: t}) for x, t in zip(r.lines, got)]})
+                    saved = self.store.get(track)
+                    if saved is not None and [x.text for x in saved.lines] != [x.text for x in r2.lines]:
+                        return                               # 그사이 다른 가사를 골랐음
+                    if saved is not None:
+                        r2.offset = saved.offset             # 그동안 맞춘 싱크는 그대로
+                    self.store.put(track, r2)
+                fail.pop(track.key, None)
+                self._tr_out.append((track, r2, ""))
+            except Exception as e:  # noqa: BLE001 - 안 되면 원문만
+                fail[track.key] = time.monotonic() + TR_RETRY_S
+                self._tr_out.append((track, None, ("발음을 적지" if name == "pr" else "번역하지") + " 못했어요: " + (str(e) or type(e).__name__)))
+            finally:
+                busy.discard(track.key)
+        threading.Thread(target=work, daemon=True).start()
 
     # ---------- 키네틱 테마 (AI) ----------
     def ask_look(self, track: Track, r: Result, auto: bool = False):
@@ -426,7 +443,7 @@ class Finder:
         return self._look_out.pop(0) if self._look_out else None
 
     def poll_translation(self) -> tuple[Track, Result | None, str] | None:
-        """(곡, 번역이 든 결과 또는 None, 오류). 곡이 바뀐 뒤에 올 수도 있음 (저장은 돼 있음) — 화면이 곡을 비교."""
+        """(곡, 번역 · 발음이 든 결과 또는 None, 오류 글). 곡이 바뀐 뒤에 올 수도 있음 (저장은 돼 있음) — 화면이 곡을 비교."""
         return self._tr_out.pop(0) if self._tr_out else None
 
     def cancel(self):

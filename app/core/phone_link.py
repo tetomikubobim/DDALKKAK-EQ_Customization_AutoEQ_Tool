@@ -5,7 +5,8 @@
 - HTTP POST /v1/upload: 폰에서 고친·만든 프리셋을 PC 로 (폰 프리셋 폴더에 JSON + EqualizerAPO txt 로 저장)
 - UDP 찾기: 폰이 PORT_DISCOVERY 로 'DDEQ_DISCOVER <pc_id>' 를 브로드캐스트 → 이 PC 면 'DDEQ_HERE <pc_id> <http 포트>'
   (페어링한 뒤엔 IP 가 바뀌어도 QR 없이 '다시 받기')
-- 서버는 '폰으로 주고받기' 창이 열려 있을 때만 켬
+- 서버는 '폰으로 보정값 보내기' 창이 열려 있을 때만 켬. '폰 리모컨 허용'을 켜면 늘 떠 있고(remote.py), 그 창은 떠 있는 서버를 같이 씀 (share · unshare)
+- /v1/remote: 재생 · 볼륨 · 모드 (리모컨을 켰을 때만). 보정값 주고받기는 늘 창이 열려 있을 때만
 - pc_id·토큰은 앱 설정(settings.json)에 저장. '페어링 초기화'로 새로 만들면 예전에 페어링한 폰은 못 받음
 형식은 docs/mobile/protocol.md
 """
@@ -27,6 +28,7 @@ from . import paths, ui_prefs
 PORT_HTTP = 47811            # 먼저 시도하는 포트 (쓰는 중이면 아무 포트)
 PORT_DISCOVERY = 47810
 PREF_KEY = "phone_link"
+REMOTE_MAX_BYTES = 4096
 QR_SCHEME = "ddeq"
 
 
@@ -189,8 +191,9 @@ class PhoneLink:
     events: 폰이 받아 간 기록 [(시각, 폰 IP, 무엇)] — 화면이 주기적으로 읽음.
     """
 
-    def __init__(self, provider, pc_name: str | None = None, reset: bool = False):
-        self.provider = provider
+    def __init__(self, provider, pc_name: str | None = None, reset: bool = False, remote=None):
+        self.provider = provider           # None = 보정값은 안 줌 (리모컨만)
+        self.remote = remote               # remote.Remote (None = 리모컨 안 됨)
         p = pairing(reset)
         self.pc_id, self.token = p["id"], p["token"]
         self.pc_name = pc_name or socket.gethostname()
@@ -211,9 +214,24 @@ class PhoneLink:
         with self._lock:
             self.bundle, self.wavs = b, w
 
+    # ----- 늘 떠 있는 서버(리모컨)를 보정값 보내기 창이 같이 씀 -----
+    def share(self, provider, reset: bool = False):
+        if reset:
+            p = pairing(True)
+            self.pc_id, self.token = p["id"], p["token"]
+        with self._lock:
+            self.events = []
+        self.provider = provider
+        self.rebuild()
+
+    def unshare(self):
+        self.provider, self.scope = None, []
+        with self._lock:
+            self.bundle, self.wavs = None, {}
+
     # ----- 시작 / 정지 -----
     def start(self, host: str = "0.0.0.0", port: int = PORT_HTTP, discovery: bool = True):
-        if self.bundle is None:
+        if self.bundle is None and self.provider is not None:
             self.rebuild()
         handler = _make_handler(self)
         try:
@@ -324,6 +342,10 @@ def _make_handler(link: PhoneLink):
                 self._json(200, {"format": "ddalkkak-link", "version": 1, "pc_id": link.pc_id, "pc_name": link.pc_name,
                                  "profile": (b or {}).get("profile"), "created": (b or {}).get("created"),
                                  "scope": link.scope})
+            elif u.path.startswith("/v1/remote"):
+                self._remote_get(u.path)
+            elif b is None:                                    # 리모컨만 켜져 있음: 보정값은 보내기 창을 열었을 때만
+                self._json(403, {"error": "closed"})
             elif u.path == "/v1/bundle":
                 self._json(200, b)
                 link._log(ip, "bundle")
@@ -338,18 +360,50 @@ def _make_handler(link: PhoneLink):
             else:
                 self._json(404, {"error": "not found"})
 
+        def _remote_get(self, path: str):
+            r = link.remote
+            if r is None:
+                self._json(403, {"error": "remote off"})
+            elif path == "/v1/remote":
+                self._json(200, r.state())
+            elif path == "/v1/remote/cover" and (c := r.cover()) is not None:
+                self._send(200, *c)
+            else:
+                self._json(404, {"error": "not found"})
+
+        def _remote_post(self, n: int):
+            r = link.remote
+            if r is None:
+                self._json(403, {"error": "remote off"})
+                return
+            if n <= 0 or n > REMOTE_MAX_BYTES:
+                self._json(413, {"error": "too large"})
+                return
+            try:
+                r.do(json.loads(self.rfile.read(n).decode("utf-8")))
+            except ValueError as e:                            # 형식이 다름 · 모르는 명령
+                self._json(400, {"error": str(e)})
+                return
+            self._json(200, r.state())
+
         def do_POST(self):  # noqa: N802
             u = urlparse(self.path)
             if not link.authorized(self.headers.get("Authorization"), None):
                 self._json(401, {"error": "unauthorized"})
                 return
-            if u.path != "/v1/upload":
-                self._json(404, {"error": "not found"})
-                return
             try:
                 n = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 n = 0
+            if u.path == "/v1/remote":
+                self._remote_post(n)
+                return
+            if u.path != "/v1/upload":
+                self._json(404, {"error": "not found"})
+                return
+            if link.provider is None:
+                self._json(403, {"error": "closed"})
+                return
             if n <= 0 or n > UPLOAD_MAX_BYTES:
                 self._json(413, {"error": "too large"})
                 return

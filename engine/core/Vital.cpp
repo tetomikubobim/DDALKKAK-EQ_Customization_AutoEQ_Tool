@@ -3,22 +3,23 @@
 #include <algorithm>
 #include <cmath>
 #include <complex>
+#include <iterator>
 
 namespace ddk
 {
 namespace
 {
 const double kPi = 3.14159265358979323846;
-// 매뉴얼 그래프(Process 최대)에 맞춘 값
-const double kD1 = 0.294, kF1 = 36.7, kQ1 = 0.804;      // 50 Hz 위를 3 dB 내림
-const double kD2 = 0.271, kF2 = 2300;                   // 중역을 조금 더
-const double kHi = 1.123, kHiQ = 0.291;                 // Mid-Hi Tune 위를 올림 (아래는 위상이 뒤집혀 중역이 더 깎임)
-const double kTopFrom = 8000, kTopF = 1.739, kTopQ = 1.417;   // Mid-Hi Tune 이 8 kHz 를 넘으면 주파수 · Q 가 더 빨리 커짐 (끝에서 16 kHz 근처가 깊게 파임)
-// 저음: 선반(저음 조절 · 특허의 3) → 50 Hz 밴드패스(6). Soft 다섯 줄 · Tight 네 줄에 한꺼번에 맞춤
-const double kSoftF = 52.9, kSoftQ = 0.69, kSoftLp = 87.7, kSoftDb = 21.4, kSoftDirect = 0.356;
-const double kTightF = 51.6, kTightQ = 0.85, kTightLp = 486, kTightDb = 14.6;
-const double kTightMid = 5.07, kTightMidAt = 0.2;       // Tight 에서 200~700 Hz 가 덜 깎이는 만큼 (세기 20% 부터 다 들어감)
-const double kLc = 1.5, kLcQ = 1.0;
+// 공개된 실물 녹음(처리 전 · 후)과 실측 곡선에 한꺼번에 맞춘 값
+const double kSide = 0.72;                              // Process 최대에서 빼는 '거른 신호'의 크기 (중역이 그만큼 작아짐)
+const double kTop = 14450, kLead = 1.25;                // 거른 신호의 저역통과 (1 + 1.25s) / (s² + s/Q + 1): 주파수는 그대로, 폭(Q)만 Mid-Hi Tune 으로
+const double kTune[] = {1000, 1500, 2500, 3000, 5000, 8000, 14000, 22000};              // 노브 눈금 → Q (Tube 모델 매뉴얼의 그래프)
+const double kTuneQ[] = {0.245, 0.252, 0.262, 0.28, 0.37, 0.65, 0.745, 0.752};
+const double kBass = 57, kBassQ = 0.99, kDip = 1.16;    // Bass 가 가운데여도 57 Hz 를 이만큼 더 뺌
+const double kShelf = 131, kPeak = 10.4;                // Bass 노브: 선반 + 선반을 지난 57 Hz
+const double kSoft = 0.45, kTight = 0.33, kBassTaper = 1.3;   // 노브 끝의 세기, 가운데 근처를 촘촘하게
+const double kLc = 0.92, kLcQ = 0.79;                   // LC-EQ 최대: 위는 +5.7 dB
+const double kWide = 0.65;                              // Stereo Expander 최대: 좌우 차이 2.3배
 const double kBias = 0.35;                              // 진공관 모양의 비대칭 (짝수 배음)
 
 BiquadCoeffs Design2(FilterType t, double f, double q, double fs)
@@ -46,11 +47,46 @@ std::complex<double> At(const BiquadCoeffs& c, double f, double fs)
 	return (c.b0 + c.b1 * z + c.b2 * z2) / (1.0 + c.a1 * z + c.a2 * z2);
 }
 
+// 거른 신호의 저역통과. 14 kHz 라 쌍선형 변환은 중역까지 어긋남 → 극은 그대로 옮기고 분자를 20 kHz 까지 맞춤 (크기 · 위상)
+BiquadCoeffs DesignTop(double q, double fs)
+{
+	using Cx = std::complex<double>;
+	const double w = 2 * kPi * kTop / fs;
+	const Cx r = std::sqrt(Cx(0.25 / (q * q) - 1)), p1 = std::exp(w * (-0.5 / q + r)), p2 = std::exp(w * (-0.5 / q - r));
+	BiquadCoeffs c;
+	c.a1 = -(p1 + p2).real();
+	c.a2 = (p1 * p2).real();
+	const double s = 1 + c.a1 + c.a2;   // 0 Hz 에서 1
+	double uu = 0, vv = 0, uv = 0, uy = 0, vy = 0;
+	for (int i = 0; i < 32; i++)
+	{
+		const double f = 200 * std::pow(100.0, i / 31.0);
+		const Cx z = std::polar(1.0, -2 * kPi * f / fs), z2 = z * z, x(0, f / kTop);
+		const Cx t = (1.0 + kLead * x) / (x * x + x / q + 1.0), a = 1.0 + c.a1 * z + c.a2 * z2;
+		const double e = 1 / (std::abs(a) * (std::abs(1.0 - kSide * t) + 0.02));   // 원음에서 빼고 남는 것이 작은 곳을 더 정확히
+		const Cx u = (1.0 - z2) * e, v = (z - z2) * e, y = (t * a - s * z2) * e;
+		auto dot = [](Cx m, Cx n) { return (m * std::conj(n)).real(); };
+		uu += dot(u, u), vv += dot(v, v), uv += dot(u, v), uy += dot(u, y), vy += dot(v, y);
+	}
+	const double d = uu * vv - uv * uv;
+	c.b0 = (uy * vv - vy * uv) / d;
+	c.b1 = (vy * uu - uy * uv) / d;
+	c.b2 = s - c.b0 - c.b1;
+	return c;
+}
+
 // 작은 소리에서 기울기 1 인 비대칭 tanh 에서 원래 신호를 뺀 것 = 새로 생긴 배음 (+ 큰 소리에서 눌린 만큼)
 struct Tube
 {
 	double k, off = std::tanh(kBias), norm = 1 - off * off;
 	double Added(double x) const { return (std::tanh(k * x + kBias) - off) / (norm * k) - x; }
+};
+
+// LC 필터의 코일이 포화될 때: 위아래가 같아서 홀수 배음
+struct Coil
+{
+	double k;
+	double Added(double x) const { return std::tanh(k * x) / k - x; }
 };
 }  // namespace
 
@@ -136,60 +172,63 @@ void VitalProcessor::Init(const VitalParams& in, double fs, int channels, const 
 	p_.lcGain = clamp(in.lcGain, 0, 100) / 100;
 	p_.expander = clamp(in.expander, 0, 100) / 100;
 	p_.harmonics = clamp(in.harmonics, 0, 100) / 100;
+	p_.compDrive = clamp(in.compDrive, 0, 24);
 	pairs_ = pairs;
 
-	const double P = p_.process, tone = in.midHiOn != 0 ? P : 0;
-	d1_ = tone * kD1, d2_ = tone * kD2, hi_ = tone * kHi, lc_ = p_.lcGain * kLc;
+	const bool tone = in.midHiOn != 0, bassOn = in.bassOn != 0;
+	side_ = kSide * p_.process;
+	const double rest = tone ? 1 - side_ : 1;   // 중역에 남는 크기
+	if (!tone)
+		side_ /= 1 - side_;                     // 중역은 그대로 두고 저음 모양만 같게
+	tone_ = tone ? 1 : 0, dip_ = bassOn ? kDip : 0, lc_ = p_.lcGain * kLc;
 	gain_ = std::pow(10.0, clamp(in.gainDb, -60, 30) / 20);
-	// 노브 눈금(올리기 시작하는 곳) → 필터 주파수 · Q. 아주 높은 주파수는 디지털 필터가 눌리므로 16 kHz 에서 맞춤
-	const double top = (std::max)(p_.midHi / kTopFrom, 1.0), fr = 16000;
-	double fm = 1100 * std::pow((std::min)(p_.midHi, kTopFrom) / 1000, 0.8) * std::pow(top, kTopF);
-	if (fm > fr)
-		fm = fs / kPi * std::atan(std::tan(kPi * fr / fs) * fm / fr);
-	const bool tight = p_.bass > 0;
-	const double f0 = tight ? kTightF : kSoftF;
+
+	size_t k = 1;
+	while (k < std::size(kTune) - 1 && p_.midHi > kTune[k])
+		k++;
+	const double at = std::log(p_.midHi / kTune[k - 1]) / std::log(kTune[k] / kTune[k - 1]);
 	Channel c;
-	c.low.c = Design2(FilterType::HighPass, kF1, kQ1, fs);
-	c.slope.c = Design1(true, kF2, fs);
-	c.high.c = Design2(FilterType::HighPass, fm, kHiQ * std::pow(top, kTopQ), fs);
-	c.bassBp.c = Design2(FilterType::BandPass, f0, tight ? kTightQ : kSoftQ, fs);
-	c.bassLp.c = Design1(false, tight ? kTightLp : kSoftLp, fs);
-	if (!tight)   // 저역통과에 원래 신호를 조금 섞으면 저음 선반
-	{
-		c.bassLp.c.b0 += kSoftDirect;
-		c.bassLp.c.b1 += kSoftDirect * c.bassLp.c.a1;
-	}
+	c.top.c = DesignTop(kTuneQ[k - 1] * std::pow(kTuneQ[k] / kTuneQ[k - 1], at), fs);
+	c.high.c = c.top.c;                         // 1 − 거른 것 = 올라간 중고역 (배음을 만들 바탕)
+	c.high.c.b0 = 1 - c.top.c.b0;
+	c.high.c.b1 = c.top.c.a1 - c.top.c.b1;
+	c.high.c.b2 = c.top.c.a2 - c.top.c.b2;
+	c.band.c = Design2(FilterType::BandPass, kBass, kBassQ, fs);
+	c.shelf.c = Design1(false, kShelf, fs);
 	c.lc.c = Design2(FilterType::HighPass, p_.lcFreq, kLcQ, fs);
 
-	// 저음: 가운데 주파수에서 지금 크기 L 을 목표 dB 만큼. Tight 는 거기에 위상 반 바퀴 (밴드패스를 2L 빼면 크기는 그대로 올패스)
-	const double g = P * std::fabs(p_.bass);
-	bassDirect_ = bassFixed_ = bassBoost_ = 0;
-	if (g > 0)
+	// 저음: Bass 노브만큼 선반 + 57 Hz. 컴프레서는 그 가운데 원래 저음(중역과 같은 크기)보다 커진 만큼만 누름
+	bassFixed_ = bassBoost_ = 0;
+	if (bassOn && side_ > 0 && p_.bass != 0)
 	{
-		const double L = std::abs(1.0 - d1_ * At(c.low.c, f0, fs) - d2_ * At(c.slope.c, f0, fs) + hi_ * At(c.high.c, f0, fs));
-		const double extra = L * (std::pow(10.0, g * (tight ? kTightDb : kSoftDb) / 20) - 1);
-		const double mid = tight ? kTightMid * (std::min)(1.0, g / kTightMidAt) : 0;
-		bassDirect_ = tight ? mid - 2 * L : 0;
-		bassFixed_ = -mid;
-		bassBoost_ = tight ? -extra : extra;
+		const double g = std::pow(std::fabs(p_.bass), kBassTaper) * (p_.bass > 0 ? kTight : kSoft), sign = p_.bass > 0 ? 1 : -1;
+		const double add = side_ * g * (1 + kPeak) * std::abs(At(c.shelf.c, kBass, fs));
+		const double extra = p_.bass > 0 ? add + side_ * kDip - 2 * rest : add - side_ * kDip;   // Tight 는 위상이 뒤집혀서 두 배부터 커짐
+		const double part = clamp(extra / add, 0, 1);
+		bassFixed_ = sign * g * (1 - part);
+		bassBoost_ = sign * g * part;
 	}
+	bassRef_ = side_ / rest;                    // 컴프레서는 중역에 견준 크기로 봄 (뒤에서 음량을 맞추니까)
 	attack_ = 1 - std::exp(-1 / (0.010 * fs));
-	release_ = 1 - std::exp(-1 / (0.200 * fs));
+	release_ = 1 - std::exp(-1 / (0.015 * fs));
 
-	k1_ = p_.harmonics * 10;
+	k1_ = p_.harmonics * 15;
 	k2_ = p_.harmonics * 4;
+	k3_ = p_.harmonics * 10;
 	mix2_ = p_.expander * 0.5;
-	wide_ = p_.expander * 0.5;
+	wide_ = p_.expander * kWide;
 	over_ = fs < 80000 ? 4 : fs < 170000 ? 2 : 1;
-	c.dc1.c = Design1(true, 0.5 * fm, fs * over_);
+	c.dc1.c = Design1(true, 0.4 * p_.midHi, fs * over_);
 	c.dc2.c = Design1(true, 20, fs * over_);
-	for (HalfBand* h : {&c.up1a, &c.up2a, &c.down1})
+	for (HalfBand* h : {&c.up1a, &c.up2a, &c.up3a, &c.down1})
 		h->Init(10, 0.03);
-	for (HalfBand* h : {&c.up1b, &c.up2b, &c.down2})
+	for (HalfBand* h : {&c.up1b, &c.up2b, &c.up3b, &c.down2})
 		h->Init(4, 0.14);
 	ch_.assign(static_cast<size_t>(channels), c);
 	boost_.resize(ch_.size());
 	hiSig_.resize(ch_.size());
+	lcSig_.resize(ch_.size());
+	sideSig_.resize(ch_.size());
 	env_ = 0;
 }
 
@@ -197,9 +236,9 @@ void VitalProcessor::Reset()
 {
 	for (Channel& c : ch_)
 	{
-		for (Filter* f : {&c.low, &c.slope, &c.high, &c.bassBp, &c.bassLp, &c.lc, &c.dc1, &c.dc2})
+		for (Filter* f : {&c.top, &c.high, &c.band, &c.shelf, &c.lc, &c.dc1, &c.dc2})
 			f->z1 = f->z2 = 0;
-		for (HalfBand* h : {&c.up1a, &c.up1b, &c.up2a, &c.up2b, &c.down1, &c.down2})
+		for (HalfBand* h : {&c.up1a, &c.up1b, &c.up2a, &c.up2b, &c.up3a, &c.up3b, &c.down1, &c.down2})
 			h->Reset();
 	}
 	env_ = 0;
@@ -208,10 +247,11 @@ void VitalProcessor::Reset()
 void VitalProcessor::Process(double* const* x, int frames, bool linear)
 {
 	const bool comp = !linear && p_.bassComp > 0 && bassBoost_ != 0;
-	const bool tube1 = !linear && k1_ > 0 && hi_ > 0, tube2 = !linear && k2_ > 0 && mix2_ > 0;
-	const double threshold = -12 - 28 * p_.bassComp, knee = 10;
+	const bool tube1 = !linear && k1_ > 0 && tone_ > 0 && side_ > 0, tube2 = !linear && k2_ > 0 && mix2_ > 0, coil = !linear && k3_ > 0 && lc_ > 0;
+	const double threshold = -12 - 28 * p_.bassComp - p_.compDrive, knee = 10;
 	const Tube t1{(std::max)(k1_, 1e-9)}, t2{(std::max)(k2_, 1e-9)};
-	double a[kChunk * 4], b[kChunk * 4], s1[kChunk * 4], s2[kChunk * 4];
+	const Coil t3{(std::max)(k3_, 1e-9)};
+	double a[kChunk * 4], b[kChunk * 4], e[kChunk * 4], s1[kChunk * 4], s2[kChunk * 4], s3[kChunk * 4];
 	for (int at = 0; at < frames; at += kChunk)
 	{
 		const int n = (std::min)(static_cast<int>(kChunk), frames - at);
@@ -222,13 +262,14 @@ void VitalProcessor::Process(double* const* x, int frames, bool linear)
 			for (int i = 0; i < n; i++)
 			{
 				const double in = d[i];
-				const double hi = hi_ * c.high.Run(in);
-				const double band = c.bassBp.Run(in), bass = c.bassLp.Run(band);
-				d[i] = in - d1_ * c.low.Run(in) - d2_ * c.slope.Run(in) + hi + lc_ * c.lc.Run(in) + bassDirect_ * band + bassFixed_ * bass;
-				hiSig_[k][static_cast<size_t>(i)] = hi;
+				const double lc = lc_ * c.lc.Run(in), band = c.band.Run(in), bass = c.shelf.Run(in + kPeak * band);
+				d[i] = in + lc;
+				hiSig_[k][static_cast<size_t>(i)] = side_ * c.high.Run(in);
+				lcSig_[k][static_cast<size_t>(i)] = lc;
+				sideSig_[k][static_cast<size_t>(i)] = tone_ * in + dip_ * band + bassFixed_ * bass;
 				boost_[k][static_cast<size_t>(i)] = bassBoost_ * bass;
 			}
-			for (Filter* f : {&c.low, &c.slope, &c.high, &c.bassBp, &c.bassLp, &c.lc})
+			for (Filter* f : {&c.high, &c.band, &c.shelf, &c.lc})
 				f->Clean();
 		}
 		// 저음 컴프레서: 더한 저음만, 채널 묶음이 같이 움직임 (좌우가 흔들리지 않게)
@@ -240,6 +281,7 @@ void VitalProcessor::Process(double* const* x, int frames, bool linear)
 				double peak = 0;
 				for (auto& s : boost_)
 					peak = (std::max)(peak, std::fabs(s[static_cast<size_t>(i)]));
+				peak *= bassRef_;
 				env_ += (peak > env_ ? attack_ : release_) * (peak - env_);
 				const double over = 20 * std::log10(env_ + 1e-9) - threshold;
 				if (over > -knee / 2)
@@ -249,32 +291,39 @@ void VitalProcessor::Process(double* const* x, int frames, bool linear)
 				}
 			}
 			for (size_t k = 0; k < ch_.size(); k++)
-				x[k][at + i] += g * boost_[k][static_cast<size_t>(i)];
+			{
+				const double s = sideSig_[k][static_cast<size_t>(i)] + g * boost_[k][static_cast<size_t>(i)];
+				x[k][at + i] -= side_ * (tone_ > 0 ? ch_[k].top.Run(s) : s);
+			}
 		}
-		// 배음: 중고역(Mid-Hi Tune 이 올린 소리)과 전체(Stereo Expander)의 진공관
-		if (tube1 || tube2)
+		for (Channel& c : ch_)
+			c.top.Clean();
+		// 배음: 중고역(Mid-Hi Tune 으로 올라간 소리)과 전체(Stereo Expander)의 진공관, LC-EQ 의 코일
+		if (tube1 || tube2 || coil)
 			for (size_t k = 0; k < ch_.size(); k++)
 			{
 				Channel& c = ch_[k];
 				double* d = x[k] + at;
 				const double* h = hiSig_[k].data();
 				const int m = n * over_;
-				const double *u1 = h, *u2 = d;
+				const double *u1 = h, *u2 = d, *u3 = lcSig_[k].data();
 				if (over_ >= 2)
 				{
 					c.up1a.Up(h, a, n);
 					c.up2a.Up(d, b, n);
-					u1 = a, u2 = b;
+					c.up3a.Up(u3, e, n);
+					u1 = a, u2 = b, u3 = e;
 				}
 				if (over_ >= 4)
 				{
 					c.up1b.Up(a, s1, 2 * n);
 					c.up2b.Up(b, s2, 2 * n);
-					u1 = s1, u2 = s2;
+					c.up3b.Up(e, s3, 2 * n);
+					u1 = s1, u2 = s2, u3 = s3;
 				}
 				double sum[kChunk * 4];
 				for (int i = 0; i < m; i++)
-					sum[i] = (tube1 ? c.dc1.Run(t1.Added(u1[i])) : 0) + (tube2 ? c.dc2.Run(mix2_ * t2.Added(u2[i])) : 0);
+					sum[i] = (tube1 ? c.dc1.Run(t1.Added(u1[i])) : 0) + (tube2 ? c.dc2.Run(mix2_ * t2.Added(u2[i])) : 0) + (coil ? t3.Added(u3[i]) : 0);
 				if (over_ >= 4)
 				{
 					c.down2.Down(sum, a, 2 * n);

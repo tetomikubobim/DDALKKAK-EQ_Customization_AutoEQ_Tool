@@ -221,6 +221,39 @@ def test_vocal_levels():
     assert [d for _t, d in v] == [-20.0, -31.5, -120.0]
     assert a + 0.5 <= v[0][0] <= time.monotonic() + 0.5 and abs(v[1][0] - v[0][0] - 0.05) < 1e-9
 
+
+def test_songs():
+    """곡별 기억: 그 곡의 값 ↔ 원래 값, 저장, 켜짐 · 지연은 안 건드림, 다른 장치로 보낼 때는 원래 값."""
+    from app.core import chains
+    p = Path(tempfile.mkdtemp()) / "songs.json"
+    st = stems.SongStore(p)
+    c = chains.Chain("{a}", "A", stems={**stems.default(), "on": True, "delay": 1000, "auto": False})
+    song = stems.default()
+    song["vocals"]["gain"] = 4.0
+    song["bass"]["filters"] = [chains.new_filter(fc=80, gain=3)]
+    assert st.put("k", "노래", "가수", song) and not st.put("k", "", "", song)
+    song["bass"]["filters"][0]["gain"] = 9
+    assert st.songs["k"]["stems"]["bass"]["filters"][0]["gain"] == 3, "사본"
+    stems.enter_song(c, "k", st.songs["k"])
+    assert c.stems["vocals"]["gain"] == 4 and c.stems["on"] and c.stems["delay"] == 1000 and not c.stems["auto"] and c.song == "k"
+    assert "Preamp: 4.00 dB" in stems.lines(c.stems) and stems.own(c)["vocals"]["gain"] == 0
+    c.stems["bass"]["filters"][0]["gain"] = 7
+    assert st.songs["k"]["stems"]["bass"]["filters"][0]["gain"] == 3
+    c.stems["on"] = False
+    back = chains.Setup.from_json(chains.Setup(chains=[chains.Chain(), c]).to_json()).chain_for("{a}")
+    assert back.song == "k" and back.stems["vocals"]["gain"] == 4
+    stems.enter_song(back, "k2", {"stems": None})                     # 곡 → 곡: 원래 값은 그대로 기억
+    assert back.stems["vocals"]["gain"] == 0 and back.song_base == stems.values(None)
+    stems.leave_song(c)
+    assert c.song == "" and c.song_base == {} and c.stems["vocals"]["gain"] == 0 and not c.stems["on"] and c.stems["bass"]["filters"] == []
+    again = stems.SongStore(p)
+    assert again.songs == st.songs and again.songs["k"]["title"] == "노래"
+    again.remove("k")
+    assert stems.SongStore(p).songs == {}
+    p.write_text('["x"]', "utf-8")
+    assert stems.SongStore(p).songs == {}
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

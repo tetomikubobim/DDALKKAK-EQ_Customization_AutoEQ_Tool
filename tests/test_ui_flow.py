@@ -16,6 +16,8 @@ AudioEngine.start = lambda self: setattr(self, "playing", True)
 AudioEngine.stop = lambda self: setattr(self, "playing", False)
 AudioEngine.output_devices = staticmethod(lambda: [])
 
+from app.ui import common  # noqa: E402
+common._Legend.place = lambda self: None               # 글자 폭을 재서 줄을 나누는 일 (진짜 Qt 로는 test_ui_processor 가)
 from app.ui.main_window import MainWindow  # noqa: E402
 from app.core.fr import GRID  # noqa: E402
 from app.core.calibration import CAL_STEPS  # noqa: E402

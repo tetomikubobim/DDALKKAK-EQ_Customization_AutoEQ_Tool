@@ -68,13 +68,14 @@ def _music_db(f: np.ndarray) -> np.ndarray:
 
 def loudness_offset_db(filters: list[Biquad], preamp: float, channels=None) -> float:
     """EQ(프리앰프·좌우 포함)를 켠 소리가 원음보다 체감상 몇 dB 큰지 (보통 음수)."""
-    w = 10 ** ((_k_weight_db(_LM_F) + _music_db(_LM_F)) / 10)
     base = chain_response_db(filters, _LM_F) + preamp
-    outs = []
-    for c in (channels or (None,)):
-        r = base + (c.response_db(_LM_F) if c is not None else 0.0)
-        outs.append(np.sum(w * 10 ** (r / 10)))
-    return float(10 * np.log10(np.mean(outs) / np.sum(w)))
+    return curves_offset_db([base + (c.response_db(_LM_F) if c is not None else 0.0) for c in (channels or (None,))])
+
+
+def curves_offset_db(curves) -> float:
+    """채널마다의 크기 곡선(dB, _LM_F 위)을 거친 소리가 원음보다 체감상 몇 dB 큰지."""
+    w = 10 ** ((_k_weight_db(_LM_F) + _music_db(_LM_F)) / 10)
+    return float(10 * np.log10(np.mean([np.sum(w * 10 ** (r / 10)) for r in curves]) / np.sum(w)))
 
 
 # ---------- 묶음 ----------

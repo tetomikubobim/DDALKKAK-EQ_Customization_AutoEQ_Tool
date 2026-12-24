@@ -95,7 +95,39 @@ def parse_numbered(text: str, allowed: set[int]) -> dict[int, str]:
     return out
 
 
-def translate(lines: list[Line], title: str = "", artist: str = "", lang: str = "ko") -> list[str]:
+def has_pron(lines: list[Line]) -> bool:
+    """발음 줄이 이미 있는지 (알송은 발음 · 번역이 같이 들어서 두 줄)."""
+    rows = [x for x in lines if x.text]
+    return bool(rows) and (any(x.pr for x in rows) or sum(1 for x in rows if len(x.subs) >= 2) / len(rows) >= 0.3)
+
+
+def needs_pron(lines: list[Line], english: bool = False) -> bool:
+    """한글 발음을 붙일 만한 가사인지. 영어는 시켰을 때만."""
+    n, lang = sum(1 for x in lines if x.text), detect_lang(lines)
+    return 1 <= n <= MAX_LINES and not has_pron(lines) and lang != "ko" and (lang != "en" or english) and any(c.isalpha() for x in lines for c in x.text)
+
+
+PRON_SYSTEM = "당신은 외국어 노래를 한국 사람이 따라 부를 수 있게 한글로 발음을 적는 사람입니다. 설명 없이 적은 줄들만 출력합니다."
+PRON_PROMPT = """노래 "{title}" ({artist}) 의 가사입니다. 각 줄을 실제로 부르는 소리대로 한글로 적으세요.
+
+규칙:
+- 입력과 같은 번호표 [번호] 를 앞에 붙여서 한 줄에 하나씩 출력한다. 예: [3] 요루니 카케루
+- 뜻을 번역하지 않는다. 소리만 적는다.
+- 일본어 한자는 이 가사에서 부르는 읽기로 (노래에서 다르게 읽으면 그대로). は・へ・を 조사는 와・에・오, 장음은 늘여 적는다 (예: とうきょう -> 토오쿄오).
+- 줄을 합치거나 나누거나 빼지 않는다. 띄어쓰기는 부를 때 끊는 대로.
+- 이미 한글인 부분은 그대로 둔다. 해설, 괄호, 따옴표를 붙이지 않는다.
+
+입력:
+{lines_text}"""
+
+
+def pronounce(lines: list[Line], title: str = "", artist: str = "") -> list[str]:
+    """줄마다 한글 발음 ('' = 쉼 · 빠진 줄)."""
+    return translate(lines, title, artist, system=PRON_SYSTEM, form=PRON_PROMPT, what="발음")
+
+
+def translate(lines: list[Line], title: str = "", artist: str = "", lang: str = "ko", system: str = TR_SYSTEM, form: str = TR_PROMPT,
+              what: str = "번역") -> list[str]:
     """줄마다 번역 ('' = 쉼 · 빠진 줄). 번호로 짝을 맞추고 빠진 줄만 한 번 더 물음. 많이 빠지면 ValueError."""
     if _ask is None:
         raise ValueError("LLM 이 연결돼 있지 않아요")
@@ -107,13 +139,13 @@ def translate(lines: list[Line], title: str = "", artist: str = "", lang: str = 
         for _ in range(2):
             if not left:
                 break
-            prompt = TR_PROMPT.format(title=title[:120] or "(제목 없음)", artist=artist[:80] or "(가수 없음)",
+            prompt = form.format(title=title[:120] or "(제목 없음)", artist=artist[:80] or "(가수 없음)",
                                       lang_name=LANG_NAMES.get(lang, lang), lines_text="\n".join(f"[{i}] {t}" for i, t in left))
-            got = parse_numbered(_ask(TR_SYSTEM, prompt, min(8192, 400 + 90 * len(left)), 0.2), {i for i, _ in left})
+            got = parse_numbered(_ask(system, prompt, min(8192, 400 + 90 * len(left)), 0.2), {i for i, _ in left})
             res.update({i: v for i, v in got.items() if v})
             left = [(i, t) for i, t in left if i not in res]
         if len(left) > max(2, len(chunk) // 5):
-            raise ValueError(f"번역이 {len(left)}줄 빠졌어요")
+            raise ValueError(f"{what}이 {len(left)}줄 빠졌어요")
     return [res.get(i, "") for i in range(len(lines))]
 
 

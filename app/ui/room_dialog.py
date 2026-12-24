@@ -114,6 +114,8 @@ class RoomDialog(QDialog):
         self.out_cb.clear()
         self.in_cb.clear()
         try:
+            from ..core import audio_devices
+            audio_devices.refresh()
             import sounddevice as sd
             apis = sd.query_hostapis()
             for i, d in enumerate(sd.query_devices()):

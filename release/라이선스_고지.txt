@@ -25,6 +25,7 @@
 | ONNX Runtime               | MIT                              | ONNXRuntime-LICENSE.txt, ONNXRuntime-ThirdPartyNotices.txt
 | DirectML                  | Microsoft 재배포 조건              | DirectML-LICENSE.txt
 | HTDemucs (스템 분리 모델)    | MIT (Meta Platforms)             | Demucs-LICENSE.txt
+| CMU 발음 사전 (노래방 글자 맞추기) | BSD-2-Clause (Carnegie Mellon University) | CMUdict-LICENSE.txt
 | 글꼴 (검은고딕 · 주아 · 송명 · Dela Gothic One) | SIL OFL 1.1     | Fonts-OFL-LICENSE.txt (assets\fonts, 고치지 않은 원본)
 | DdkAsio.dll (ASIO 지원)     | GPL-3.0                          | GPL-3.0.txt (아래 설명)
 | Steinberg ASIO SDK        | GPL-3.0 (이중 라이선스 중 선택)      | ASIO-SDK-LICENSE.txt, GPL-3.0.txt
@@ -40,6 +41,8 @@
 ■ 스템 분리 모델 ('스템EQ' 탭)
 - 모델의 계산 구조(assets\stem)만 들어 있고, 학습된 가중치는 처음 켤 때 배포처에서 받아요:
   네 갈래 84 MB (huggingface.co/adefossez/HTDemucs), 여섯 갈래 55 MB (dl.fbaipublicfiles.com/demucs).
+- 노래방의 글자 맞추기 모델은 프로그램에 들어 있지 않고, 노래방을 처음 켤 때 받아요: wav2vec2-lv-60-espeak-cv-ft (Meta, Apache-2.0,
+  197 MB, huggingface.co/onnx-community/wav2vec2-lv-60-espeak-cv-ft-ONNX).
 
 
 ■ 딸깍EQ 자체 (ASIO 부분 DdkAsio.dll 포함)

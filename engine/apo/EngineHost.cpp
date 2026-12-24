@@ -45,6 +45,7 @@ void EngineHost::Start(const Context& ctx, int maxFrames, const std::wstring& co
 	stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 	reloaded_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 	firstReady_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	level_.Init(ctx.sampleRate, ctx.outputChannels, maxFrames, kStemMaxDelay);
 	OpenMeter();
 	thread_ = CreateThread(nullptr, 0, &EngineHost::WatchThread, this, 0, nullptr);
 	if (thread_ && WaitForSingleObject(firstReady_, 1500) == WAIT_OBJECT_0)
@@ -339,6 +340,38 @@ void EngineHost::OpenMeter()
 	meter_->tick = GetTickCount64();
 	MemoryBarrier();
 	meter_->magic = kMeterMagic;
+	OpenControl(id);
+}
+
+void EngineHost::OpenControl(const std::wstring& id)
+{
+	// 로그인한 사용자(앱)가 크기를 써 줌 → 읽고 쓰기. 높은 무결성에 막히지 않게 보통(ME)으로 표시
+	PSECURITY_DESCRIPTOR sd = nullptr;
+	SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, FALSE};
+	if (ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;AU)S:(ML;;NW;;;ME)",
+			SDDL_REVISION_1, &sd, nullptr))
+		sa.lpSecurityDescriptor = sd;
+	for (const wchar_t* ns : {L"Global\\", L"Local\\"})
+	{
+		ctlMap_ = CreateFileMappingW(INVALID_HANDLE_VALUE, sd ? &sa : nullptr, PAGE_READWRITE, 0, sizeof(CtlShm),
+			(std::wstring(ns) + L"DDALKKAK_EQ_ctl_" + id + L"_" + ctx_.stage).c_str());
+		if (ctlMap_)
+			break;
+	}
+	if (sd)
+		LocalFree(sd);
+	if (!ctlMap_)
+		return;
+	ctl_ = static_cast<CtlShm*>(MapViewOfFile(ctlMap_, FILE_MAP_WRITE, 0, 0, sizeof(CtlShm)));
+	if (!ctl_)
+	{
+		CloseHandle(ctlMap_);
+		ctlMap_ = nullptr;
+		return;
+	}
+	ctl_->version = kCtlVersion;   // 앱이 열어 둔 채로 엔진만 다시 켜졌으면 값이 남아 있음 → 그대로 이어 씀
+	MemoryBarrier();
+	ctl_->magic = kCtlMagic;
 }
 
 void EngineHost::CloseMeter()
@@ -354,6 +387,10 @@ void EngineHost::CloseMeter()
 	}
 	if (meterMap_)
 		CloseHandle(meterMap_), meterMap_ = nullptr;
+	if (ctl_)
+		UnmapViewOfFile(ctl_), ctl_ = nullptr;
+	if (ctlMap_)
+		CloseHandle(ctlMap_), ctlMap_ = nullptr;
 }
 
 void EngineHost::Meter(const float* in, const float* out, int frames)
@@ -422,7 +459,7 @@ void EngineHost::ProcessInner(const float* in, float* out, int frames)
 {
 	const int ch = ctx_.outputChannels;
 	StemLink* stems = stems_.load(std::memory_order_acquire);
-	if (stems && frames > maxFrames_)   // 스템은 한 번에 maxFrames 까지 → 나눠서
+	if ((stems || level_.Active() || (current_ && current_->LevelMatch())) && frames > maxFrames_)   // 한 번에 maxFrames 까지 → 나눠서
 	{
 		for (int at = 0; at < frames; at += maxFrames_)
 			ProcessInner(in + static_cast<size_t>(at) * ch, out + static_cast<size_t>(at) * ch, (std::min)(maxFrames_, frames - at));
@@ -432,11 +469,16 @@ void EngineHost::ProcessInner(const float* in, float* out, int frames)
 	Engine* next = pending_.exchange(nullptr, std::memory_order_acquire);
 	if (next)
 	{
-		if (fading_)
-			Retire(fading_);
-		fading_ = current_;
+		if (fading_ && fadePos_ < 0)   // 준비만 하던 것 → 버리고 들리던 것은 그대로
+			Retire(current_);
+		else
+		{
+			if (fading_)
+				Retire(fading_);
+			fading_ = current_;
+		}
 		current_ = next;
-		fadePos_ = 0;
+		fadePos_ = -next->WarmFrames();
 	}
 	if (!current_)
 	{
@@ -444,10 +486,12 @@ void EngineHost::ProcessInner(const float* in, float* out, int frames)
 			std::copy(in, in + static_cast<size_t>(frames) * ch, out);
 		return;
 	}
-	tailLeft_ = (std::max)(current_->TailFrames(), fading_ ? fading_->TailFrames() : 0);
+	const float* raw = in;
+	in = MatchLevel(in, frames);
+	tailLeft_ = (std::max)(current_->TailFrames(), fading_ ? fading_->TailFrames() : 0) + level_.LookFrames();
 	if (stems)
 	{
-		stems->Step(in, frames, current_->StemDelayMs(), current_->StemAuto(), stemFrame_);
+		stems->Step(raw, frames, current_->StemDelayMs(), current_->StemAuto(), stemFrame_, in, &level_);
 		if (stems->DelayFrames() > 0)
 			tailLeft_ += stems->DelayFrames() + frames;   // 늦춰 둔 소리까지 다 내보냄
 	}
@@ -458,7 +502,7 @@ void EngineHost::ProcessInner(const float* in, float* out, int frames)
 		current_->Process(in, ch, out, ch, frames);
 		for (int i = 0; i < frames; i++)
 		{
-			float t = fadePos_ + i >= fadeLen_ ? 1.0f : static_cast<float>(fadePos_ + i) / static_cast<float>(fadeLen_);
+			float t = fadePos_ + i >= fadeLen_ ? 1.0f : fadePos_ + i <= 0 ? 0.0f : static_cast<float>(fadePos_ + i) / static_cast<float>(fadeLen_);
 			for (int c = 0; c < ch; c++)
 			{
 				size_t k = static_cast<size_t>(i) * ch + c;
@@ -479,6 +523,17 @@ void EngineHost::ProcessInner(const float* in, float* out, int frames)
 		fading_ = nullptr;
 	}
 	current_->Process(in, ch, out, ch, frames);
+}
+
+const float* EngineHost::MatchLevel(const float* in, int frames)
+{
+	if (frames > maxFrames_)
+		return in;
+	const bool alive = ctl_ && ctl_->tick && GetTickCount64() - ctl_->tick < kCtlStaleMs;
+	in = level_.Run(in, frames, current_->LevelMatch(), alive ? ctl_ : nullptr, meter_);
+	if (meter_)
+		meter_->levelGain = static_cast<float>(level_.Db());
+	return in;
 }
 
 bool EngineHost::WaitForReload(DWORD timeoutMs)

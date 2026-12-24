@@ -157,6 +157,132 @@ def _post(port, path, token, obj):
         return e.code, json.loads(e.read() or b"{}")
 
 
+class _Watch:
+    """재생 정보 대신: 누른 것을 적어 둠."""
+
+    def __init__(self):
+        self.state, self.cover, self.pressed = None, None, []
+
+    def press(self, what):
+        self.pressed.append(what)
+
+    def seek(self, sec):
+        self.pressed.append(("seek", sec))
+
+
+class _Vol:
+    def __init__(self):
+        self.v = {"": [0.3, False], "{b}": [0.6, True]}
+        self.peak = {"": 0.0, "{b}": 0.0}
+
+    def device_peak(self, d=""):
+        return self.peak.get(d)
+
+    def volume_state(self, d=""):
+        return tuple(self.v[d]) if d in self.v else None
+
+    def set_volume(self, d, x):
+        self.v[d][0] = x
+        return True
+
+    def set_mute(self, d, on):
+        self.v[d][1] = on
+        return True
+
+
+def test_remote():
+    """폰 리모컨: 켰을 때만 · 토큰이 있어야 · 재생/볼륨/모드. 보정값은 보내기 창이 열려 있을 때만."""
+    import time
+    from app.core import now_playing, remote as rm
+    b, w = _bundle()
+    plain = pl.PhoneLink(lambda: (b, w), pc_name="PC")                    # 리모컨을 안 켠 보내기 창
+    plain.start(host="127.0.0.1", port=0, discovery=False)
+    try:
+        assert _get(plain.port, "/v1/remote", plain.token)[0] == 403 and _post(plain.port, "/v1/remote", plain.token, {"do": "next"})[0] == 403
+    finally:
+        plain.stop()
+    vol = _Vol()
+    x = _Watch()
+    r = rm.Remote(x, vol)
+    r.set_devices([("{a}", "스피커", True, True), ("{b}", "DAC", False, True), ("{c}", "안 쓰는 것", False, False)])
+    r.set_modes("모든 장치", "m1", [("m1", "헤드폰"), ("m2", "끄기")])
+    assert rm.link() is None and not r.active
+    link = rm.start(r, host="127.0.0.1", port=0, discovery=False)
+    try:
+        assert rm.link() is link and rm.start(r) is link
+        assert _get(link.port, "/v1/remote", None)[0] == 401 and _post(link.port, "/v1/remote", "wrong", {"do": "next"})[0] == 401
+        assert not r.active, "토큰이 틀리면 재생 정보도 안 봄"
+        # 창이 닫혀 있음: 찾기는 되고 보정값은 안 됨
+        code, body = _get(link.port, "/v1/info", link.token)
+        assert code == 200 and json.loads(body)["pc_id"] == link.pc_id and json.loads(body)["profile"] is None
+        for path in ("/v1/bundle", "/v1/ir/48000.wav"):
+            assert _get(link.port, path, link.token)[0] == 403
+        assert _post(link.port, "/v1/upload", link.token, {"format": pl.UPLOAD_FORMAT, "name": "x"})[0] == 403
+        # 상태
+        s = json.loads(_get(link.port, "/v1/remote", link.token)[1])
+        assert s["now"] is None and s["wait"] and s["volume"] == {"level": 30, "mute": False, "device": "스피커"}
+        assert s["modes"] == {"where": "모든 장치", "on": "m1", "list": [{"id": "m1", "name": "헤드폰"}, {"id": "m2", "name": "끄기"}]}
+        assert r.active
+        x.state = now_playing.State("app", "곡", "가수", "", True, 10.0, time.monotonic(), 200.0, can_seek=True, can_next=True, can_toggle=True)
+        s = json.loads(_get(link.port, "/v1/remote", link.token)[1])
+        assert s["now"]["title"] == "곡" and 10 <= s["now"]["pos"] < 12 and s["now"]["can_seek"] and not s["now"]["can_prev"] and s["now"]["cover"] == ""
+        assert (s["now"]["repeat"], s["now"]["repeats"], s["now"]["shuffle"], s["now"]["can_shuffle"]) == ("off", [], False, False)
+        base = x.state
+        for ch, want in (({"can_repeat": True}, ("off", ["off", "one"])), ({"can_repeat": True, "repeat": True}, ("one", ["off", "one"])),
+                         ({"can_repeat": True, "can_repeat_all": True, "repeat_all": True}, ("all", ["off", "all", "one"]))):
+            x.state = now_playing.replace(base, **ch)
+            n = r.state()["now"]
+            assert (n["repeat"], n["repeats"]) == want
+        x.state = base
+        assert _get(link.port, "/v1/remote/cover", link.token)[0] == 404
+        x.cover = (x.state.id, b"\x89PNG1234")
+        assert len(json.loads(_get(link.port, "/v1/remote", link.token)[1])["now"]["cover"]) == 12
+        assert _get(link.port, "/v1/remote/cover", link.token) == (200, b"\x89PNG1234")
+        x.cover = ("다른 곡", b"old")
+        assert _get(link.port, "/v1/remote/cover", link.token)[0] == 404, "앞 곡의 그림은 안 줌"
+
+        def do(what, value=None):
+            return _post(link.port, "/v1/remote", link.token, {"do": what, "value": value})
+        for a in ("toggle", "prev", "next"):
+            assert do(a)[0] == 200
+        assert do("seek", 61.5)[0] == 200 and x.pressed == ["toggle", "prev", "next", ("seek", 61.5)]
+        x.pressed.clear()
+        assert do("shuffle", True)[0] == 200 and do("shuffle", False)[0] == 200 and do("repeat", "one")[0] == 200
+        assert x.pressed == ["shuffle=on", "shuffle=off", "repeat=one"]
+        # 볼륨: 소리가 나는 장치
+        assert do("volume", 42)[1]["volume"]["level"] == 42 and vol.v[""][0] == 0.42
+        vol.peak["{b}"], r._target_at = 0.5, 0.0
+        assert do("volume", 70)[1]["volume"] == {"level": 70, "mute": False, "device": "DAC"}, "음소거도 풀림"
+        assert vol.v[""][0] == 0.42 and do("volume", 900)[1]["volume"]["level"] == 100
+        assert do("volume", 0)[0] == 200 and do("mute", True)[1]["volume"]["mute"]
+        vol.peak["{b}"], r._target_at = 0.0, 0.0
+        assert r._device() == "{b}", "잠깐 조용해도 쓰던 장치"
+        vol.peak[""], r._target_at = 0.5, 0.0
+        assert r._device() == ""
+        # 모드: 화면 쪽이 가져갈 때까지 한 번만
+        assert do("mode", "m2")[0] == 200 and r.take_mode() == "m2" and r.take_mode() is None
+        assert do("mode", "m2")[0] == 200
+        r._mode = ("m2", time.monotonic() - 10)
+        assert r.take_mode() is None, "오래 못 바꾼 것은 버림"
+        for bad in (("mode", "없음"), ("volume", None), ("volume", True), ("volume", "50"), ("seek", None), ("mute", 1), ("shuffle", 1), ("repeat", "x"), ("repeat", True), ("quit", None), (None, None)):
+            assert do(*bad)[0] == 400, bad
+        assert _post(link.port, "/v1/remote", link.token, [1])[0] == 400
+        assert _post(link.port, "/v1/remote", link.token, {"do": "x" * 5000})[0] == 413
+        # 보내기 창을 열면 같은 서버로 보정값도, 닫으면 다시 안 줌
+        link.share(lambda: (b, w))
+        assert _get(link.port, "/v1/bundle", link.token)[0] == 200 and _get(link.port, "/v1/remote", link.token)[0] == 200
+        old = link.token
+        link.share(lambda: (b, w), reset=True)
+        assert link.token != old and _get(link.port, "/v1/remote", old)[0] == 401 and _get(link.port, "/v1/remote", link.token)[0] == 200
+        link.unshare()
+        assert _get(link.port, "/v1/bundle", link.token)[0] == 403 and link.running
+        r._seen = time.monotonic() - rm.IDLE_S - 1
+        assert not r.active, "폰이 화면을 닫음"
+    finally:
+        rm.stop()
+    assert rm.link() is None and not link.running
+
+
 def test_upload_phone_preset():
     b, w = _bundle()
     link = pl.PhoneLink(lambda: (b, w), pc_name="PC")
@@ -277,6 +403,61 @@ def test_upload_limits():
         except ValueError:
             pass
     assert profile.safe_filename("CON") == "_CON" and profile.safe_filename("a\n..\\b") == "a_.._b"
+
+
+class _FakePhone:
+    """adb 흉내: 폰 앱이 답하는 진행 상태를 차례로. calls 에 보낸 명령을 적음."""
+    def __init__(self, sdk="34", version="10400", key="key_ok", wifi="1", first="setup=;granted=0;on=0"):
+        self.sdk, self.version, self.key, self.wifi, self.state = sdk, version, key, wifi, first
+        self.calls = []
+
+    def __call__(self, adb, *args, timeout=15.0):
+        c = " ".join(args[2:] if args[0] == "-s" else args)
+        self.calls.append(c)
+        if "pm path" in c:
+            return 0, "package:/data/app/base.apk"
+        if "dumpsys package" in c:
+            return 0, f"versionCode={self.version} minSdk=29\nandroid.permission.DUMP: granted=true"
+        if "ro.build.version.sdk" in c:
+            return 0, self.sdk
+        if "am broadcast" in c:
+            if c.endswith("do key"):
+                self.state = f"setup={self.key};granted=0;on=1"
+            elif c.endswith("do start"):
+                self.state = f"setup={'wifi' if self.wifi == '1' else 'fail:wifi'};granted={self.wifi};on=1"
+            return 0, f'Broadcast completed: result=0, data="{self.state}"'
+        return 0, ""
+
+
+def test_phone_setup():
+    """폰 설정: 차례 · 잠깐 연 문(tcpip)은 실패해도 닫음 · 안 되는 폰은 이유를 말함."""
+    from types import SimpleNamespace
+    from app.core import adb as A
+    run0, time0 = A._run, A.time
+    now = [0.0]
+    A.time = SimpleNamespace(sleep=lambda s: now.__setitem__(0, now[0] + s), monotonic=lambda: now[0])
+    try:
+        def go(**kw):
+            A._run = f = _FakePhone(**kw)
+            says = []
+            return *A.setup(None, "S", says.append), f.calls, says
+        ok, _, calls, says = go()
+        assert ok and len(says) == 2
+        order = [next(i for i, c in enumerate(calls) if k in c) for k in
+                 ("WRITE_SECURE_SETTINGS", "tcpip 5555", "do key", "usb", "do start")]
+        assert order == sorted(order)
+        for kw in ({"key": "fail:key"}, {"key": "key"}):               # 거절 · 답 없음
+            ok, _, calls, _ = go(**kw)
+            assert not ok and "usb" in calls and not any("do start" in c for c in calls) and any("do end" in c for c in calls)
+        ok, msg, calls, _ = go(wifi="0")
+        assert not ok and "와이파이" in msg
+        for kw, word in (({"sdk": "32"}, "안드로이드 13"), ({"version": "10300"}, "업데이트")):
+            ok, msg, calls, _ = go(**kw)
+            assert not ok and word in msg and not any("tcpip" in c or "WRITE_SECURE" in c for c in calls)
+        ok, _, calls, _ = go(first="setup=;granted=1;on=1")            # 이미 됨
+        assert ok and not any("tcpip" in c for c in calls)
+    finally:
+        A._run, A.time = run0, time0
 
 
 if __name__ == "__main__":

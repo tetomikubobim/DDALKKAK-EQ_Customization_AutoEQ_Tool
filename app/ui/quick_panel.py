@@ -6,10 +6,10 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QToolButton, QFrame)
+from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QScrollArea, QToolButton, QFrame)
 
 from ..core import ui_prefs
-from .common import hint, section
+from .common import hint, hline, section
 from . import theme
 from .theme import role
 
@@ -42,10 +42,25 @@ class QuickPanel(QWidget):
         self.body.setObjectName("card")
         self.body.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.body.setFixedWidth(self.WIDTH)
-        lay = QVBoxLayout(self.body)
+        inner = QWidget()                                  # 창이 낮으면 스크롤 (이 칸 때문에 창이 못 줄어들지 않게)
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        area.setWidget(inner)
+        bl = QVBoxLayout(self.body)
+        bl.setContentsMargins(0, 1, 0, 1)                  # 카드 테두리는 가리지 않게
+        bl.addWidget(area)
+        lay = QVBoxLayout(inner)
         lay.setContentsMargins(theme.SP3, theme.SP3, theme.SP3, theme.SP3)
         lay.setSpacing(theme.SP2)
         outer.addWidget(self.body)
+
+        def split():
+            """묶음 사이 옅은 줄."""
+            lay.addSpacing(theme.SP1)
+            lay.addWidget(hline())
+            lay.addSpacing(theme.SP1)
 
         # ---- 장치 ----
         lay.addWidget(section("장치"))
@@ -58,20 +73,19 @@ class QuickPanel(QWidget):
         lay.addWidget(self.btn_connect)
 
         # ---- Auto EQ ----
-        lay.addSpacing(theme.SP2)
+        split()
         lay.addWidget(section("Auto EQ"))
         lay.addWidget(hint("내 헤드폰·이어폰을 찾으면, 타겟을 고르고 바로 적용돼요."))
-        self.btn_search = QPushButton("🔍 헤드폰 · 이어폰 찾기…")
+        self.btn_search = QPushButton("헤드폰 · 이어폰 찾기…")
         role(self.btn_search, "primary")
         self.btn_search.setToolTip("기기 이름으로 측정을 찾거나 PC 의 측정 파일을 골라요")
         lay.addWidget(self.btn_search)
         self.btn_more = QPushButton("Auto EQ 자세히…")
-        role(self.btn_more, "ghost")
         self.btn_more.setToolTip("측정 · 타겟 · AutoEQ 범위 · 필터를 크게 보고 고쳐요")
         lay.addWidget(self.btn_more)
 
         # ---- AI EQ ----
-        lay.addSpacing(theme.SP2)
+        split()
         lay.addWidget(section("AI EQ"))
         lay.addWidget(hint("'보컬을 앞으로'처럼 말하면 AI 가 필터를 제안해요."))
         self.btn_ai = QPushButton("AI 에게 부탁하기…")
@@ -79,25 +93,24 @@ class QuickPanel(QWidget):
         self.btn_ai.setToolTip("미리 보고 적용해요. API 키가 없어도 복사해서 다른 AI 채팅에 쓸 수 있어요.")
         lay.addWidget(self.btn_ai)
 
-        lay.addStretch(1)
         # ---- 개인화 ----
+        split()
         lay.addWidget(section("개인화 보정"))
         lay.addWidget(hint("소리를 비교하며 내 귀와 취향에 맞춰요. 저장한 프로필은 '가져오기'로 걸어요."))
         self.btn_personal = QPushButton("개인화 보정 열기 →")
         role(self.btn_personal, "soft")
         lay.addWidget(self.btn_personal)
         self.btn_import = QPushButton("개인화 프로필 가져오기 ▾")
-        role(self.btn_import, "ghost")
         self.btn_import.setToolTip("개인화 창에서 저장한 프로필을 지금 장치의 블록으로 넣어요")
         lay.addWidget(self.btn_import)
 
         # ---- 폰 ----
-        lay.addSpacing(theme.SP2)
+        split()
         lay.addWidget(section("폰"))
-        self.btn_phone = QPushButton("📱 폰으로 보내기")
-        role(self.btn_phone, "ghost")
+        self.btn_phone = QPushButton("폰으로 보정값 보내기")
         self.btn_phone.setToolTip("같은 와이파이의 폰 앱으로 Auto EQ · 개인화 보정을 보내요")
         lay.addWidget(self.btn_phone)
+        lay.addStretch(1)
 
         self.btn_fold.clicked.connect(lambda: self.set_open(not self.body.isVisible()))
         self.btn_search.clicked.connect(lambda: self.on_search())
