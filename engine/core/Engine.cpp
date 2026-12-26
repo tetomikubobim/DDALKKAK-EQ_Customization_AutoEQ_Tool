@@ -319,6 +319,36 @@ struct DeEsserStage : Engine::Stage
 	void Reset() override { proc.Reset(); }
 };
 
+struct BassHarmonicsStage : Engine::Stage
+{
+	std::vector<int> ch;
+	std::vector<double*> ptr;
+	BassHarmonics proc;
+	const bool* measuring = nullptr;
+	void Run(Buffers& buf, int frames) override
+	{
+		for (size_t i = 0; i < ch.size(); i++)
+			ptr[i] = buf[static_cast<size_t>(ch[i])].data();
+		proc.Process(ptr.data(), frames, *measuring);
+	}
+	void Reset() override { proc.Reset(); }
+};
+
+struct TubeStage : Engine::Stage
+{
+	std::vector<int> ch;
+	std::vector<double*> ptr;
+	Tube proc;
+	const bool* measuring = nullptr;
+	void Run(Buffers& buf, int frames) override
+	{
+		for (size_t i = 0; i < ch.size(); i++)
+			ptr[i] = buf[static_cast<size_t>(ch[i])].data();
+		proc.Process(ptr.data(), frames, *measuring);   // 배음은 소리에 따라 달라져서 그래프에는 음색만
+	}
+	void Reset() override { proc.Reset(); }
+};
+
 struct KeyShiftStage : Engine::Stage
 {
 	std::vector<int> ch;
@@ -592,6 +622,30 @@ void Engine::Build(const Program& program, double sampleRate, int maxFrames)
 			stages_.push_back(std::move(s));
 			break;
 		}
+		case Op::Kind::BassHarmonics:
+		{
+			if (op.channels.empty() || (op.bassHarmonics.amount <= 0 && op.bassHarmonics.original >= 100))
+				break;
+			auto s = std::make_unique<BassHarmonicsStage>();
+			s->ch = op.channels;
+			s->ptr.resize(op.channels.size());
+			s->measuring = &measuring_;
+			s->proc.Init(op.bassHarmonics, sampleRate, static_cast<int>(op.channels.size()));
+			stages_.push_back(std::move(s));
+			break;
+		}
+		case Op::Kind::Tube:
+		{
+			if (op.channels.empty() || (op.tube.warm <= 0 && op.tube.clear <= 0))
+				break;
+			auto s = std::make_unique<TubeStage>();
+			s->ch = op.channels;
+			s->ptr.resize(op.channels.size());
+			s->measuring = &measuring_;
+			s->proc.Init(op.tube, sampleRate, static_cast<int>(op.channels.size()));
+			stages_.push_back(std::move(s));
+			break;
+		}
 		case Op::Kind::KeyShift:
 		{
 			if (op.channels.empty())
@@ -669,13 +723,17 @@ void Engine::Build(const Program& program, double sampleRate, int maxFrames)
 	bool recursive = false;
 	for (auto& s : stages_)
 	{
+		if (auto* v = dynamic_cast<VitalStage*>(s.get()))
+			warmFrames_ = (std::max)(warmFrames_, static_cast<int>(v->proc.WarmMs() * sampleRate / 1000));
+		else if (dynamic_cast<BassHarmonicsStage*>(s.get()))
+			warmFrames_ = (std::max)(warmFrames_, static_cast<int>(BassHarmonics::kWarmMs * sampleRate / 1000));
 		if (auto* b = dynamic_cast<BiquadStage*>(s.get()))
 		{
 			b->Init();
 			recursive = true;
 		}
 		else if (dynamic_cast<IirStage*>(s.get()) || dynamic_cast<LoudnessStage*>(s.get()) || dynamic_cast<VitalStage*>(s.get()) ||
-			dynamic_cast<DeEsserStage*>(s.get()))
+			dynamic_cast<DeEsserStage*>(s.get()) || dynamic_cast<BassHarmonicsStage*>(s.get()))
 			recursive = true;
 		else if (auto* d = dynamic_cast<DelayStage*>(s.get()))
 			tail += d->len;
@@ -683,6 +741,14 @@ void Engine::Build(const Program& program, double sampleRate, int maxFrames)
 		{
 			tail += k->proc.Latency();
 			warmFrames_ = (std::max)(warmFrames_, k->proc.Latency());
+		}
+		else if (auto* t = dynamic_cast<TubeStage*>(s.get()))
+		{
+			if (!t->proc.Active())
+				continue;
+			recursive = true;
+			tail += Tube::kLatency;
+			warmFrames_ = (std::max)(warmFrames_, Tube::kLatency);
 		}
 		else if (auto* l = dynamic_cast<LimiterStage*>(s.get()))
 			tail += l->lim.Delay();

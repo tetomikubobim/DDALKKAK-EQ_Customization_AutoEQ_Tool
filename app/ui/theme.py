@@ -83,6 +83,18 @@ KARA_TIERS = {"100": ("#FFB300", "#FFF0A0"), "90": ("#FF4F81", "#FFC46B"), "70":
               "30": ("#6C7BD9", "#A8C4FF"), "0": ("#5B6B8C", "#9FB3D1"), "none": ("#8A8FA3", "#D5D9E6")}      # (진한 색, 밝은 색)
 KARA_CONFETTI = ("#FF4F81", "#FFC93C", "#4DD8C8", "#5AA6FF", "#B388FF", "#FFFFFF")
 
+# ---- '밤의 스튜디오' 카드 (딸깍 인핸서 · 진공관. 밝게 · 어둡게와 상관없이 늘 어두운 장비, night.py) ----
+NIGHT_PANEL, NIGHT_WELL, NIGHT_EDGE, NIGHT_GROOVE = ("#2B2C36", "#191A20"), ("#0B0B0E", "#17141A"), "#0E0F13", "#3C3D48"
+NIGHT_KNOB, NIGHT_CAP = ("#5A5C69", "#34353F", "#1E1F26"), ("#2A2B34", "#4C4E5A")
+NIGHT_TEXT, NIGHT_TEXT2, NIGHT_TEXT3, NIGHT_OFF, NIGHT_HOVER = "#F6F1F2", "#B9B7C4", "#8F8E9C", "#5C5D69", "#3E3F4B"
+NIGHT_GREEN, NIGHT_ORANGE, NIGHT_RED, NIGHT_WARN = "#5FCD7B", "#FFA84E", "#FF5A55", "#FFB765"
+NIGHT_TINT = {"vital": "#FF6F9C", "tube": "#FF9A3D"}      # 판에 번지는 빛
+NIGHT_GLOW = {"drive": "#FFB25E", "soft": "#FF7F7A", "bass": "#FF7F7A", "bass_comp": "#FF7F7A", "mid_hi": "#FF6F9C", "process": "#FF6F9C",
+              "lc_freq": "#B98CFF", "lc_gain": "#B98CFF", "expander": "#6FC7FF", "warm": "#FF9A3D", "clear": "#FFD9A0"}      # 노브마다
+NIGHT_TUBE = {"lit": "#FF8A2A", "warm": "#FFB060", "hot": "#FFE9C0", "cold": "#7A5A48", "glass": ("#17120F", "#2A1D15"),
+              "getter": ("#E8ECF0", "#8C9299"), "wire": "#B9B3AB", "mica": "#E9E4DA", "plate": ("#4A4A4D", "#8A8A8D", "#39393B"),
+              "base": ("#1C1816", "#473D39", "#191514"), "ring": "#D9B36A", "pin": ("#6E675C", "#D6CDBB")}
+
 FONT_FAMILIES = ["Segoe UI", "Noto Sans KR", "Malgun Gothic"]   # 영문은 Segoe, 한글은 Noto → 맑은 고딕
 
 
@@ -244,6 +256,8 @@ QToolButton#bigPower:disabled {{ background: {FILL}; border-color: {LINE}; }}
 QToolButton#chBox {{ min-width: 16px; padding: 2px 5px; border-radius: 6px; font-weight: 600; font-size: 12px;
     color: {TEXT3}; background: transparent; border: 1px solid {BORDER}; }}
 QToolButton#chBox:checked {{ color: white; background: {ACCENT}; border-color: {ACCENT}; }}
+QToolButton#chBox:disabled {{ color: {TEXT_OFF}; border-color: {LINE}; }}
+QToolButton#chBox:checked:disabled {{ background: {FILL}; color: {TEXT3}; }}
 QToolButton#chBox:hover {{ border-color: {ACCENT}; }}
 QToolButton#chAdd {{ min-width: 22px; padding: 2px 4px; border-radius: 6px; font-weight: 700; color: {TEXT2};
     background: {FILL}; border: 1px solid {BORDER}; }}
@@ -275,6 +289,23 @@ QGroupBox::title {{
     padding: 0; color: {TEXT}; font-weight: 700; font-size: 14px;
 }}
 QFrame#card {{ background: {CARD}; border: 1px solid {LINE}; border-radius: {RADIUS_CARD}px; }}
+QFrame#dspPopup {{ background: {CARD}; border: 1px solid {BORDER}; }}
+QFrame#dspTile {{ background: {FILL}; border: 1px solid {FILL}; border-radius: {RADIUS}px; }}
+QFrame#dspTile:hover, QFrame#dspTile:focus {{ background: {ACCENT_SOFT}; border-color: {ACCENT}; }}
+QFrame#dspTile:disabled {{ background: transparent; border-color: {LINE}; }}
+QToolButton#cardTool {{ background: transparent; border: none; border-radius: 6px; padding: 2px 5px; color: {TEXT3}; font-weight: 700; }}
+QToolButton#cardTool:hover {{ background: {FILL}; color: {ACCENT}; }}
+QFrame#nightCard QLabel {{ color: {NIGHT_TEXT}; }}
+QFrame#nightCard QLabel:disabled {{ color: {NIGHT_TEXT3}; }}
+QFrame#nightCard QLabel[role="muted"] {{ color: {NIGHT_TEXT2}; }}
+QFrame#nightCard QLabel[role="help"] {{ color: {NIGHT_TEXT3}; }}
+QFrame#nightCard QLabel[role="help"]:hover, QFrame#nightCard QToolButton#cardTool:hover {{ color: {NIGHT_TEXT}; }}
+QFrame#nightCard QToolButton#cardTool {{ color: {NIGHT_TEXT3}; }}
+QFrame#nightCard QToolButton#cardTool:hover, QFrame#nightCard QPushButton#cardBtn:hover {{ background: {NIGHT_HOVER}; }}
+QFrame#nightCard QPushButton#cardBtn {{ background: transparent; border-color: transparent; color: {NIGHT_TEXT2}; }}
+QFrame#nightCard QPushButton#cardBtn:hover {{ color: {NIGHT_TEXT}; }}
+QFrame#nightCard QPushButton#cardBtn:disabled {{ color: {NIGHT_OFF}; }}
+QFrame#nightCard QPushButton#cardBtn:checked {{ background: {NIGHT_GLOW["bass"]}; color: {NIGHT_EDGE}; }}
 QTabWidget::pane {{ border: none; background: {BG}; }}
 QTabBar#mainTabs::tab {{ background: transparent; color: {TEXT2}; border: none; border-radius: 16px; padding: 6px 15px 7px 15px;
     margin-right: 4px; font-size: 14px; font-weight: 700; }}

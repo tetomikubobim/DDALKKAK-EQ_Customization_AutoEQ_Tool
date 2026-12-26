@@ -350,13 +350,13 @@ def install():
     qtcore.QRect = _Any
     qtcore.QAbstractNativeEventFilter = object
     qtcore.QCoreApplication = _Any()
-    for n in ("QKeySequence", "QBrush", "QColor", "QDesktopServices", "QFont", "QLinearGradient", "QPainter", "QPen", "QPixmap", "QAction"):
+    for n in ("QKeySequence", "QBrush", "QColor", "QCursor", "QDesktopServices", "QFont", "QLinearGradient", "QPainter", "QPen", "QPixmap", "QAction"):
         setattr(qtgui, n, _Any)
     qtgui.QShortcut = QObject
     qtgui.QGuiApplication = QGuiApplication
     generic = ["QMainWindow", "QVBoxLayout", "QHBoxLayout", "QGridLayout", "QTabWidget", "QGroupBox",
                "QButtonGroup", "QFrame", "QSplitter", "QHeaderView", "QAbstractItemView",
-               "QListWidgetItem", "QSizePolicy", "QScrollArea", "QDialog", "QMenu", "QSystemTrayIcon"]
+               "QListWidgetItem", "QSizePolicy", "QScrollArea", "QDialog", "QMenu", "QSystemTrayIcon", "QToolTip"]
     qtw.QDoubleSpinBox = QDoubleSpinBox
     for n in generic:
         setattr(qtw, n, type(n, (QWidget,), {}))

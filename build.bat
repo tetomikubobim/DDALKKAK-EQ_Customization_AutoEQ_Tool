@@ -5,7 +5,7 @@ set PYTHONIOENCODING=utf-8
 if not exist .venv (
   python -m venv .venv || goto :err
 )
-call .venv\Scripts\activate.bat
+set "PATH=%cd%\.venv\Scripts;%PATH%"
 python -m pip install -q --upgrade pip
 pip install -q -r requirements.txt pyinstaller || goto :err
 echo [0/3] 엔진 (C++)

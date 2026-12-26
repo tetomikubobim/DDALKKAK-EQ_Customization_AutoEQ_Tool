@@ -1,5 +1,5 @@
 """
-곡 음량 맞춤을 돌리는 곳: 엔진이 잰 칸을 읽어 곡마다 모으고(core/song_level.py), 정한 크기를 엔진에 써 줌.
+자동 노멀라이즈를 돌리는 곳: 엔진이 잰 칸을 읽어 곡마다 모으고(core/song_level.py), 정한 크기를 엔진에 써 줌.
 'DSP' 탭에서 켜 둔 장치가 있을 때만 0.25초마다 봄 (창이 트레이로 숨어도). 지금 곡은 가사 탭의 Watcher.
 """
 from __future__ import annotations

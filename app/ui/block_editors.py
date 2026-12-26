@@ -9,12 +9,12 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QCheckBox, QComboBox,
+from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QButtonGroup, QPushButton, QCheckBox, QComboBox,
                                QDoubleSpinBox, QToolButton, QMenu, QLabel, QLineEdit, QDial, QScrollArea, QFrame)
 
-from ..core import chains, vital
-from .common import hint, muted_label
-from . import theme
+from ..core import chains, tube, vital
+from .common import hint, muted_label, quick_tip
+from . import night, theme
 from .theme import role
 
 CH_NAMES = {2: ["L", "R"], 4: ["L", "R", "RL", "RR"], 6: ["L", "R", "C", "SUB", "RL", "RR"],
@@ -532,6 +532,7 @@ class Dial(QDial):
         self.on_step = lambda n: self.setValue(self.value() + n)
         self.snap = 0                                  # 끌 때 0 에서 이만큼 안이면 0 에 멈춤
         self.mark: int | None = None                   # 호에 점으로 표시할 값
+        self.glow = ""                                 # 색을 주면 '밤의 스튜디오' 모양 (night.py)
 
     def wheelEvent(self, e):  # noqa: N802
         d = e.angleDelta().y() or e.angleDelta().x()
@@ -567,6 +568,9 @@ class Dial(QDial):
         return self.START - self.SWEEP * (v - self.minimum()) / max(1, self.maximum() - self.minimum())
 
     def paintEvent(self, _e):  # noqa: N802
+        if self.glow:
+            night.paint_dial(self)
+            return
         import math
         from PySide6.QtCore import QPointF, QRectF
         from PySide6.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPen
@@ -689,35 +693,44 @@ def _hz(v: float) -> str:
 
 
 class VitalEditor(QWidget):
-    """Vital DSP: 노브 여덟 개, 항목마다 켜고 끄는 스위치 다섯 개 (끈 항목의 노브는 흐리게)."""
+    """딸깍 인핸서: 노브 여덟 개, 항목마다 켜고 끄는 스위치 다섯 개 (끈 항목의 노브는 흐리게).
+    'Split Bass'(btn_split)를 켜면 Soft 노브가 하나 더 나오고, Bass 노브는 Tight 만 맡음."""
     # 차례 · 이름은 원본 기기와 같게
-    OWNER = {"bass": "bass_on", "bass_comp": "bass_on", "mid_hi": "mid_hi_on", "lc_gain": "lc_on", "lc_freq": "lc_on",
+    OWNER = {"soft": "bass_on", "bass": "bass_on", "bass_comp": "bass_on", "mid_hi": "mid_hi_on", "lc_gain": "lc_on", "lc_freq": "lc_on",
              "expander": "expander_on", "drive": "harmonics_on"}
     HEAD = {"drive", "bass", "mid_hi", "lc_freq", "expander"}      # 이름 자리에 스위치가 있는 노브
     LOG = {"mid_hi", "lc_freq"}                       # 주파수: 노브 0~TOP 을 로그로 (0.1 kHz 가 어디서든 한 칸 넘게)
     TOP = 4000
     KNOBS = (
-        ("drive", "Drive", "배음을 더해서 소리를 진하고 따뜻하게 해요.\n"
-                          "올리면: 배음이 진해지고, Bass Comp 도 저음을 더 세게 눌러요.\n"
-                          "Process · Intensity · Stereo Expander 중 하나는 올려져 있어야 들려요.\n"
-                          "흰 점: 원본 기기에서 Drive 를 높였을 때와 비슷한 정도예요."),
+        ("drive", "Drive", "필터로 들어가는 소리 크기예요. 원본 기기처럼 약 -20 ~ +6 dB 를 움직여요.\n"
+                          "올리면: Bass · Mid-Hi Tune · LC-EQ 가 한꺼번에 진하게 걸리고, Bass Comp 도 저음을 더 세게 눌러요.\n"
+                          "내리면: 다 같이 옅어져서 원음에 가까워져요. 가운데가 0 dB 예요.\n"
+                          "Split Bass 를 켜면 Soft 쪽에만 걸려요."),
+        ("soft", "Soft Bass", "Split Bass 를 켰을 때 앞에서 먼저 걸리는 깊은 저음이에요.\n"
+                              "올리면: 저음이 깊고 풍성해져요. 50 을 넘기면 조금씩만 더 커져요.\n"
+                              "Process 와 상관없이 걸리고, 세기는 Drive 를 따라가요. Bass Comp 는 여기엔 안 걸려요."),
         ("bass", "Bass", "저음의 느낌을 정해요. 세기는 Process 를 따라가요.\n"
                         "왼쪽(Soft)으로 돌리면: 저음이 깊고 풍성해져요.\n"
                         "오른쪽(Tight)으로 돌리면: 저음이 짧고 단단해져요. 조금만 돌리면 오히려 줄어요.\n"
-                        "흰 점(Soft 30): 원래 저음과 비슷해요. 가운데 0 은 원본 기기처럼 킥이 얇아져요."),
+                        "흰 점(Soft 12): 원래 저음과 비슷해요. 가운데 0 은 원본 기기처럼 킥이 얇아져요.\n"
+                        "Split Bass 를 켜면: 이 노브는 Tight 만 맡아요. 올리면 저음이 단단해져요."),
         ("bass_comp", "Bass Comp", "Bass 로 키운 저음이 너무 커질 때 눌러 줘요.\n"
-                                  "올리면: 큰 저음을 더 세게 눌러서 고르게 들려요. 작은 저음과 고음은 그대로예요."),
+                                  "올리면: 큰 저음을 더 세게 눌러서 고르게 들려요. 작은 저음과 고음은 그대로예요.\n"
+                                  "보통 10~30 으로 써요. 50 을 넘기면 Bass 로 키운 저음이 거의 사라져요."),
         ("mid_hi", "Mid-Hi Tune", "고음을 어디서부터 살릴지 정해요. 세기는 Process 를 따라가요.\n"
                                   "낮추면: 목소리 높이부터 고음까지 넓게 살아나서 밝고 또렷해져요.\n"
                                   "높이면: 중역이 넓게 내려가고 맨 위 고음만 살아나요.\n"
-                                  "보통 2~8 kHz 로 써요."),
+                                  "보통 2~8 kHz 로 써요. 10 kHz 를 넘기면 고음이 오히려 줄어요."),
         ("process", "Process", "Bass 와 Mid-Hi Tune 을 얼마나 세게 걸지 정해요.\n"
                               "올리면: 중역이 내려가고 고음이 살아나서 소리가 또렷해져요.\n"
-                              "80 을 넘기면 100 Hz 근처가 비어서 소리가 얇아질 수 있어요."),
+                              "원본 기기처럼 20 까지는 거의 안 걸리고, 80 이면 다 걸려요.\n"
+                              "많이 올리면 80 Hz 근처가 비어서 소리가 얇아질 수 있어요."),
         ("lc_freq", "LC-EQ", "고음을 키우는 EQ 예요. 이 노브는 몇 Hz 위로 키울지만 정하고, 얼마나 키울지는 Intensity 로 정해요.\n"
                             "낮추면(2~4 kHz): 목소리와 악기가 앞으로 나와서 또렷해져요. 많이 키우면 쏘는 소리가 나요.\n"
-                            "높이면(8 kHz 위): 심벌처럼 아주 높은 소리만 커져서 시원하게 들려요."),
-        ("lc_gain", "Intensity", "LC-EQ 로 고음을 얼마나 키울지 정해요. 최대 약 6 dB 예요.\n"
+                            "높이면(8 kHz 위): 심벌처럼 아주 높은 소리만 커져서 시원하게 들려요.\n"
+                            "원본 기기는 2.4~3.4 kHz 만 움직여요."),
+        ("lc_gain", "Intensity", "LC-EQ 로 고음을 얼마나 키울지 정해요. 최대 약 7 dB 예요.\n"
+                                "원본 기기처럼 60 까지는 조금씩, 그 위로는 빨리 커져요.\n"
                                 "0 이면 LC-EQ 가 안 걸려요. Process 와는 상관없이 따로 걸려요."),
         ("expander", "Stereo Expander", "좌우로 벌어진 소리를 키워서 무대를 넓혀요.\n"
                                         "올리면: 양옆 악기가 더 바깥에서 들려요. 가운데 있는 보컬은 그대로예요."),
@@ -730,6 +743,12 @@ class VitalEditor(QWidget):
         self.block: chains.Block | None = None
         self.knobs: dict[str, Knob] = {}
         self.switches: dict[str, QCheckBox] = {}
+        self.split = False
+        self.btn_split = QPushButton("Split Bass")        # 카드 머리줄에 놓임 (dsp_page)
+        self.btn_split.setCheckable(True)
+        self.btn_split.setToolTip("저음을 둘로 나눠서 깊은 저음(Soft)과 단단한 저음(Tight)을 같이 키워요.\n"
+                                  "둘 다 올리면 저음이 아주 커질 수 있어요.")
+        self.btn_split.toggled.connect(self._set_split)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         row = QHBoxLayout()
@@ -740,13 +759,14 @@ class VitalEditor(QWidget):
             chk = None
             if key in self.HEAD:
                 sw = self.OWNER[key]
-                chk = self.switches[sw] = QCheckBox(title)
+                chk = self.switches[sw] = night.LedCheck(title, theme.NIGHT_GLOW[key])
                 chk.toggled.connect(lambda on, sw=sw: self.on_switch(sw, on))
-            k = self.knobs[key] = Knob(title, 0 if log else lo, self.TOP if log else hi, size=62,
+            k = self.knobs[key] = Knob(title, 0 if log else lo, self.TOP if log else hi, size=68,
                                        title_w=chk,
                                        fmt=(lambda v, key=key: _hz(self.value(key, v))) if log else
-                                       self._bass_text if key == "bass" else None)
-            k.setToolTip(tip)
+                                       self._bass_text if key == "bass" else self._drive_text if key == "drive" else str if key == "soft" else None)
+            k.dial.glow = theme.NIGHT_GLOW[key]
+            quick_tip(k).setToolTip(tip)
             if log:                                      # 스크롤 한 칸 = 0.1 kHz
                 k.dial.setSingleStep(self.TOP // 40)     # 눈금이 다른 노브만큼만 촘촘하게
                 k.dial.on_step = lambda n, k=k, key=key: k.dial.setValue(self.pos(key, self.value(key, k.dial.value()) + 100 * n))
@@ -754,7 +774,9 @@ class VitalEditor(QWidget):
                 k.dial.snap = 3                          # 끌 때 가운데에 잘 멈추게
                 k.dial.mark = vital.BASS_FLAT
             elif key == "drive":
-                k.dial.mark = vital.DRIVE_REAL
+                k.dial.snap = 3
+            elif key == "soft":
+                k.hide()
             k.dial.valueChanged.connect(lambda v, key=key: self._set(key, v))
             row.addWidget(k, 1)
         lay.addLayout(row)
@@ -766,6 +788,29 @@ class VitalEditor(QWidget):
     @staticmethod
     def _bass_text(v: int) -> str:
         return "0" if not v else f"{'Soft' if v < 0 else 'Tight'} {abs(v)}"
+
+    @staticmethod
+    def _drive_text(v: int) -> str:
+        return f"{vital.drive_db(v):+.1f} dB" if v else "0 dB"
+
+    def _show_split(self, on: bool):
+        """Soft 노브를 보이고, Bass 노브를 Soft↔Tight 또는 Tight 만으로."""
+        self.split = on
+        self.btn_split.blockSignals(True)
+        self.btn_split.setChecked(on)
+        self.btn_split.blockSignals(False)
+        self.knobs["soft"].setVisible(on)
+        d = self.knobs["bass"].dial
+        d.blockSignals(True)
+        d.setRange(*vital.PARAMS["tight" if on else "bass"][1:3])
+        d.blockSignals(False)
+        d.snap, d.mark = (0, None) if on else (3, vital.BASS_FLAT)
+
+    def _set_split(self, on: bool):
+        if self.block is not None:
+            self.block.params["split"] = int(on)
+            self.load(self.block, self.on)
+            self.on_change(f"Split Bass {'켬' if on else '끔'}")
 
     @classmethod
     def value(cls, key: str, pos: int) -> float:
@@ -784,26 +829,218 @@ class VitalEditor(QWidget):
 
     def load(self, block: chains.Block, on: bool = True):
         """on = False: 다 꺼진 것으로 보임."""
-        self.block = block
+        self.block, self.on = block, on
         p = vital.clean(block.params)
+        self._show_split(bool(p["split"]))
         for key, k in self.knobs.items():
-            k.set(self.pos(key, p[key]))
+            k.set(self.pos(key, p["tight" if key == "bass" and self.split else key]))
         for sw, chk in self.switches.items():
             chk.blockSignals(True)
             chk.setChecked(on and bool(block.params.get(sw, 1)))
             chk.blockSignals(False)
+        self.btn_split.setEnabled(self.switches["bass_on"].isChecked())
         for key, k in self.knobs.items():
             use = [self.OWNER[key]] if key in self.OWNER else ["bass_on", "mid_hi_on", "harmonics_on"]      # Process
             k.dial.setEnabled(any(self.switches[s].isChecked() for s in use))
 
     def _set(self, key: str, pos: int):
         v = self.value(key, pos)
+        if key == "bass" and self.split:
+            key = "tight"
         if self.block is not None and self.block.params.get(key) != v:
             self.block.params[key] = v
             self._timer.start()
 
 
 PHON_MIN, PHON_MAX = 50, 90                  # 기준 음압 범위 (dB SPL)
+
+
+class DeepBassEditor(QWidget):
+    """딥 베이스: 세기 노브 + 어디까지 키울지 (10 · 20 · 40 Hz)."""
+    HZ = ((10, "맨 밑의 울림만 커져요"), (20, "서브베이스까지 커져요"), (40, "킥 · 베이스까지 커져요"))
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.on_change = lambda msg="": None
+        self.block: chains.Block | None = None
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(theme.SP3)
+        self.amount = Knob("세기", 0, 100, size=62)
+        quick_tip(self.amount.dial).setToolTip("맨 밑의 저음을 얼마나 키울지 정해요. 100% 는 약 12 dB 예요")
+        row.addWidget(self.amount, 1)
+        col = QVBoxLayout()
+        col.setSpacing(6)
+        group, self.hz = QButtonGroup(self), {}
+        for v, tip in self.HZ:
+            b = self.hz[v] = QToolButton()
+            b.setObjectName("chBox")
+            b.setText(f"{v} Hz")
+            quick_tip(b).setToolTip(tip)
+            b.setCheckable(True)
+            b.setFixedSize(54, 26)
+            b.clicked.connect(lambda _on, v=v: self._set("hz", v))
+            group.addButton(b)
+            col.addWidget(b)
+        col.addStretch(1)
+        row.addLayout(col, 1)
+        self.amount.dial.valueChanged.connect(lambda v: self._set("amount", int(v)))
+
+    def load(self, block: chains.Block):
+        self.block, p = block, block.params
+        self.amount.set(int(p.get("amount", 50)))
+        self.hz.get(int(p.get("hz", 20)), self.hz[20]).setChecked(True)
+
+    def _set(self, key: str, v):
+        if self.block is not None and self.block.params.get(key) != v:
+            self.block.params[key] = v
+            self.on_change("")
+
+
+class KnobsEditor(QWidget):
+    """노브만 있는 DSP. KNOBS: (값 이름, 최소, 최대, 이름, 단위, 스크롤 한 칸, 설명)."""
+    KIND = ""
+    KNOBS: tuple = ()
+    SIZE = 62
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.on_change = lambda msg="": None
+        self.block: chains.Block | None = None
+        self.row = QHBoxLayout(self)
+        self.row.setContentsMargins(0, 0, 0, 0)
+        self.row.setSpacing(theme.SP3)
+        self.knobs: dict[str, Knob] = {}
+        for key, lo, hi, name, unit, step, tip in self.KNOBS:
+            k = self.knobs[key] = Knob(name, lo, hi, unit, size=self.SIZE, step=step)
+            quick_tip(k.dial).setToolTip(tip)
+            k.dial.valueChanged.connect(lambda v, key=key: self._set(key, int(v)))
+            self.row.addWidget(k, 1)
+
+    def load(self, block: chains.Block):
+        self.block, base = block, chains.default_params(self.KIND)
+        for key, k in self.knobs.items():
+            k.set(int(block.params.get(key, base[key])))
+
+    def _set(self, key: str, v: int):
+        if self.block is not None and self.block.params.get(key) != v:
+            self.block.params[key] = v
+            self.on_change("")
+
+
+class VirtualBassEditor(KnobsEditor):
+    """가상 저음: 못 내는 저음 대신 배음."""
+    KIND = "virtualbass"
+    KNOBS = (("fc", 40, 200, "주파수", " Hz", 5, "이보다 낮은 저음을 살려요. 들으면서 저음이 가장 잘 느껴지는 곳에 맞추세요"),
+             ("harm", 0, 100, "배음", "%", 1, "저음 느낌을 얼마나 더할지. 너무 올리면 웅웅거려요"),
+             ("orig", 0, 100, "원래 저음", "%", 1, "원래 저음을 얼마나 남길지. 줄이면 작은 스피커가 덜 힘들어해요"))
+
+
+class DistortionLamp(QWidget):
+    """지금 소리에서 생기는 왜곡: 약 몇 % + 막대 불빛."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.pct, self.live = 0.0, False
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+        self.value_lb = QLabel("")
+        self.value_lb.setStyleSheet("font-weight: 700; font-size: 15px;")
+        self.bar = night.LedBar()
+        rows = [QHBoxLayout() for _ in range(2)]
+        for row, a, b in ((rows[0], muted_label("왜곡"), self.value_lb), (rows[1], muted_label("자연스러움"), muted_label("찌그러짐"))):
+            row.setContentsMargins(4, 0, 4, 0)
+            row.addWidget(a)
+            row.addStretch(1)
+            row.addWidget(b)
+        lay.addStretch(1)
+        lay.addLayout(rows[0])
+        lay.addWidget(self.bar)
+        lay.addLayout(rows[1])
+        lay.addStretch(1)
+        self.setFixedWidth(self.bar.width())
+        quick_tip(self).setToolTip("지금 소리 크기에서 새로 생기는 배음이 약 몇 % 인지예요. 소리가 없으면 보통 음악 크기로 어림해요.\n"
+                                   "초록: 자연스러운 정도\n주황: 거칠게 느껴질 수 있어요\n빨강: 찌그러져 들려요")
+
+    def steps(self) -> int:
+        """켤 칸 수: 초록 끝 = LAMPS[0] %, 주황 끝 = LAMPS[1] %, 빨강 끝 = 그 두 배."""
+        lo, hi = tube.LAMPS
+        a, b, c = self.bar.COLORS
+        p = self.pct
+        n = p / lo * a if p < lo else a + (p - lo) / (hi - lo) * b if p < hi else a + b + (p - hi) / hi * c
+        return min(a + b + c, math.floor(n) + 1 if p else 0)
+
+    def show_pct(self, pct: float, live: bool):
+        self.pct, self.live = pct, live
+        text = "0%" if not pct else "0.1% 미만" if pct < 0.1 else f"약 {pct:.1f}%" if pct < 10 else f"약 {pct:.0f}%"
+        if self.value_lb.text() != text:
+            self.value_lb.setText(text)
+        self.bar.set_steps(self.steps())
+
+
+class TubeEditor(KnobsEditor):
+    """딸깍 진공관: [따뜻함] [진공관] [왜곡] [또렷함]. 진공관은 소리와 왜곡이 클수록 밝음."""
+    KIND = "tube"
+    SIZE = 86
+    KNOBS = (("warm", 0, 100, "따뜻함", "%", 1, "배음을 더해요 (주로 2차). 큰 소리는 부드럽게 눌려요.\n30 안팎이 자연스럽고, 많이 올리면 거칠어지고 맨 위 고음이 살짝 어두워져요"),
+             ("clear", 0, 100, "또렷함", "%", 1, "음색(FR)만 바꿔요. 6 kHz 둘레를 넓게 올려서 윤곽이 또렷해져요.\n이것만 켜면 배음은 안 생겨요. 많이 올리면 쏘는 소리가 나요"))
+    IDLE = 0.14                        # 켜져 있지만 소리가 없을 때의 밝기
+    HOLD_S = 0.4                       # 순간순간 바뀌면 못 읽어서 천천히 따라감
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        for key, k in self.knobs.items():
+            k.dial.glow = theme.NIGHT_GLOW[key]
+            self.row.setAlignment(k, Qt.AlignmentFlag.AlignVCenter)      # 창이 높아도 숫자와 이름이 안 벌어지게
+        self.window_w, self.lamp = night.TubeWindow(), DistortionLamp()
+        self.row.insertWidget(1, self.window_w, 3)
+        self.row.insertWidget(2, self.lamp)
+        self._loud = 0.0                              # 불빛용: 소리 크기 0 ~ 1 (빨리 따라감)
+        self.db: float | None = None                  # 지금 소리의 평균 크기 (모르면 None)
+        self._shown = 0.0
+
+    def load(self, block: chains.Block):
+        super().load(block)
+        self.show_lamp()
+
+    def _set(self, key: str, v: int):
+        super()._set(key, v)
+        self.show_lamp()
+
+    def set_peak(self, peak: float | None, now: float):
+        """미터가 준 출력 피크 (선형)."""
+        if peak is None or peak < 1e-3:
+            self._loud = 0.0
+            self._glow()
+            if self.db is not None and now - self._shown > 1.5:
+                self.db = None
+                self.show_lamp()
+            return
+        db = 20 * math.log10(peak) - tube.CREST_DB
+        self.db = db if self.db is None else self.db + (db - self.db) * (0.25 if db > self.db else 0.03)
+        loud = min(1.0, max(0.0, (db + 52) / 40))
+        self._loud += (loud - self._loud) * (0.5 if loud > self._loud else 0.15)
+        self._glow()
+        if now - self._shown > self.HOLD_S:
+            self._shown = now
+            self.show_lamp()
+
+    def _on(self) -> bool:
+        return self.block is not None and self.block.enabled and self.isEnabled()
+
+    def _glow(self):
+        if not self._on():
+            self.window_w.set_glow(0.0)
+        elif not self._loud:
+            self.window_w.set_glow(self.IDLE)
+        else:
+            self.window_w.set_glow(self.IDLE + 0.36 * self._loud + 0.5 * min(1.0, self.lamp.pct / tube.LAMPS[1]))
+
+    def show_lamp(self):
+        p = self.block.params if self.block is not None else {}
+        self.lamp.show_pct(tube.distortion(p, tube.USUAL_DB if self.db is None else self.db) if self._on() else 0.0, self.db is not None)
+        self._glow()
 
 
 class DeEsserEditor(QWidget):
@@ -817,9 +1054,9 @@ class DeEsserEditor(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         row = QHBoxLayout()
         self.amount = Knob("세기", 0, 100, size=64)
-        self.amount.dial.setToolTip("올릴수록 작은 'ㅅ' 소리까지, 더 많이 줄여요. 너무 올리면 발음이 뭉개지고 심벌이 어두워져요")
+        quick_tip(self.amount.dial).setToolTip("올릴수록 작은 'ㅅ' 소리까지, 더 많이 줄여요. 너무 올리면 발음이 뭉개지고 심벌이 어두워져요")
         self.freq = Knob("주파수", 40, 100, fmt=lambda v: _hz(v * 100), size=64)
-        self.freq.dial.setToolTip("쏘는 소리가 있는 곳. 남자 목소리는 5~6 kHz, 여자 목소리는 7~8 kHz 쯤이에요")
+        quick_tip(self.freq.dial).setToolTip("쏘는 소리가 있는 곳. 남자 목소리는 5~6 kHz, 여자 목소리는 7~8 kHz 쯤이에요")
         row.addWidget(self.amount)
         row.addWidget(self.freq)
         lay.addLayout(row)

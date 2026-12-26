@@ -2,10 +2,9 @@
 
 단축키 (Windows RegisterHotKey, 앱이 켜져 있는 동안):
   Ctrl+Alt+E  전역 EQ 켜기/끄기
-  Ctrl+Alt+V  VST 바이패스 켜기/끄기
+  Ctrl+Alt+V  VST/DSP 바이패스 켜기/끄기
   Ctrl+Alt+P  지금 듣는 장치의 프로필 블록을 돌아가며 (실시간 → 저장된 프로필 1 → 2 → … → 실시간)
-  Ctrl+Alt+1~9  지금 듣는 장치의 모드 (장치에 모드가 없으면 '모든 장치'의 모드)
-  모드에 직접 정한 키  어느 장치를 듣든 그 모드 (core/shortcut.py)
+  모드에 정한 키  어느 장치를 듣든 그 모드 (core/shortcut.py)
 """
 from __future__ import annotations
 
@@ -25,7 +24,6 @@ HOTKEYS = (  # (id, 가상 키, 이름, 동작 이름)
     (0xD002, ord("V"), "Ctrl+Alt+V", "toggle_bypass"),
     (0xD003, ord("P"), "Ctrl+Alt+P", "cycle_profile"),
 )
-MODE_KEY, MODE_KEYS = 0xD010, 9                      # Ctrl+Alt+1~9: 지금 듣는 장치의 모드 (모드를 만든 만큼만 등록)
 OWN_KEY = 0xD100                                     # 모드에 직접 정한 단축키 (이 번호부터 차례로)
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE = "DDALKKAK_EQ"
@@ -90,8 +88,7 @@ class Hotkeys:
     def __init__(self, on_hotkey):
         self.registered: list[int] = []
         self.failed: list[str] = []
-        self.modes = 0                                # 모드 단축키 개수 (Ctrl+Alt+1 부터)
-        self.own: tuple = ()                          # 직접 정한 것 ((모드 id, "Ctrl+Shift+1"), …)
+        self.own: tuple = ()                          # 모드에 정한 것 ((모드 id, "Ctrl+Shift+1"), …)
         self._filter = _HotkeyFilter(on_hotkey)
         self._installed = False
 
@@ -105,10 +102,7 @@ class Hotkeys:
             QCoreApplication.instance().installNativeEventFilter(self._filter)
             self._installed = True
         self.failed = []
-        taken = {k for _m, k in self.own}
         keys = [(h, MOD_CONTROL | MOD_ALT, vk, n) for h, vk, n, _a in HOTKEYS]
-        keys += [(MODE_KEY + i, MOD_CONTROL | MOD_ALT, ord("1") + i, n) for i in range(min(self.modes, MODE_KEYS))
-                 if (n := f"Ctrl+Alt+{i + 1}") not in taken]
         keys += [(OWN_KEY + i, *got, k) for i, (_m, k) in enumerate(self.own) if (got := shortcut.parse(k))]
         for hid, mods, vk, name in keys:
             if ctypes.windll.user32.RegisterHotKey(None, hid, mods | MOD_NOREPEAT, vk):
@@ -167,10 +161,10 @@ class Tray(QObject):
         self.hotkeys.unregister()
         return []
 
-    def set_modes(self, n: int, own: tuple = ()):
-        """모드 개수 · 직접 정한 키가 바뀜 → 그만큼만 단축키를 잡아 둠 (안 쓰는 키는 다른 프로그램이 쓰게)."""
-        if (n, own) != (self.hotkeys.modes, self.hotkeys.own):
-            self.hotkeys.modes, self.hotkeys.own = n, own
+    def set_modes(self, own: tuple):
+        """모드에 정한 키 ((모드 id, 키), …) 가 바뀜 → 그 키만 잡아 둠."""
+        if own != self.hotkeys.own:
+            self.hotkeys.own = own
             if self.hotkeys.registered:                # 단축키를 켜 둔 동안만 (처음에는 start 가)
                 self.hotkeys.register()
 
@@ -205,7 +199,7 @@ class Tray(QObject):
     def toggle_bypass(self):
         if self._installed():
             on = self.w.toggle_bypass()
-            self.notify("VST 바이패스 켬" if on else "VST 바이패스 끔")
+            self.notify("VST/DSP 바이패스 켬" if on else "VST/DSP 바이패스 끔")
 
     def cycle_profile(self):
         if not self._installed():
@@ -215,12 +209,6 @@ class Tray(QObject):
         if name is None:
             return self.notify("바꿀 다른 프로필이 없어요" if had else "듣는 장치에 걸려 있는 개인화 프로필이 없어요")
         self.notify("프로필: " + (name or "Auto EQ"))
-
-    def use_mode(self, i: int):
-        if not self._installed():
-            return
-        name = self.w.mode_at(i)
-        self.notify(f"모드: {name}" if name else f"듣는 장치에 {i + 1}번 모드가 없어요")
 
     def use_own(self, mode_id: str):
         if not self._installed():
@@ -249,8 +237,6 @@ class Tray(QObject):
         for h, _vk, _name, action in HOTKEYS:
             if h == hid:
                 getattr(self, action)()
-        if 0 <= hid - MODE_KEY < MODE_KEYS:
-            self.use_mode(hid - MODE_KEY)
         if 0 <= hid - OWN_KEY < len(self.hotkeys.own):
             self.use_own(self.hotkeys.own[hid - OWN_KEY][0])
 
@@ -289,8 +275,8 @@ class Tray(QObject):
             dev = self.w._listening()
             if chains.mode_chain(s, dev) is not None:
                 self.w._mode_menu(m.addMenu("모드"), dev)
-            if any(True for _ in s.blocks("vst")):
-                act(m, f"VST 바이패스\t{keys['toggle_bypass']}", self.toggle_bypass, s.vst_bypass)
+            if any(b.kind == "vst" or b.kind in chains.DSP_KINDS and b.kind != "level" for _c, b in s.blocks()):
+                act(m, f"VST/DSP 바이패스\t{keys['toggle_bypass']}", self.toggle_bypass, s.vst_bypass)
         m.addSeparator()
         act(m, "개인화 보정 열기", lambda: self.w.open_calibration())
         act(m, "가사 작은 창", self.w.lyrics.toggle_mini, self.w.lyrics.mini_on())

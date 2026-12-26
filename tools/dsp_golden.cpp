@@ -1,5 +1,5 @@
-// 폰 앱 시험용: 정해진 소리를 엔진의 Vital DSP · 디에서에 통과시킨 값을 그대로 적음 (tools/make_dsp_golden.py 가 빌드해서 부름).
-// 입력 한 줄 = 'V' + 값 12개 (VitalParams 차례) 또는 'D' + 세기 · 주파수 · 들어오는 크기, 출력 한 줄 = 고른 샘플 (좌우 번갈아)
+// 폰 앱 시험용: 정해진 소리를 엔진의 딸깍 인핸서 · 디에서에 통과시킨 값을 그대로 적음 (tools/make_dsp_golden.py 가 빌드해서 부름).
+// 입력 한 줄 = 'V' + 값 14개 (VitalParams 차례) 또는 'D' + 세기 · 주파수 · 들어오는 크기, 출력 한 줄 = 고른 샘플 (좌우 번갈아)
 #include "../engine/core/DeEsser.h"
 #include "../engine/core/Vital.h"
 #include <cmath>
@@ -50,8 +50,8 @@ int main()
 			DeEss(a, f, g);
 			continue;
 		}
-		if (scanf("%lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf", &p.process, &p.bass, &p.bassComp, &p.midHi, &p.lcFreq, &p.lcGain,
-		&p.expander, &p.harmonics, &p.compDrive, &p.midHiOn, &p.bassOn, &p.gainDb) != 12)
+		if (scanf("%lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf", &p.process, &p.bass, &p.bassComp, &p.midHi, &p.lcFreq, &p.lcGain,
+		&p.expander, &p.harmonics, &p.drive, &p.midHiOn, &p.bassOn, &p.split, &p.soft, &p.gainDb) != 14)
 			return 1;
 		ddk::VitalProcessor v;
 		v.Init(p, 48000, 2, {{0, 1}});

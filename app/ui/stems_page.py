@@ -532,7 +532,7 @@ class StemsPage(QWidget):
         return max(got) / 1000 if got else d["delay"] / 1000 if d else 0.0
 
     def delay_s(self) -> float:
-        """지금 소리가 늦게 나오는 만큼 (초): 스템을 나누는 중이면 그만큼, 아니면 곡 음량 맞춤이 늦추는 만큼 — 가사 싱크용."""
+        """지금 소리가 늦게 나오는 만큼 (초): 스템을 나누는 중이면 그만큼, 아니면 자동 노멀라이즈가 늦추는 만큼 — 가사 싱크용."""
         return self.live_delay() if self.splitting() else self.win.level.delay_s()
 
     def splitting(self) -> bool:

@@ -70,7 +70,7 @@ PC ⚙ 설정 → 폰 앱 → '폰 리모컨 허용'을 켜면 (처음엔 꺼짐
 
 - `now`: `{title, artist, playing, pos, duration, rate, can_seek, can_prev, can_next, can_toggle, shuffle, can_shuffle, repeat, repeats, cover}` (`repeat` = off · all · one, `repeats` = 고를 수 있는 것 — 앱이 반복을 모르면 off · one, 아예 안 되면 빈 목록. 초, `duration` 0 = 모름), 재생 중인 앱이 없으면 null. `wait`: 막 켜서 아직 모름
 - `volume`: `{level: 0~100, mute, device}` — Windows 볼륨. 지금 소리가 나는 장치 (못 읽으면 null)
-- `modes`: `{where, on, list:[{id, name}]}` — 듣는 장치의 모드 (단축키 Ctrl+Alt+1~9 와 같은 것)
+- `modes`: `{where, on, list:[{id, name}]}` — 듣는 장치의 모드 (없으면 '모든 장치'의 모드)
 - `do`: `toggle` · `prev` · `next` · `seek`(초) · `shuffle`(true/false) · `repeat`(off/all/one) · `volume`(0~100) · `mute`(true/false) · `mode`(모드 id)
 
 ## 3. 묶음 JSON (`format: "ddalkkak-mobile"`, `version: 1`)

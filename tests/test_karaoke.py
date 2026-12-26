@@ -202,7 +202,20 @@ def test_rounds():
     r.finish(t, 1.0)
     assert r.due(t + 3)[2:] == ("라", True)
     r.push(None, 1.0, t + 1)
+    r.push(None, 1.0, t + 1.5 + r.GONE_S)
     assert r.due(t + 9) is None and r.id == ""
+    # 재생 정보가 잠깐 비었다 돌아옴 (브라우저 · 앱이 막 바뀐 때): 부르던 곡을 이어서 셈
+    r = K.Rounds()
+    t = play("마", 0, 70, 3000.0)
+    r.push(None, 1.0, t)
+    r.push(None, 1.0, t + 0.5)
+    t = play("마", 71, 99, t + 1)
+    assert r.whole() and r.due(t + 9) is None and abs(r.start - 3001) < 0.2
+    r.push(None, 1.0, t)
+    assert r.id and r.due(t + 9) is None
+    r.push(None, 1.0, t + r.GONE_S + 0.1)
+    a, b, title, whole = r.due(t + 9)
+    assert title == "마" and whole and abs(b - (t + 1)) < 0.2 and r.id == "", "정말 꺼졌으면 비기 시작한 때에서 자름"
 
 
 def test_session():
@@ -239,6 +252,66 @@ def test_session():
     n = len(s.mine.frames)
     time.sleep(0.15)
     assert len(s.mine.frames) == n and Mic.closed == 2, "스레드가 끝나고 공유 메모리도 닫음"
+
+
+def test_mic_back():
+    """마이크가 빠졌다 돌아오면 이어서 (그때까지의 점수는 그대로). 음소거된 마이크 · 막힌 마이크는 알기 쉽게."""
+    log, state = [], {"plugged": True, "x": np.full(R // 10, 0.1, np.float32)}
+
+    class Mic:
+        def __init__(self, name):
+            if not state["plugged"]:
+                raise OSError("마이크를 찾지 못했어요")
+            log.append(name)
+
+        def take(self):
+            return (state["x"], time.monotonic(), R) if state["plugged"] else None
+
+        def close(self):
+            log.append("닫음")
+
+    class Tap:
+        read = close = lambda *a: None
+
+    def wait(ok):
+        end = time.time() + 5
+        while not ok() and time.time() < end:
+            time.sleep(0.02)
+        assert ok()
+    refresh, K.audio_devices.refresh = K.audio_devices.refresh, lambda force=False: True
+    s = K.Session(Tap, Mic)
+    s.QUIET_S = s.MUTE_S = 0.2
+    try:
+        assert not s.reopen(), "안 켰으면 안 엶"
+        s.start("유믹")
+        wait(lambda: len(s.mine.frames) > 5)
+        frames, since = s.mine.frames, s.since
+        state["plugged"] = False
+        wait(lambda: s.lost and s.error)
+        assert not s.reopen() and s.running and s.lost, "아직 안 꽂음"
+        state["plugged"] = True
+        n = len(frames)
+        assert s.reopen()
+        wait(lambda: not s.error and not s.lost and len(s.mine.frames) > n)
+        assert s.mine.frames is frames and s.since == since and log == ["유믹", "닫음", "유믹"]
+        assert not s.muted
+        s.stop()
+        assert log[-1] == "닫음" and not s.reopen()
+        state["x"] = np.zeros(R // 10, np.float32)
+        s.start("유믹")
+        wait(lambda: s.muted)
+        assert not s.error and not s.lost
+        state["x"] = np.full(R // 10, 0.1, np.float32)
+        wait(lambda: not s.muted)
+        state["x"] = np.zeros(R // 10, np.float32)
+        time.sleep(0.5)
+        assert not s.muted, "한 번이라도 소리가 났으면 음소거가 아님 (안 부를 때 0 을 보내는 마이크)"
+    finally:
+        s.stop()
+        K.audio_devices.refresh = refresh
+    assert "개인 정보" in K.why_no_mic(RuntimeError("Error", -9999, (2, -2147024891, "")))
+    assert "다른 앱" in K.why_no_mic(RuntimeError("Error", -9999, (2, -2004287478, "")))
+    assert K.why_no_mic(OSError("없어요")) == "없어요" and K.why_no_mic(ValueError()) == "ValueError"
 
 
 def test_new_mic():

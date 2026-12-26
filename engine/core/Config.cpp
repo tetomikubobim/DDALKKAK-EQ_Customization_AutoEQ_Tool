@@ -238,6 +238,18 @@ private:
 			HandleVital(params);
 		else if (cmd == L"DeEsser")
 			HandleDeEsser(params);
+		else if (cmd == L"Tube")
+		{
+			Op op = MakeOp(Op::Kind::Tube, cmd, params);
+			if (ReadNumbers(op, {{L"warm", &op.tube.warm}, {L"clear", &op.tube.clear}}))
+				Push(op);
+		}
+		else if (cmd == L"BassHarmonics")
+		{
+			Op op = MakeOp(Op::Kind::BassHarmonics, cmd, params);
+			if (ReadNumbers(op, {{L"freq", &op.bassHarmonics.freq}, {L"amount", &op.bassHarmonics.amount}, {L"original", &op.bassHarmonics.original}}))
+				Push(op);
+		}
 		else if (cmd == L"KeyShift")
 			HandleKeyShift(params);
 		else if (cmd == L"LevelMatch")
@@ -473,14 +485,15 @@ private:
 		Push(op);
 	}
 
-	// "Process 50 Bass -30 …" (이름 값 …, 순서 자유, 빠진 것은 기본값)
+	// "Process 40 Bass -12 …" (이름 값 …, 순서 자유, 빠진 것은 기본값)
 	void HandleVital(const std::wstring& params)
 	{
 		Op op = MakeOp(Op::Kind::Vital, L"VitalDSP", params);
 		VitalParams& p = op.vital;
 		const std::pair<const wchar_t*, double*> keys[] = {{L"process", &p.process}, {L"bass", &p.bass}, {L"basson", &p.bassOn},
 			{L"basscomp", &p.bassComp}, {L"midhi", &p.midHi}, {L"midhion", &p.midHiOn}, {L"lcfreq", &p.lcFreq}, {L"lcgain", &p.lcGain},
-			{L"expander", &p.expander}, {L"harmonics", &p.harmonics}, {L"compdrive", &p.compDrive}, {L"gain", &p.gainDb}};
+			{L"expander", &p.expander}, {L"harmonics", &p.harmonics}, {L"drive", &p.drive}, {L"split", &p.split},
+			{L"soft", &p.soft}, {L"gain", &p.gainDb}};
 		std::vector<std::wstring> w = SplitWs(params);
 		for (size_t i = 0; i + 1 < w.size(); i += 2)
 		{
@@ -522,6 +535,27 @@ private:
 				Diag(Diagnostic::Level::Warning, L"DeEsser: unknown parameter " + w[i]);
 		}
 		Push(op);
+	}
+
+	// "이름 숫자 이름 숫자 …". 숫자가 아니면 오류로 적고 false
+	bool ReadNumbers(const Op& op, const std::vector<std::pair<std::wstring, double*>>& to)
+	{
+		const std::vector<std::wstring> w = SplitWs(op.params);
+		for (size_t i = 0; i + 1 < w.size(); i += 2)
+		{
+			double v;
+			if (!ParseNumber(w[i + 1], v) || !std::isfinite(v))
+			{
+				Diag(Diagnostic::Level::Error, op.command + L": number expected after " + w[i]);
+				return false;
+			}
+			const auto it = std::find_if(to.begin(), to.end(), [&](const auto& t) { return t.first == Lower(w[i]); });
+			if (it == to.end())
+				Diag(Diagnostic::Level::Warning, op.command + L": unknown parameter " + w[i]);
+			else
+				*it->second = v;
+		}
+		return true;
 	}
 
 	// "Semitones -2" (-12 ~ 12, 0 = 같은 만큼 늦추기만)

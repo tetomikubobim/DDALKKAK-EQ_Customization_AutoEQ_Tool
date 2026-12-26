@@ -56,7 +56,7 @@ class PhoneRemote(QObject):
             self.w.lyrics.keep_watching("remote", False)
 
     def feed(self):
-        """지금 듣는 장치의 모드와 장치 이름 (단축키 Ctrl+Alt+1~9 가 바꾸는 것과 같은 모드)."""
+        """지금 듣는 장치의 모드와 장치 이름 (그 장치에 없으면 '모든 장치'의 모드)."""
         w = self.w
         self.remote.set_devices((d.id, d.name, bool(d.default), bool(d.attached)) for d in w.devices)
         c = chains.mode_chain(w.setup, w._listening()) if w.info.installed else None

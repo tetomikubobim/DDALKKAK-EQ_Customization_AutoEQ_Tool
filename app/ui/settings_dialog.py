@@ -71,7 +71,7 @@ class EnginePanel(QWidget):
         app = Card("프로그램")
         self.chk_tray = QCheckBox("창을 닫으면 트레이로")
         self.chk_boot = QCheckBox("Windows 시작 시 트레이로 실행")
-        self.chk_keys = QCheckBox("단축키  Ctrl+Alt+E 켜기/끄기 · V VST 바이패스 · P 프로필 돌리기 · 1~9 모드")
+        self.chk_keys = QCheckBox("단축키  Ctrl+Alt+E 켜기/끄기 · V VST/DSP 바이패스 · P 프로필 돌리기 · 모드에 정한 키")
         app.body.addWidget(self.chk_tray)
         app.body.addWidget(self.chk_boot)
         app.body.addWidget(self.chk_keys)

@@ -12,7 +12,7 @@ KEYS = {**{c: chr(c) for c in (*range(0x30, 0x3A), *range(0x41, 0x5B))}, **{0x60
         0x20: "Space", 0x21: "PageUp", 0x22: "PageDown", 0x23: "End", 0x24: "Home", 0x25: "←", 0x26: "↑", 0x27: "→", 0x28: "↓", 0x2D: "Insert",
         0xBA: ";", 0xBB: "=", 0xBC: ",", 0xBD: "-", 0xBE: ".", 0xBF: "/", 0xC0: "`", 0xDB: "[", 0xDC: "\\", 0xDD: "]", 0xDE: "'"}
 VKS = {v: k for k, v in KEYS.items()}
-FIXED = {"Ctrl+Alt+E": "전역 EQ 켜기/끄기", "Ctrl+Alt+V": "VST 바이패스", "Ctrl+Alt+P": "프로필 돌리기"}
+FIXED = {"Ctrl+Alt+E": "전역 EQ 켜기/끄기", "Ctrl+Alt+V": "VST/DSP 바이패스", "Ctrl+Alt+P": "프로필 돌리기"}
 
 
 def text(mods: int, vk: int) -> str:

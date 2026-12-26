@@ -80,8 +80,8 @@ class ResultCard(QWidget):
     def age(self) -> float:
         return time.monotonic() - self._t0
 
-    def show_score(self, s: karaoke.Score, title: str, again: bool, auto: bool, wait: bool = False):
-        """auto = 저절로 닫힘, wait = 곡을 멈춰 두고 기다리는 중 (누르면 다음 곡)."""
+    def show_score(self, s: karaoke.Score, title: str, again: bool, auto: bool, wait: bool = False, more: bool = True):
+        """auto = 저절로 닫힘, wait = 곡을 멈춰 두고 기다리는 중 (누르면 다음 곡. more = False 면 다음 곡 단추가 없는 앱이라 이어서 틂)."""
         self.score, self.title = s, title
         self._t0 = time.monotonic() - (COUNT_S if s.tier == karaoke.NONE else 0.0)
         self._pic = QPixmap(str(assets_dir() / "ui" / "karaoke" / f"{s.tier}.png"))
@@ -89,7 +89,7 @@ class ResultCard(QWidget):
         many, rain = CONFETTI.get(s.tier, 0), RAIN.get(s.tier, 0)
         self._bits = [(g.random(), g.random(), g.uniform(0.6, 1.4), g.random() * math.tau, g.randrange(len(theme.KARA_CONFETTI))) for _ in range(many or rain)]
         self.btn_again.setVisible(again)
-        self.btn_close.setText("다음 곡  ▶" if wait else "닫기")
+        self.btn_close.setText("닫기" if not wait else "다음 곡  ▶" if more else "이어서 틀기  ▶")
         self.show()
         self.raise_()
         self._place()

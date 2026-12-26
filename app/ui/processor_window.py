@@ -392,8 +392,8 @@ class ProcessorWindow(QMainWindow):
         role(self.btn_add, "primary")
         self.btn_remove = QPushButton("삭제")
         role(self.btn_remove, "ghost")
-        self.chk_bypass = QCheckBox("VST 바이패스")
-        self.chk_bypass.setToolTip("VST 플러그인을 한꺼번에 바이패스해요 — 켜면 플러그인 없이 원래 소리 (Ctrl+Alt+V)")
+        self.chk_bypass = QCheckBox("VST/DSP 바이패스")
+        self.chk_bypass.setToolTip("VST 플러그인과 DSP 탭의 DSP 를 한꺼번에 빼고 들어요 (Ctrl+Alt+V).\n자동 노멀라이즈는 계속 걸려요")
         bc.body.addLayout(button_row(self.btn_add, self.btn_remove, None, self.chk_bypass))
 
         self.detail = Card("블록 설정")
@@ -428,7 +428,7 @@ class ProcessorWindow(QMainWindow):
         lower.addWidget(self._detail_host)
         lower.setStretchFactor(0, 3)
         lower.setStretchFactor(1, 5)
-        bc.setMinimumWidth(306)
+        bc.setMinimumWidth(336)
         self.detail.setMinimumWidth(360)
         self.split = QSplitter(Qt.Orientation.Vertical)
         self.split.setObjectName("mainSplit")
@@ -475,7 +475,7 @@ class ProcessorWindow(QMainWindow):
         # ---- 스템 탭 (보컬 · 드럼 · 베이스 · 나머지 따로) ----
         from .stems_page import StemsPage
         from .level_match import LevelMatch
-        self.level = LevelMatch(self)                         # 곡 음량 맞춤
+        self.level = LevelMatch(self)                         # 자동 노멀라이즈
         self.stems = StemsPage(self)
         self._stems_tab = self.add_page("스템EQ", self.stems, scroll=True)
         # ---- 가사 탭 (지금 재생 중인 곡) ----
@@ -938,14 +938,18 @@ class ProcessorWindow(QMainWindow):
         if self.info.installed:
             first = not (chains.folder_of(self.info) / chains.CHAINS_JSON).is_file()
             before = next((b.params["ae"] for _c, b in self.setup.blocks("profile") if b.params.get("ae")), None)
+            kara = self.setup.mr, self.setup.key, self.setup.ahead      # 노래방 중에 설정 창을 닫음 · 백업을 되살림: 노래방은 그대로
             self.setup = chains.load(self.info)
             if first and before:                        # 엔진을 설치하기 전에 불러온 측정은 그대로 이어 씀
                 b = next((b for _c, b in self.setup.blocks("profile") if b.params.get("ae") == {}), None)
                 if b is not None:
                     b.params["ae"] = before
             expanded = self.auto_expand_presets()       # 파일 통째 프리셋 → 한 블록 (안의 내용은 설정에서 바로)
-            if self.setup.vital_ab or self.setup.ai_ab or self.setup.raw_ab or self.setup.mr:     # 원음과 비교 · 노래방 중에 앱이 꺼졌음 → 원래대로
-                self.setup.vital_ab, self.setup.ai_ab, self.setup.raw_ab, self.setup.mr, expanded = False, "", False, 0.0, True
+            if self.setup.ai_ab or self.setup.raw_ab or self.setup.mr:     # 원음과 비교 · 노래방 중에 앱이 꺼졌음 → 원래대로
+                self.setup.ai_ab, self.setup.raw_ab, self.setup.mr, expanded = "", False, 0.0, True
+            if any(kara):
+                self.setup.mr, self.setup.key, self.setup.ahead = kara
+                expanded = True
             if self.setup.rescued:                      # 설정 파일이 깨져 있었음 → 되살린 것을 바로 저장하고 알림
                 expanded, why = True, self.setup.rescued
                 QTimer.singleShot(0, lambda: QMessageBox.information(self, "설정을 되살렸어요", why + "\n\n"
@@ -1742,7 +1746,6 @@ class ProcessorWindow(QMainWindow):
                 self._restyle_rows()
         self.chk_bypass.blockSignals(True)
         self.chk_bypass.setChecked(self.setup.vst_bypass)
-        self.chk_bypass.setEnabled(any(True for _ in self.setup.blocks("vst")))
         self.chk_bypass.blockSignals(False)
         self._show_detail()
         self._refresh_chain_view()
@@ -1823,7 +1826,7 @@ class ProcessorWindow(QMainWindow):
 
     def _fill_plugin_menu(self, sub: QMenu, target: chains.Block | None):
         """설치된 플러그인 목록 + 파일에서 찾기. target 이 있으면 그 블록의 플러그인을 바꿈."""
-        found = engine_ctl.scan_plugins()
+        found = engine_ctl.menu_plugins(engine_ctl.scan_plugins())
         for p in found[:60]:
             sub.addAction(engine_ctl.plugin_display_name(p), lambda p=p: self.add_plugin(p, target))
         if found:
@@ -1915,6 +1918,7 @@ class ProcessorWindow(QMainWindow):
         self._show_detail()
         self.dsp.refresh()
         self._changed(f"기준 볼륨 {b.params['ref_db']:.1f} dB · 기준 음압 {b.params['phon']:.0f} dB 로 맞췄어요" if ok else "")
+        self._show_mode()
 
     def show_dsp(self):
         self.tabs.setCurrentIndex(self._dsp_tab)
@@ -2816,7 +2820,7 @@ class ProcessorWindow(QMainWindow):
         self.setup.vst_bypass = bool(on)
         self._fill_blocks()
         self.apply(quiet=True)
-        toast(self, "VST 바이패스 켬" if on else "VST 바이패스 끔")
+        toast(self, "VST/DSP 바이패스 켬" if on else "VST/DSP 바이패스 끔")
 
     def apply(self, quiet: bool = False) -> bool:
         """체인 전체를 엔진 설정으로 (방 보정 필터 만들기는 따로 스레드에서)."""
@@ -2884,10 +2888,10 @@ class ProcessorWindow(QMainWindow):
     def snap_text(self) -> str:
         """되돌리기에 남길 설정 (비교 · 노래방 중이라는 것은 빼고)."""
         s = self.setup
-        ab = s.vital_ab, s.ai_ab, s.raw_ab, s.mr
-        s.vital_ab, s.ai_ab, s.raw_ab, s.mr = False, "", False, 0.0
+        ab = s.ai_ab, s.raw_ab, s.mr
+        s.ai_ab, s.raw_ab, s.mr = "", False, 0.0
         text = s.to_json()
-        s.vital_ab, s.ai_ab, s.raw_ab, s.mr = ab
+        s.ai_ab, s.raw_ab, s.mr = ab
         return text
 
     def _remember(self):
@@ -2971,7 +2975,7 @@ class ProcessorWindow(QMainWindow):
         folder = chains.folder_of(self.info)
         try:
             s = chains.parse(Path(path).read_text("utf-8"), folder)
-            s.vital_ab, s.ai_ab, s.raw_ab, s.mr = False, "", False, 0.0
+            s.ai_ab, s.raw_ab, s.mr = "", False, 0.0
             self._save_timer.stop()
             cur = folder / chains.CHAINS_JSON
             if self.setup.to_json() != s.to_json():       # 아직 저장 안 한 것까지 남기고
@@ -3619,7 +3623,6 @@ class ProcessorWindow(QMainWindow):
         if s is None:
             return None
         c.enabled = True                                   # '블록 모두 끄기' 해 둔 장치여도 고른 모드가 들리게
-        self.setup.vital_ab = False
         self._fill_blocks()
         self.stems.tick()
         self._sync_spatial()
@@ -3648,11 +3651,6 @@ class ProcessorWindow(QMainWindow):
         """저절로 (프로그램에 따라 · 폰 리모컨) 모드를 바꿔도 되는 때."""
         return self.modes.editor is None and not (self._measuring or self.points.dragging or self.stems.points.dragging)
 
-    def mode_at(self, i: int) -> str | None:
-        """단축키 Ctrl+Alt+1~9: 지금 듣는 장치의 i 번째 모드로."""
-        c = chains.mode_chain(self.setup, self._listening())
-        return self.use_mode(c, c.modes[i].id) if c is not None and 0 <= i < len(c.modes) else None
-
     def _mode_menu(self, m: QMenu | None = None, device: str | None = None) -> QMenu:
         """모드 고르기 (왼쪽 띠 · 트레이): 그 장치의 모드, 이어서 '모든 장치'의 모드."""
         m = m or QMenu(self)
@@ -3662,10 +3660,8 @@ class ProcessorWindow(QMainWindow):
         for x in both:
             if len(both) > 1:
                 m.addAction(x.name if x.device else "모든 장치").setEnabled(False)
-            hot = x is chains.mode_chain(self.setup, self._listening())
-            for i, s in enumerate(x.modes):
-                key = s.key or (f"Ctrl+Alt+{i + 1}" if hot and i < 9 else "")
-                a = m.addAction(s.name.replace("&", "&&") + (f"\t{key}" if key else ""), lambda *_a, x=x, s=s: self.use_mode(x, s.id))
+            for s in x.modes:
+                a = m.addAction(s.name.replace("&", "&&") + (f"\t{s.key}" if s.key else ""), lambda *_a, x=x, s=s: self.use_mode(x, s.id))
                 a.setCheckable(True)
                 a.setChecked(s.id == x.mode)
         return m
@@ -3675,12 +3671,13 @@ class ProcessorWindow(QMainWindow):
         c = self._chain()
         c = c if c is not None and c.modes else self.setup.main_chain()
         s = chains.mode_of(c)
-        name = s.name if s is not None else "모드 고르기"
-        self.btn_mode.setText(self.btn_mode.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, 76).replace("&", "&&"))
-        self.btn_mode.setToolTip(f"모드: {name}" + (f" ({c.name if c.device else '모든 장치'})" if s is not None else "") + "\n누르면 다른 모드로 바꿔요")
+        name, dirty = s.name if s is not None else "모드 고르기", chains.mode_dirty(c)
+        self.btn_mode.setText(self.btn_mode.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, 66 if dirty else 76).replace("&", "&&") + (" *" if dirty else ""))
+        self.btn_mode.setToolTip(f"모드: {name}" + (f" ({c.name if c.device else '모든 장치'})" if s is not None else "")
+                                 + ("\n* 저장 안 한 것이 있어요 (모드 탭 → ⋯ → 지금 상태 저장)" if dirty else "") + "\n누르면 다른 모드로 바꿔요")
         self.btn_mode.setVisible(bool(c.modes))
         self.modes.refresh()
-        self.tray.set_modes(max(len(x.modes) for x in self.setup.chains), tuple((m.id, m.key) for x in self.setup.chains for m in x.modes if m.key))
+        self.tray.set_modes(tuple((m.id, m.key) for x in self.setup.chains for m in x.modes if m.key))
 
     def cycle_profile(self) -> str | None:
         name = chains.cycle_profile(self.setup, [f.stem for f in list_profiles()], self._listening())
@@ -3755,7 +3752,7 @@ class ProcessorWindow(QMainWindow):
         if ok:
             self._engine_old = None
             self._meter_reader.close()
-            self.apply(quiet=True)                      # 새 엔진이 읽는 눈금으로 설정을 다시 씀 (Vital DSP)
+            self.apply(quiet=True)                      # 새 엔진이 읽는 눈금으로 설정을 다시 씀 (딸깍 인핸서)
             wall = {"wallpaper32.exe", "wallpaper64.exe"} & (auto_mode.running() or set())      # 소리 서비스가 다시 시작되면 예전 연결을 붙들고 있음
             toast(self, "엔진을 새 버전으로 바꿨어요" + ("\n월페이퍼가 음악에 반응하지 않으면 월페이퍼 엔진을 껐다 켜 주세요" if wall else ""), 7000 if wall else 2200)
         self.updater.show_state()
@@ -3842,6 +3839,7 @@ class ProcessorWindow(QMainWindow):
                 self.meter_lb.setText("엔진\n업데이트\n필요")
                 self.meter_lb.setToolTip("설치된 엔진이 예전 버전이라 레벨을 안 보내요. 위의 '⬆ 엔진 업데이트'를 누르세요.")
         self.lyrics.set_levels(lv.out if lv is not None else None, lv.bands if lv is not None else None)
+        self.dsp.set_levels(lv)
         if lv is None:
             if self.meter.active:
                 self.meter.set_levels(None, None)
@@ -3867,8 +3865,8 @@ class ProcessorWindow(QMainWindow):
             self.cal.hide()
         if self.ae is not None:
             self.ae.hide()
-        if (self.setup.vital_ab or self.setup.ai_ab or self.setup.raw_ab or self.setup.mr) and self.info.installed:      # 비교 · 노래방 중에 끄면 다시 걸어 두고
-            self.setup.vital_ab, self.setup.ai_ab, self.setup.raw_ab, self.setup.mr = False, "", False, 0.0
+        if (self.setup.ai_ab or self.setup.raw_ab or self.setup.mr) and self.info.installed:      # 비교 · 노래방 중에 끄면 다시 걸어 두고
+            self.setup.ai_ab, self.setup.raw_ab, self.setup.mr = "", False, 0.0
             try:
                 chains.save(self.setup, self.info, profile_text=named_profile_text)
             except OSError:

@@ -580,7 +580,7 @@ class MeterReader:
         return MeterLevels(n, shm.sampleRate, list(shm.inPeak[:n]), list(shm.outPeak[:n]), shm.clips, age, bands)
 
     def level(self, guid: str | None) -> tuple[int, float, list, list] | None:
-        """곡 음량 맞춤: (다 잰 0.1초 칸 수, 지금 걸린 dB, 평균 제곱 64칸, 피크 64칸). 소리가 안 나거나 예전 엔진이면 None."""
+        """자동 노멀라이즈: (다 잰 0.1초 칸 수, 지금 걸린 dB, 평균 제곱 64칸, 피크 64칸). 소리가 안 나거나 예전 엔진이면 None."""
         if self.read(guid) is None or _MeterShm.from_buffer_copy(ctypes.string_at(self._view, ctypes.sizeof(_MeterShm))).version < 3:
             return None
         at = self._view + ctypes.sizeof(_MeterShm) + ctypes.sizeof(_MeterBands)
@@ -589,7 +589,7 @@ class MeterReader:
 
 
 LEVEL_SLOTS = 64
-LEVEL_DELAY_S = 0.1                   # 곡 음량 맞춤이 미리 보느라 늦추는 만큼 (engine/apo/Level.h kLookSec)
+LEVEL_DELAY_S = 0.1                   # 자동 노멀라이즈가 미리 보느라 늦추는 만큼 (engine/apo/Level.h kLookSec)
 CTL_MAGIC = 0x434B4444
 
 
@@ -605,7 +605,7 @@ class _CtlShm(ctypes.Structure):
 
 
 class LevelWriter:
-    """장치마다 곡 음량 맞춤의 크기를 엔진에 써 줌 (engine/apo/Level.h). 엔진이 없으면 아무 일도 안 함."""
+    """장치마다 자동 노멀라이즈의 크기를 엔진에 써 줌 (engine/apo/Level.h). 엔진이 없으면 아무 일도 안 함."""
 
     def __init__(self):
         self._open: dict[str, tuple[int, int]] = {}          # 장치 → (핸들, 주소)
@@ -1168,6 +1168,14 @@ def scan_plugins() -> list[Path]:
         seen.add(key)
         found += sorted(d.rglob("*.dll"), key=lambda x: x.name.lower())
     return found
+
+
+def menu_plugins(found: list[Path]) -> list[Path]:
+    """고르기 메뉴에 보일 것: 같은 플러그인의 VST3 가 있으면 VST2 는 뺌 (이미 VST2 를 쓰는 블록은 그대로 돎)."""
+    def key(p: Path) -> str:                                # VST2 는 이름 끝에 비트 수가 붙기도 함
+        return re.sub(r"[\s_\-(\[]*(x64|64 ?-?bit|64)[)\]]*$", "", plugin_display_name(p).lower())
+    v3 = {key(p) for p in found if _vst_bundle(Path(p)).suffix.lower() == ".vst3"}
+    return [p for p in found if _vst_bundle(Path(p)).suffix.lower() == ".vst3" or key(p) not in v3]
 
 
 def plugin_display_name(p: Path) -> str:

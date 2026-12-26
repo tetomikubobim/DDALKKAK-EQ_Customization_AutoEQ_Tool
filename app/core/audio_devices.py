@@ -50,12 +50,12 @@ def changed() -> bool:
     return stamp() != _seen
 
 
-def refresh() -> bool:
-    """목록이 낡았으면 다시 읽음. 누가 소리를 쓰는 중이라 못 읽으면 False."""
+def refresh(force: bool = False) -> bool:
+    """목록이 낡았으면 (force = 그대로여도) 다시 읽음. 누가 소리를 쓰는 중이라 못 읽으면 False."""
     global _seen
     with _lock:
         now = stamp()
-        if now == _seen:
+        if now == _seen and not force:
             return True
         if "sounddevice" not in sys.modules:         # 처음 불러오면 그때 읽음
             import sounddevice  # noqa: F401

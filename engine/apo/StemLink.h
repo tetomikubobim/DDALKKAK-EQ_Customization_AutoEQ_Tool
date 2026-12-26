@@ -21,7 +21,7 @@ public:
 	void Close();
 	// 오디오 스레드. in: 인터리브 (frames <= maxFrames). delayMs 0 = 안 씀. out.dry 가 없으면 원음 그대로 쓰라는 뜻.
 	// gentle: 길이가 바뀌면 나오는 소리가 조용해질 때까지 예전 길이로 (길어질 때 = 조용한 곳을 그만큼 늘림 → 빠지거나 겹치는 소리 없음)
-	// live: 스템을 안 쓰는 동안 나갈 소리 (없으면 in), level: 곡 음량 맞춤 — 늦춘 소리에 그 자리의 크기를 걺 (이미 늦으므로 더 안 늦춤)
+	// live: 스템을 안 쓰는 동안 나갈 소리 (없으면 in), level: 자동 노멀라이즈 — 늦춘 소리에 그 자리의 크기를 걺 (이미 늦으므로 더 안 늦춤)
 	void Step(const float* in, int frames, double delayMs, bool gentle, StemFrame& out, const float* live = nullptr, const LevelStage* level = nullptr);
 	int DelayFrames() const { return mix_ > 0 ? static_cast<int>(delay_) : 0; }   // 지금 늦추는 길이
 

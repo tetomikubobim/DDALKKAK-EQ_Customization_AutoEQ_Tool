@@ -1,6 +1,7 @@
 """장치별 처리 체인: 저장·옮기기·엔진 설정 (엔진으로 실제 읽어 봄)."""
 import json
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -262,48 +263,75 @@ def test_loudness_and_dither():
 
 
 def test_vital():
-    """Vital DSP: 설정 줄 · 파이썬 응답 = 엔진 · 음량 맞춤 · 원음과 비교 · 자동 프리앰프."""
+    """딸깍 인핸서: 설정 줄 · 파이썬 응답 = 엔진 · 음량 맞춤 · 바이패스 · 자동 프리앰프."""
     import numpy as np
-    from app.core import apo_response as ar, vital
+    from app.core import vital, vital_tables as tables
     from app.core.fr import GRID
-    assert chains.DSP_KINDS == ("level", "vital", "deesser", "crossfeed", "reverb", "loudness")
+    assert chains.DSP_KINDS == ("level", "vital", "deepbass", "virtualbass", "tube", "deesser", "crossfeed", "reverb", "loudness")
     b = chains.Block.new("vital")
-    assert vital.line(b.params).startswith("VitalDSP: Process 50 Bass -30 BassComp 0 MidHi 2000 LCFreq 8000 LCGain 0 ")
+    assert vital.line(b.params).startswith("VitalDSP: Process 40 Bass -12 BassComp 0 MidHi 2000 LCFreq 8000 LCGain 0 ")
     # 항목마다 끄기: 값은 남고 엔진에는 0 으로
     full = {**vital.DEFAULTS, "bass": 40, "bass_comp": 30, "lc_gain": 20, "expander": 10, "drive": 40}
     part = {**full, "bass_on": 0, "lc_on": 0, "harmonics_on": 0}
-    assert " Bass 0 BassOn 0 BassComp 0 " in vital.line(part) and " LCGain 0 Expander 10 Harmonics 0 " in vital.line(part) and part["bass"] == 40
+    assert " Bass 0 BassOn 0 BassComp 0 " in vital.line(part) and " LCGain 0 Expander 10 Drive 0 Harmonics 0 " in vital.line(part) and part["bass"] == 40
     assert vital.clean(part)["bass"] == 40 and vital.trim_db(part) == vital.trim_db({**vital.DEFAULTS, "bass_on": 0, "expander": 10})
     assert vital.line({k: v for k, v in full.items() if k not in ("bass_on", "lc_on", "expander_on", "harmonics_on")}) == vital.line(full), "예전 설정은 다 켜진 것"
     off = {**vital.DEFAULTS, "mid_hi_on": 0, "bass_on": 0, "process": 100}
     assert " MidHiOn 0 " in vital.line(off) and vital.trim_db(off) == 0
-    # Drive: 배음 세기 + 컴프레서 밀기로 나눠 보냄, 예전 '배음' 값은 같은 소리로
-    assert " Harmonics 8.048 " in vital.line(full) and " CompDrive 4.8 " in vital.line(full) and "CompDrive" not in vital.line({**full, "bass_comp": 0})
+    # Drive: 필터로 들어가는 크기 dB (원본 -20.7 ~ +5.6). Bass · Mid-Hi 가 한꺼번에 진해지고, 걸 것이 없으면 그대로
+    assert " Drive 3.642 Harmonics 1 " in vital.line(full) and [round(vital.drive_db(x), 1) for x in (-100, -50, 0, 50, 100)] == [-20.7, -10.6, 0, 4.4, 5.6]
+    f3 = np.array([57.0, 1000, 10000])
+    deep = {**vital.DEFAULTS, "process": 80, "bass": -60}
+    lo, mid, hi = (vital.response({**deep, "drive": x}, f3) for x in (-100, 0, 100))
+    assert np.allclose(hi - mid, mid - lo) and np.abs(mid - lo).min() > 0.1, "더하는 양에 그대로 곱해짐 (0.0925 · 1 · 1.9075 배)"
+    assert np.allclose(vital.response({**deep, "drive": 100, "harmonics_on": 0}, f3), mid) and np.allclose(vital.response({"process": 0, "drive": 100}, f3), 1)
+    # Split Bass: Bass 대신 Soft · Tight 를 따로, Drive 는 Soft 단에만, Bass 를 끄면 나누기도 꺼짐
+    sp = {**full, "split": 1, "soft": 70, "tight": 30, "drive": 0}
+    assert " Bass 30 BassComp 30 " in vital.line(sp) and " Split 1 Soft 70 " in vital.line(sp) and "Split" not in vital.line(full) + vital.line({**sp, "bass_on": 0})
+    assert vital.live(vital.live(sp)) == vital.live(sp) and vital.live({**sp, "bass_on": 0})["bass"] == 0 and vital.clean(sp)["bass"] == 40
+    one = vital.response({**sp, "tight": 30, "process": 0, "lc_gain": 0}, f3)
+    rear = vital.response({**sp, "split": 0, "bass": 30}, f3)
+    assert np.allclose(vital.response(sp, f3)[1:], (one * rear)[1:], rtol=0.01)          # 57 Hz 는 입력단 고역통과가 두 번 들어가서 뺌
+    soft = [vital.response({**sp, "drive": x}, f3) / rear for x in (-100, 0, 100)]
+    assert np.allclose(soft[2] - soft[1], soft[1] - soft[0]) and np.abs(soft[1] - soft[0]).min() > 0.02
+    assert vital.bass_up_db({**sp, "process": 0}) > 5
     old = {**{k: v for k, v in full.items() if k not in ("drive", "rev")}, "harmonics": 20}
-    assert vital.clean(old)["drive"] == 56 and abs(vital.harmonics(56) - 20) < 0.5 and vital.upgrade({"harmonics": 0}) == {"drive": 0, "rev": 2}
+    assert vital.upgrade({"harmonics": 20}) == {"drive": 0, "rev": vital.REV}, "예전 '배음'은 옮길 자리가 없음 → 가운데"
+    assert vital.upgrade({"drive": 40, "bass": -12, "rev": 3}) == {"drive": 0, "bass": -12, "rev": vital.REV}
     j = chains.Setup(chains=[chains.Chain(blocks=[chains.Block("vital", dict(old))])]).to_json()
     p = chains.Setup.from_json(j).chains[0].blocks[0].params
-    assert p["drive"] == 56 and "harmonics" not in p and set(p) - {"ch"} == set(vital.DEFAULTS)
-    # 예전 눈금의 Bass 는 읽을 때 한 번만 옮김 (0 = 원래 저음이던 것 → Soft 30)
+    assert p["drive"] == 0 and "harmonics" not in p and set(p) - {"ch"} == set(vital.DEFAULTS)
+    # 예전 눈금은 읽을 때 한 번만 옮김: 1판의 Bass 0 (원래 저음이던 것) → 2판 Soft 30 → 지금 Soft 12
     up = lambda **k: vital.upgrade(k).get("bass")     # noqa: E731
-    assert p["bass"] == 44 and [up(bass=x) for x in (-100, 0, 40, 100)] == [-100, -30, 44, 100] and up() is None and up(bass="x") is None
+    assert [up(bass=x) for x in (-100, 0, 100)] == [-100, vital.BASS_FLAT, 100] and [up(bass=x, rev=2) for x in (-100, -30, 100)] == [-100, vital.BASS_FLAT, 100]
+    assert p["bass"] == up(bass=40) == up(bass=44, rev=2) and up() is None and up(bass="x") is None
     again = chains.Setup.from_json(chains.Setup.from_json(j).to_json()).chains[0].blocks[0].params
-    assert again == p and vital.upgrade({"bass": 0, "rev": 2}) == {"bass": 0, "rev": 2} and vital.clean({"bass": 0})["bass"] == 0
-    # 실물처럼: 가운데는 57 Hz 가 파이고 Soft 30 이 원래 저음에 가까움, Tight 를 약하게 걸면 48 Hz 가 파임. Bass 를 끄면 저음은 중역과 같음
+    now = {"bass": 0, "process": 50, "bass_comp": 20, "drive": 40, "rev": vital.REV}
+    assert again == p and vital.upgrade(now) == now and vital.upgrade({**now, "rev": vital.REV + 1}) == {**now, "rev": vital.REV + 1} and vital.clean({"bass": 0})["bass"] == 0
+    v2 = vital.upgrade({"process": 50, "bass": -30, "bass_comp": 20, "mid_hi": 2000, "lc_gain": 40, "expander": 30, "rev": 2})
+    assert v2 == {"process": 37, "bass": -12, "bass_comp": 15, "mid_hi": 1600, "lc_gain": 74, "expander": 51, "drive": 0, "rev": vital.REV}, v2
+    # 세기 셋은 크기가 같은 자리로: 예전엔 중역을 줄인 만큼(1 - 0.72·Process) 나눠야 지금과 같은 크기
+    amount = lambda old: 0.72 * old / 100 / (1 - 0.72 * old / 100)     # noqa: E731
+    for old in (0, 20, 50, 80, 100):
+        new = 1.927 * vital._curve(tables.PROCESS, vital.upgrade({"process": old, "rev": 2})["process"])
+        assert abs(new - min(amount(old), 1.927)) < 0.08, (old, new)
+    assert vital._curve(tables.WIDE, v2["expander"]) - 0.65 * 0.3 < 0.005 and vital.upgrade({"lc_gain": 0, "rev": 2})["lc_gain"] == 0
+    # 원본처럼: 가운데는 57 Hz 가 파이고 Soft 12 가 원래 저음에 가까움, Tight 를 약하게 걸면 50 Hz 가 파임. Bass 를 끄면 저음은 중역과 같음
     low = lambda f, **k: vital.response_db({**vital.DEFAULTS, **k}, np.array([f, 500.0]))     # noqa: E731
     rel = lambda f, **k: float(np.subtract(*low(f, **k)))     # noqa: E731
-    assert -11 < rel(57, bass=0) < -7 and abs(rel(57)) < 1.5 and abs(rel(35)) < 1.5 and rel(48, bass=40) < -9, rel(57)
-    assert rel(57, bass=-100, process=100) > 20 and rel(57, bass=100, process=100) > 14 and abs(rel(57, bass_on=0)) < 0.2
-    assert abs(vital.bass_up_db(vital.DEFAULTS)) < 2 < vital.bass_up_db({**vital.DEFAULTS, "bass": -80})
+    assert -6 < rel(57, bass=0) < -3 and abs(rel(57)) < 1 and abs(rel(35)) < 1 and rel(50, bass=20) < -9, rel(57)
+    assert rel(57, bass=-100, process=100) > 16 and rel(57, bass=100, process=100) > 10 and abs(rel(57, bass_on=0)) < 0.2
+    assert abs(vital.bass_up_db(vital.DEFAULTS)) < 1 and vital.bass_up_db({**vital.DEFAULTS, "bass": -80}) > 8
     lc = vital.response_db({**vital.DEFAULTS, "process": 0, "lc_gain": 80, "lc_freq": 2600}, np.array([100.0, 15000.0]))
-    assert abs(lc[0]) < 0.1 and abs(lc[1] - 4.8) < 0.3, lc
+    assert abs(lc[0]) < 0.1 and abs(lc[1] - 5) < 0.3, lc
     assert vital.clean({"process": "x", "bass": 999, "mid_hi": float("nan")})["bass"] == 100
     assert vital.trim_db({**vital.DEFAULTS, "process": 0, "lc_gain": 0}) == 0
     deep = {**vital.DEFAULTS, "process": 100, "bass": -100}
-    assert vital.trim_db(deep) < vital.trim_db({**deep, "bass": -30}) - 5
+    assert vital.trim_db(deep) < vital.trim_db({**deep, "bass": vital.BASS_FLAT}) - 5
     # 저음 컴프레서가 눌러 줄 만큼은 음량 맞춤에서 덜 내림 (안 그러면 켰을 때 작아짐), 자동 프리앰프도 눌린 저음 기준
     trims = [vital.trim_db({**deep, "bass_comp": c}) for c in (0, 20, 50, 100)]
-    assert trims == sorted(trims) and trims[2] > trims[0] + 5
+    assert trims == sorted(trims) and trims[2] > trims[0] + 4
+    assert abs(vital.trim_db({**deep, "bass": 0, "bass_comp": 100}) - vital.trim_db({**deep, "bass": 0})) < 0.5, "Bass 가운데는 누를 것이 거의 없음"
     pres = [chains.auto_preamp_db(chains.Setup(chains=[chains.Chain(blocks=[chains.Block.new("vital", **{**deep, "bass_comp": c})])]), Path("."))
             for c in (0, 50, 100)]
     assert pres[1] > pres[0] - 5 and pres[2] > -8, pres
@@ -320,20 +348,21 @@ def test_vital():
         if exe is not None:
             f = folder / "v.txt"
             f.write_text(text, "utf-8")
-            db, err = ar.engine_response(f, GRID, "", 2)
-            assert db is not None, err
-            amp = [10 ** (x["L"] / 20) for x in (db, r.db)]            # 좁고 깊은 골은 재는 눈금이 거칠어서 dB 대신 크기로
-            err = np.where(r.db["L"] < -3, 8.7 * np.abs(amp[0] - amp[1]), np.abs(db["L"] - r.db["L"]))
-            assert np.max(err[GRID > 40]) < 0.12, (p, np.max(err[GRID > 40]))
+            _out, resp = _check(f, GUID, [f"{x:.6g}" for x in GRID[::4]])      # 저음 골이 좁아서 FFT 눈금 말고 그 주파수에서 바로 잼
+            got = [v for (a, b, _f), v in resp.items() if a == b == 0]
+            assert len(got) == len(GRID[::4]) and np.max(np.abs(got - r.db["L"][::4])) < 0.01, (p, np.abs(got - r.db["L"][::4]).max())
         pre = chains.auto_preamp_db(s, folder)
-        assert abs(pre + max(0.0, float(np.max(r.db["L"])))) < 0.02
-        s.vital_ab = True                                          # 비교 중: 빼고, 프리앰프는 그대로
-        assert "VitalDSP:" not in chains.build_text(s, folder)[0] and chains.auto_preamp_db(s, folder) == pre
-        assert chains.Setup.from_json(s.to_json()).vital_ab
+        more = -pre - max(0.0, float(np.max(r.db["L"])))           # 컴프레서가 저음을 누르면 20 kHz 쪽은 조금 커지기도 함 (원본도 그럼)
+        assert abs(more) < 0.02 or p.get("bass_comp") and 0 < more < 1, (p, more)
+        s.vst_bypass = True                                        # VST/DSP 바이패스
+        assert "VitalDSP:" not in chains.build_text(s, folder)[0] and chains.auto_preamp_db(s, folder) == 0
     s = chains.Setup(chains=[chains.Chain(blocks=[chains.Block.new("vital", expander=100)])])
     wide = chains.auto_preamp_db(s, folder)
     s.main_chain().blocks[0].params["expander"] = 0
-    assert abs(wide - chains.auto_preamp_db(s, folder) + 4.35) < 0.02
+    assert abs(wide - chains.auto_preamp_db(s, folder) + 20 * np.log10(1.625)) < 0.02
+    # 표는 vital_tables.py 하나로: 엔진 머리 파일이 지금 표로 만든 것인지
+    made = runpy.run_path(str(ROOT / "tools" / "make_vital_tables.py"))["header"]()
+    assert (ROOT / "engine" / "core" / "VitalTables.h").read_text("utf-8") == made, "표를 바꿨으면 tools/make_vital_tables.py 를 돌릴 것"
 
 
 def test_backup_and_rescue():
@@ -679,7 +708,7 @@ def test_crossfeed_reverb_matches_design():
 
 
 def test_modes():
-    """모드 = 켜고 끈 상태만. 값은 모든 모드가 같이 쓰고, 다른 모드의 소리는 모르는 사이에 안 바뀜."""
+    """모드 = 켜고 끈 상태 (DSP 값은 test_mode_knobs). 블록 값은 모든 모드가 같이 쓰고, 다른 모드의 소리는 모르는 사이에 안 바뀜."""
     B = chains.Block.new
     pk = lambda fc: {"filters": [chains.new_filter(fc=fc, gain=3)]}   # noqa: E731
     s = chains.Setup()
@@ -701,30 +730,39 @@ def test_modes():
     a = chains.add_mode(c)
     assert a.name == "스피커" and chains.mode_of(c) is a and text() == before, "만들어도 소리는 그대로"
     spk.enabled, hp.enabled, cf.enabled, c.stems["on"] = False, True, True, False
-    b = chains.add_mode(c)                                           # 스피커에서 바꾼 것 → 스피커에 저장되고, 같은 상태로 새 모드
-    assert b.name == "헤드폰" and a.on[hp.id] and not a.stems
-    spk.enabled, hp.enabled, cf.enabled, c.stems["on"] = True, False, False, True
-    a.on, a.stems = {x.id: x.enabled for x, _d, _e in chains.walk(c.blocks)}, True
-    spk.enabled, hp.enabled, cf.enabled, c.stems["on"] = False, True, True, False
+    chains.keep_mode(c)
+    assert chains.mode_dirty(c) and a.on[spk.id] and not a.on[hp.id] and a.stems, "켜고 꺼도 모드에는 저절로 안 적힘"
+    b = chains.add_mode(c)
+    assert b.name == "헤드폰" and b.on[hp.id] and not b.stems and not a.on[hp.id] and a.stems and not chains.mode_dirty(c)
 
     assert chains.use_mode(c, a.id) is a and live() == {100} and not cf.enabled and c.stems["on"]
     assert chains.use_mode(c, b.id) is b and live() == {200} and cf.enabled and not c.stems["on"]
     assert chains.use_mode(c, "없음") is None and c.mode == b.id
-    # 켜고 끈 것은 켜진 모드에 바로, 값은 같이
+    # 저장 안 하면 없어지고, 저장해야 남음 (껐다 켜도 '저장 안 됨'은 그대로). 값은 같이
     hp.children[1].enabled = True
+    assert live() == {200, 300} and chains.mode_dirty(c) and chains.mode_dirty(chains.Setup.from_json(s.to_json()).chain_for(GUID))
+    chains.use_mode(c, b.id)
+    assert live() == {200} and not chains.mode_dirty(c)
+    c.stems["on"] = True
+    assert chains.mode_dirty(c)
+    c.stems["on"], hp.children[1].enabled = False, True
+    chains.save_mode(c, b)
+    assert not chains.mode_dirty(c)
     spk.children[0].params["filters"][0]["gain"] = -5
     chains.use_mode(c, a.id)
     assert live() == {100} and "Gain -5" in text()
     chains.use_mode(c, b.id)
     assert live() == {200, 300}
-    # 새 블록은 지금 모드에서만 켜짐, 그룹 안에 넣은 것은 같이
+    # 새 블록은 저장한 모드에서만 켜짐, 그룹 안에 넣은 것은 같이
     new = B("peq", **pk(900))
     c.blocks.insert(0, new)
+    assert chains.mode_dirty(c)
+    chains.save_mode(c, b)
     chains.use_mode(c, a.id)
-    assert not new.enabled and live() == {100}
+    assert not new.enabled and live() == {100} and b.on[new.id]
     c.blocks.remove(new)
+    new = B("peq", **pk(900))
     spk.children.append(new)
-    new.enabled = True
     chains.use_mode(c, b.id)
     chains.use_mode(c, a.id)
     assert live() == {100, 900}
@@ -734,6 +772,7 @@ def test_modes():
     g.enabled = False
     c.blocks.insert(0, g)
     chains.move_many(c, [spk], g, 0)
+    chains.save_mode(c, b)
     chains.use_mode(c, a.id)
     assert g.enabled and live() == {100, 900}
     hp.children.pop()
@@ -763,9 +802,7 @@ def test_modes():
         d.blocks[1].enabled = False
         m1 = chains.add_mode(d)
         d.blocks[0].enabled = False
-        chains.keep_mode(d)
         m2 = chains.add_mode(d, "빈 것")
-        m1.on[d.blocks[0].id] = True
         files, js = sorted(live_dir.rglob("*")), t.to_json()
         c1, c2 = (chains.mode_curve(chains.with_mode(t, GUID, m.id), GUID, live_dir, view) for m in (m1, m2))
         assert c1[1] == c2[1] == "" and np.allclose(c1[0]["L"], -6.02, atol=0.05) and np.allclose(c2[0]["L"], 0), (c1, c2)
@@ -799,7 +836,7 @@ def test_modes():
     m2, c2 = t2.main_chain(), t2.chain_for(GUID)
     one, both = c2.modes[1], B("peq", **pk(500))
     c2.blocks.insert(0, both)
-    chains.keep_mode(c2)
+    chains.save_mode(c2, one)
     c2.modes[0].on[both.id] = True
     chains.send_mode(m2, c2, one)
     assert [x.name for x in c2.modes] == ["스피커"] and c2.mode == "" and not any(x.enabled for x in c2.blocks)
@@ -882,7 +919,7 @@ def test_auto_mode():
 
 
 def test_mode_vital_parts():
-    """모드마다 Vital DSP 항목별 켜짐을 따로 기억 (노브 값은 같이), 예전 모드는 그대로, 다른 장치로 보내기."""
+    """모드마다 딸깍 인핸서 항목별 켜짐을 따로 기억, 예전 모드는 그대로, 다른 장치로 보내기."""
     from app.core import vital
     c = chains.Chain(GUID, "DAC")
     b = chains.Block.new("vital", bass=30, lc_gain=20)
@@ -891,12 +928,12 @@ def test_mode_vital_parts():
     one = chains.add_mode(c, "하나")
     two = chains.add_mode(c, "둘")
     b.params.update(bass_on=0, mid_hi_on=0, harmonics_on=0, expander_on=0)
-    chains.keep_mode(c)
+    assert chains.mode_dirty(c)
+    chains.save_mode(c, two)
     chains.use_mode(c, one.id)
     assert flags() == [1] * 5
-    b.params["bass"] = 55
     chains.use_mode(c, two.id)
-    assert flags() == [0, 0, 0, 1, 0] and b.params["bass"] == 55
+    assert flags() == [0, 0, 0, 1, 0]
     s = chains.Setup(chains=[chains.Chain(), c, chains.Chain("{other}", "B")])
     back = chains.Setup.from_json(s.to_json()).chains[1]
     chains.use_mode(back, one.id)
@@ -917,8 +954,102 @@ def test_mode_vital_parts():
     assert flags(chains.dsp_block(dst, "vital")) == [0, 0, 0, 1, 0]
 
 
+def test_mode_knobs():
+    """모드마다 DSP 값을 따로: 저장해야 남음, 예전 파일은 소리 그대로, 다른 장치로 보내면 그 값도, 블록 · 스템EQ 값은 같이."""
+    from app.core import vital
+    B = chains.Block.new
+    s = chains.Setup(chains=[chains.Chain(), chains.Chain(GUID, "DAC"), chains.Chain("{b}", "다른 DAC")])
+    c, dst = s.chains[1:]
+    inner = B("reverb", amount=11)
+    c.blocks += [B("peq", filters=[chains.new_filter(fc=100, gain=3)]), B("group", name="묶음"), B("level"), B("vital", process=20, bass=40), B("deesser"),
+                 B("crossfeed"), B("reverb", amount=30), B("loudness", ref_db=-20.0)]
+    c.blocks[1].children = [inner]
+    chains.settle_dsp(c)
+    x = {k: chains.dsp_block(c, k) for k in chains.DSP_KINDS}
+    vals = lambda ch=c: {k: {n: v for n, v in b.params.items() if n not in vital.SWITCHES and n != "ch"}
+                         for k in chains.DSP_KINDS if (b := chains.dsp_block(ch, k)) is not None}   # noqa: E731
+    one = chains.add_mode(c, "하나")
+    two = chains.add_mode(c, "둘")
+    first = vals()
+    assert set(one.knobs) == {b.id for b in chains.dsp_blocks(c)} and not chains.mode_dirty(c)
+    # 하나씩 바꿔도 '저장 안 됨'이고, 저장 전에는 어느 모드에도 안 적힘
+    new = {"level": {"target": -18.0}, "vital": {"process": 70.0, "bass": -60.0, "mid_hi": 5000.0, "drive": 12.0}, "deesser": {"amount": 80, "freq": 6000},
+           "reverb": {"amount": 90}, "loudness": {"ref_db": -8.0, "phon": 82.0, "amount": 40}}
+    for k, v in new.items():
+        for n, y in v.items():
+            keep, x[k].params[n] = x[k].params[n], y
+            assert chains.mode_dirty(c), (k, n)
+            x[k].params[n] = keep
+            assert not chains.mode_dirty(c), (k, n)
+    for k, v in new.items():
+        x[k].params.update(v)
+    chains.keep_mode(c)
+    assert one.knobs == two.knobs and chains.mode_dirty(chains.Setup.from_json(s.to_json()).chains[1]), "껐다 켜도 '저장 안 됨'"
+    chains.use_mode(c, two.id)
+    assert vals() == first and not chains.mode_dirty(c), "저장 안 했으면 없어짐"
+    for k, v in new.items():
+        x[k].params.update(v)
+    chains.save_mode(c, two)
+    second = vals()
+    assert second != first and not chains.mode_dirty(c)
+    # 오가기 · 껐다 켜기. 블록과 그룹 안의 DSP 값은 같이 씀
+    c.blocks[0].params["filters"][0]["gain"], inner.params["amount"] = -5, 77
+    assert not chains.mode_dirty(c)
+    for ch in (c, chains.Setup.from_json(s.to_json()).chains[1]):
+        for m, want in ((one, first), (two, second), (one, first)):
+            chains.use_mode(ch, m.id)
+            assert vals(ch) == want and not chains.mode_dirty(ch), m.name
+            assert ch.blocks[0].params["filters"][0]["gain"] == -5 and ch.blocks[1].children[0].params["amount"] == 77
+    assert chains.Setup.from_json(s.to_json()).to_json() == s.to_json()
+    # 엔진 줄 · 카드 곡선에도 그 모드의 값
+    line = lambda m: [ln for ln in chains.build_text(chains.with_mode(s, GUID, m.id), TMP)[0].splitlines() if ln.strip().startswith(("Vital", "DeEsser"))]   # noqa: E731
+    assert "Process 20" in line(one)[0] and "Amount 50" in line(one)[1] and "Process 70" in line(two)[0] and "Amount 80 Freq 6000" in line(two)[1]
+    # 새로 켠 DSP: 다른 모드에는 그때 값으로 (꺼진 채)
+    c.blocks.remove(x["reverb"])
+    chains.keep_mode(c)
+    assert x["reverb"].id not in one.knobs and not chains.mode_dirty(c)
+    again = B("reverb", amount=55)
+    c.blocks.append(again)
+    chains.settle_dsp(c)
+    chains.keep_mode(c)
+    again.params["amount"] = 66
+    chains.save_mode(c, one)
+    chains.use_mode(c, two.id)
+    assert again.params["amount"] == 55 and not again.enabled
+    # 다른 장치로: 켜지 않은 모드를 보내도 그 모드의 값으로, 거기 있던 DSP 의 지금 값 · 다른 모드는 그대로
+    dst.blocks += [B("peq"), B("vital", process=5)]
+    old = chains.add_mode(dst, "원래")
+    n = chains.send_mode(dst, c, one)
+    assert chains.mode_of(dst) is old and chains.dsp_block(dst, "vital").params["process"] == 5 and not chains.mode_dirty(dst)
+    chains.use_mode(dst, n.id)
+    assert vals(dst)["vital"] == first["vital"] and vals(dst)["deesser"] == first["deesser"] and vals(dst)["reverb"] == {"amount": 66}
+    chains.dsp_block(dst, "vital").params["process"] = 99
+    assert not chains.mode_dirty(c) and chains.use_mode(dst, old.id) and chains.dsp_block(dst, "vital").params["process"] == 5
+    empty = chains.Chain("{e}", "빈 DAC")
+    chains.send_mode(empty, c, one)
+    assert vals(empty) == vals(dst) | {"vital": first["vital"]} and not chains.mode_dirty(empty), "빈 장치면 바로 그 값으로"
+    # 값이 안 적힌 예전 모드: 지금 값 그대로 → 소리가 안 바뀜
+    chains.use_mode(c, two.id)
+    d = json.loads(s.to_json())
+    for m in d["chains"][1]["modes"]:
+        del m["knobs"]
+    o = chains.Setup.from_json(json.dumps(d)).chains[1]
+    assert not chains.mode_dirty(o)
+    chains.use_mode(o, one.id)
+    assert vals(o) == vals()
+    # 모드에 적힌 예전 눈금 · 빠진 값 · 망가진 값
+    vid = x["vital"].id
+    d["chains"][1]["modes"][0]["knobs"] = {vid: {"process": 40, "bass": 0, "harmonics": 12.0}, x["deesser"].id: {"amount": 7, "vocal": True}, "없는것": {"a": 1}, "q": 3}
+    d["chains"][1]["modes"][1]["knobs"] = [1]
+    o = chains.Setup.from_json(json.dumps(d)).chains[1]
+    assert set(o.modes[0].knobs) == {b.id for b in chains.dsp_blocks(o)}
+    old_v = chains._block_from({"kind": "vital", "params": {"process": 40, "bass": 0, "harmonics": 12.0}})
+    assert o.modes[0].knobs[vid] == chains._knobs(old_v) and o.modes[0].knobs[vid]["bass"] == vital.BASS_FLAT
+    assert o.modes[0].knobs[x["deesser"].id] == {"amount": 7, "freq": 7000}
+
+
 def test_deesser_and_level_lines():
-    """디에서 · 곡 음량 맞춤: 줄의 자리 (맨 앞 · Vital 뒤), 장치마다, 비교 중, 엔진이 읽는지."""
+    """디에서 · 자동 노멀라이즈: 줄의 자리 (맨 앞 · Vital 뒤), 장치마다, 비교 중, 엔진이 읽는지."""
     from app.core import stems
     N = chains.Block.new
     s = chains.Setup(chains=[chains.Chain(), chains.Chain(GUID, "DAC")])
@@ -948,8 +1079,182 @@ def test_deesser_and_level_lines():
     assert "DeEsser: Amount 40 Freq 6500" in chains.build_text(back, folder)[0]
 
 
+def test_deepbass():
+    """딥 베이스: 헤드폰 앰프의 저음 스위치를 잰 곡선과 같은지 (모든 샘플레이트), 세기, 자리, 모드마다, 자동 프리앰프."""
+    from app.core.fr import GRID
+    N = chains.Block.new
+    # 측정 그래프에서 읽은 값 (dB): 고르는 자리 → {Hz: dB}
+    measured = {10: {20: 5.6, 30: 3.5, 40: 2.3, 50: 1.7, 60: 1.2, 80: 0.7, 100: 0.5, 150: 0.2}, 20: {20: 10.3, 30: 8.7, 40: 7.3, 50: 6.1, 60: 5.1, 80: 3.7, 100: 2.8, 150: 1.5},
+                40: {20: 11.8, 30: 11.2, 40: 10.5, 50: 9.8, 60: 9.1, 80: 7.7, 100: 6.6, 150: 4.4}}
+    folder = Path(tempfile.mkdtemp())
+    one = lambda **p: chains.Setup(chains=[chains.Chain(blocks=[N("deepbass", **p)])])     # noqa: E731
+    draw = lambda s: chains.chain_response(s, s.main_chain(), GRID, folder).db["L"]        # noqa: E731
+    at = lambda s, f: float(np.interp(f, GRID, draw(s)))                                   # noqa: E731
+    for hz, want in measured.items():
+        s = one(hz=hz, amount=100)
+        assert max(abs(at(s, f) - v) for f, v in want.items()) < 0.16, (hz, {f: round(at(s, f), 1) for f in want})
+        assert abs(at(s, 1000)) < 0.2 and np.all(np.diff(draw(s)) <= 1e-9), "중역은 그대로, 봉우리나 골 없이"
+        if CHECK.is_file():
+            cfg = folder / "c.txt"
+            cfg.write_text(chains.build_text(s, folder)[0], "utf-8")
+            for rate in (44100, 48000, 192000):
+                _out, resp = _check(cfg, GUID, tuple(want), rate)
+                for f, v in want.items():
+                    assert abs(resp[(0, 0, float(f))] - v) < 0.16 and resp[(0, 0, float(f))] == resp[(1, 1, float(f))], (hz, rate, f)
+    # 세기: 어디서나 고르게 줄고, 0 이면 아무 줄도 없음
+    half, full = one(hz=40, amount=50), one(hz=40, amount=100)
+    assert np.max(np.abs(draw(half) - draw(full) / 2)) < 0.3 and "Filter" not in chains.build_text(one(amount=0), folder)[0]
+    assert chains.auto_preamp_db(full, folder) == -round(float(np.max(draw(full))), 2) < -11
+    assert chains.Block.new("deepbass").label() == "딥 베이스 · 20 Hz 50%" and chains.deepbass_line({"hz": 7, "amount": 999}) == chains.deepbass_line({"hz": 20, "amount": 100})
+    # 자리: 딸깍 인핸서 뒤 · 디에서 앞. 모드마다 값을 따로
+    s = chains.Setup(chains=[chains.Chain(), chains.Chain(GUID, "DAC", True, [N("deesser"), N("deepbass", hz=10), N("vital"), N("peq", filters=[chains.new_filter(fc=1234, gain=1)])])])
+    c = s.chains[1]
+    chains.settle_dsp(c)
+    text = chains.build_text(s, folder)[0]
+    where = [text.index(x) for x in ("Fc 1234 ", "VitalDSP:", "Fc 17.9 ", "DeEsser:")]
+    assert where == sorted(where) and "Fc 17.9 " not in chains.raw_text(s, folder)[0]
+    a = chains.add_mode(c, "가")
+    chains.dsp_block(c, "deepbass").params.update(hz=40, amount=80)
+    b = chains.add_mode(c, "나")
+    got = [chains.with_mode(s, GUID, m.id) for m in (a, b)]
+    assert ["Fc 17.9 " in chains.build_text(x, folder)[0] for x in got] == [True, False] and "Fc 106.7 " in chains.build_text(got[1], folder)[0]
+
+
+def test_virtual_bass():
+    """가상 저음(배음 저음): 엔진 줄, 엔진이 알아듣는지, 그래프, 자리, 자동 프리앰프, 예전 딥 베이스의 '작은 스피커'에서 옮기기."""
+    from app.core.fr import GRID
+    N, folder = chains.Block.new, Path(tempfile.mkdtemp())
+    b = N("virtualbass")
+    s = chains.Setup(chains=[chains.Chain(), chains.Chain(GUID, "DAC", True, [N("tube"), b, N("deepbass"), N("vital")])])
+    c = s.chains[1]
+    chains.settle_dsp(c)
+    assert [x.kind for x in c.blocks] == ["vital", "deepbass", "virtualbass", "tube"]
+    text = lambda x=s: chains.build_text(x, folder)[0]         # noqa: E731
+    where = [text().index(x) for x in ("VitalDSP:", "LSC", "BassHarmonics: Freq 80 Amount 50 Original 100", "Tube:")]
+    assert where == sorted(where) and "BassHarmonics" not in chains.raw_text(s, folder)[0] and b.label() == "가상 저음 · 80 Hz 50%"
+    b.params.update(fc=120, harm=0)
+    assert "BassHarmonics:" not in text()
+    b.params.update(orig=0)
+    assert "BassHarmonics: Freq 120 Amount 0 Original 0" in text()
+    # 그래프: 원래 저음을 줄인 만큼 (엔진이 잰 것과 같음)
+    draw = chains.chain_response(s, c, GRID, folder, only={"virtualbass"}).db["L"]
+    at = lambda f: float(np.interp(f, GRID, draw))             # noqa: E731
+    assert abs(at(120) + 3) < 0.1 and at(30) < -23 and abs(at(1000)) < 0.1
+    one = lambda *x: chains.Setup(chains=[chains.Chain(blocks=list(x))])     # noqa: E731
+    if CHECK.is_file():
+        cfg = folder / "c.txt"
+        for orig in (0, 50):
+            u = one(N("virtualbass", fc=120, harm=60, orig=orig))
+            cfg.write_text(chains.build_text(u, folder)[0], "utf-8")
+            want = chains.chain_response(u, u.main_chain(), GRID, folder).db["L"]
+            out, resp = _check(cfg, GUID, (40, 120, 400))
+            assert all(abs(resp[(0, 0, float(f))] - float(np.interp(f, GRID, want))) < 0.1 for f in (40, 120, 400)), (orig, resp)
+    # 순간의 소리가 커질 자리
+    assert chains.auto_preamp_db(one(N("virtualbass", harm=100)), folder) == -3 and chains.auto_preamp_db(one(N("virtualbass", harm=0)), folder) == 0
+    # 예전 설정 (한 카드에 헤드폰 · 작은 스피커, 타격감 · 여운): 모드마다 고른 종류대로 나눔
+    both = {"type": 1, "hz": 40, "amount": 70, "fc": 110, "harm": 60, "orig": 30}
+    old = {"version": 2, "chains": [{"device": "", "name": "모든 장치", "blocks": [
+        {"kind": "transient", "id": "t", "params": {"attack": 30}}, {"kind": "deepbass", "id": "d", "params": both}], "mode": "m1", "modes": [
+            {"id": "m1", "name": "스피커", "on": {"d": True, "t": True}, "knobs": {"d": both}},
+            {"id": "m2", "name": "헤드폰", "on": {"d": True}, "knobs": {"d": {**both, "type": 0}}}, {"id": "m3", "name": "끔", "on": {"d": False}, "knobs": {"d": both}}]}]}
+    c = chains.Setup.from_json(json.dumps(old)).main_chain()
+    state = lambda: {x.kind: x.enabled for x in c.blocks}      # noqa: E731
+    assert state() == {"deepbass": False, "virtualbass": True} and not chains.mode_dirty(c)
+    assert chains.dsp_block(c, "virtualbass").params == {"fc": 110, "harm": 60, "orig": 30, "ch": ""} and chains.dsp_block(c, "deepbass").params == {"hz": 40, "amount": 70, "ch": ""}
+    chains.use_mode(c, "m2")
+    assert state() == {"deepbass": True, "virtualbass": False}
+    chains.use_mode(c, "m3")
+    assert not any(state().values())
+    again = chains.Setup.from_json(chains.Setup(chains=[c]).to_json()).main_chain()
+    assert [x.id for x in again.blocks] == [x.id for x in c.blocks], "한 번만 나눔"
+    solo = {"version": 2, "chains": [{"device": "", "blocks": [{"kind": "deepbass", "id": "d", "params": both}]}]}
+    assert [x.kind for x in chains.Setup.from_json(json.dumps(solo)).main_chain().blocks] == ["virtualbass"]
+
+
+def test_bypass():
+    """VST/DSP 바이패스: VST 와 DSP 를 모두 빼고, 블록(EQ) · 자동 노멀라이즈 · 리미터는 그대로."""
+    N, folder = chains.Block.new, Path(tempfile.mkdtemp())
+    s = chains.Setup(limiter=True, chains=[chains.Chain(blocks=[N("peq", filters=[chains.new_filter(fc=1234, gain=3)]), N("vst", name="P", path="C:\\p.vst3", kind="VST3")]
+                                                        + [N(k) for k in chains.DSP_KINDS])])
+    words = ("VSTPlugin", "VitalDSP:", "LSC", "BassHarmonics:", "Tube:", "DeEsser:", "LoudnessCorrection:", "Convolution:")
+    text = chains.build_text(s, folder)[0]
+    assert all(w in text for w in words), [w for w in words if w not in text]
+    s.vst_bypass = True
+    text = chains.build_text(s, folder)[0]
+    assert not any(w in text for w in words) and all(w in text for w in ("Fc 1234 ", "LevelMatch: On", "Limiter:"))
+    from app.core.fr import GRID
+    eq = chains.Setup(chains=[chains.Chain(blocks=[s.main_chain().blocks[0]])])
+    draw = [chains.chain_response(x, x.main_chain(), GRID, folder) for x in (s, eq)]
+    assert np.allclose(draw[0].db["L"], draw[1].db["L"]) and chains.auto_preamp_db(s, folder) == chains.auto_preamp_db(eq, folder)
+    assert chains.Setup.from_json(s.to_json()).vst_bypass
+
+
+def test_tube():
+    """딸깍 진공관: 엔진 줄, 음색 곡선 = 엔진, 왜곡 표 = 엔진의 곡선표, 예전 종류의 값은 버림, 모드마다."""
+    import re
+    from app.core import tube
+    from app.core.fr import GRID
+    N, folder = chains.Block.new, Path(tempfile.mkdtemp())
+    b = N("tube")
+    s = chains.Setup(chains=[chains.Chain(), chains.Chain(GUID, "DAC", True, [N("deesser"), b, N("deepbass"), N("vital")])])
+    c = s.chains[1]
+    chains.settle_dsp(c)
+    text = lambda x=s: chains.build_text(x, folder)[0]         # noqa: E731
+    where = [text().index(x) for x in ("VitalDSP:", "LSC", "Tube: Warm 30 Clear 0", "DeEsser:")]
+    assert where == sorted(where) and "Tube:" not in chains.raw_text(s, folder)[0] and b.label() == "딸깍 진공관 · 따뜻함 30 · 또렷함 0"
+    b.params.update(warm=0)
+    assert "Tube:" not in text(), "0 · 0 이면 아무 줄도 없음"
+    b.params.update(warm=999, clear=-5)
+    assert "Tube: Warm 100 Clear 0" in text()
+    old = json.loads(s.to_json())
+    old["chains"][1]["blocks"][2]["params"] = {"type": 1, "pentode": 60, "mix": 100, "ch": ""}
+    assert chains.dsp_block(chains.Setup.from_json(json.dumps(old)).chains[1], "tube").params == {"warm": 30, "clear": 0, "ch": ""}
+    a = chains.add_mode(c, "가")
+    b.params.update(warm=20, clear=40)
+    z = chains.add_mode(c, "나")
+    assert ["Warm 20 Clear 40" in text(chains.with_mode(s, GUID, m.id)) for m in (a, z)] == [False, True]
+    # 음색: 그래프 = 엔진 (배음은 빼고 재짐)
+    for clear in (0, 35, 100):
+        u = chains.Setup(chains=[chains.Chain(blocks=[N("tube", warm=60, clear=clear)])])
+        want = chains.chain_response(u, u.main_chain(), GRID, folder).db["L"]
+        if CHECK.is_file():
+            cfg = folder / "t.txt"
+            cfg.write_text(text(u), "utf-8")
+            for rate in (44100, 48000, 192000):
+                out, resp = _check(cfg, GUID, (100, 1000, 3000, 7000, 12000), rate)
+                off = {f: round(resp[(0, 0, float(f))] - float(np.interp(f, GRID, want)), 2) for f in (100, 1000, 3000, 7000, 12000)}
+                assert "errors=0" in str(out) and "unknown" not in str(out).lower() and max(map(abs, off.values())) < 0.35, (clear, rate, off)      # 그래프의 식은 엔진 표를 어림한 것
+        assert abs(chains.auto_preamp_db(u, folder) + max(0.0, float(want.max()))) < 0.01
+    # 왜곡 표는 엔진의 곡선으로 계산한 것
+    src = (ROOT / "engine" / "core" / "TubeTables.h").read_text("utf-8")
+    curves = np.array([[float(v[:-1]) for v in re.findall(r"-?[\d.]+(?:e-?\d+)?f", r)] for r in re.findall(r"\{(-?\d[^{}]*)\}", src[src.index("kTubeCurves["):])])
+    assert curves.shape == (21, 81)
+    soft = re.search(r"kTubeSoft\[.*?= \{(.*?)\};", src, re.S).group(1)
+    soft = [[float(v) for v in r.split(",")] for r in re.findall(r"\{([^{}]*)\}", soft)]
+    assert len(soft) == 6 and tuple(soft[1]) == tube.SOFT, "고음 덜기 = 엔진 표의 48 kHz 줄"
+    x0, t = np.sinh(np.linspace(-1, 1, 81) * np.arcsinh(16)) / 4, np.linspace(-5, 5, 2001)
+    w = np.exp(-t * t / 2) / np.exp(-t * t / 2).sum()
+    for i in (0, 6, 20):
+        for j, db in enumerate(range(-40, 1, 5)):
+            x = t * 10 ** (db / 20)
+            y = np.interp(x, x0, curves[i])
+            y = y - (w * y).sum()
+            rest = y - (w * x * y).sum() / (w * x * x).sum() * x
+            assert abs(100 * np.sqrt((w * rest * rest).sum() / (w * y * y).sum()) - tube.DIST[i][j]) < 0.02, (i, db)
+    d = [tube.distortion({"warm": v, "clear": 0}) for v in range(0, 101, 5)]
+    assert d[0] == 0 and d == sorted(d) and d[6] < tube.LAMPS[0] and d[20] > tube.LAMPS[1]
+    assert tube.distortion({"warm": 30}, -40) < 0.4 < 7 < tube.distortion({"warm": 30}, -10) and tube.distortion({"warm": 30, "clear": 80}) > tube.distortion({"warm": 30})
+
+
+def test_menu_plugins():
+    """VST 고르기 메뉴: 같은 플러그인의 VST3 가 있으면 VST2 는 안 보임."""
+    ps = [Path(x) for x in ("C:/V3/Foo.vst3", "C:/V3/Bar.vst3", "C:/V2/foo.dll", "C:/V2/Bar_x64.dll", "C:/V2/Only.dll", "C:/V2/Bar (64-bit).dll", "C:/V2/Bar 2.dll")]
+    assert [p.name for p in engine_ctl.menu_plugins(ps)] == ["Foo.vst3", "Bar.vst3", "Only.dll", "Bar 2.dll"]
+    assert [p.name for p in engine_ctl.menu_plugins(ps[2:3])] == ["foo.dll"]
+
+
 def test_song_level():
-    """곡 음량 맞춤: LUFS, 처음 듣는 곡은 막기만, 다시 틀면 제 크기, 키우는 한도, 저장."""
+    """자동 노멀라이즈: LUFS, 처음 듣는 곡은 막기만, 다시 틀면 제 크기, 키우는 한도, 저장."""
     from app.audio.loudness import integrated_lufs
     from app.core import song_level as sl
     from app.core.now_playing import State

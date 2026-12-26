@@ -2,7 +2,7 @@
 '모드' 탭: 무엇을 켜고 끌지(블록 · DSP · 스템EQ)를 이름 붙여 저장해 두고, 큰 카드에서 하나를 골라 바꿈. 모든 장치의 모드가 한 화면에 있고,
 카드마다 어느 장치의 것인지 고름 (지금 듣는 장치의 것이 맨 앞).
 
-모드에는 켜짐/꺼짐만 있고 값은 모든 모드가 같이 씀 (chains.Mode). 모드를 켜 둔 채 켜고 끄면 그 모드에 바로 저장됨.
+모드에는 켜짐/꺼짐과 DSP 탭의 값이 있고, 블록 · 스템EQ 의 값은 모든 모드가 같이 씀 (chains.Mode). 카드 ⋯ 메뉴의 '지금 상태 저장'을 눌러야 저장됨.
 카드의 곡선은 그 모드를 켰을 때의 EQ — 켜지 않은 모드도 따로 계산함 (chains.mode_curve, 실제 설정은 안 건드림).
 """
 from __future__ import annotations
@@ -24,14 +24,14 @@ from .dsp_page import TITLES
 from .theme import role
 
 HELP = ("지금 켜진 블록 · DSP · 스템EQ 를 모드로 저장해 두고 한 번에 바꿔요. 한 장치에서 모드는 하나만 켜져요.\n\n"
-        "•  모드를 켠 채로 무엇이든 켜고 끄면 그 모드에 바로 저장돼요 (Ctrl+Z 로 되돌리기).\n"
-        "•  EQ · DSP · 스템의 값은 같은 장치의 모드끼리 같이 써요.\n"
-        "•  블록을 새로 넣으면 지금 모드에서만 켜져요. 지우면 그 장치의 모든 모드에서 없어져요 — 한 모드에서만 빼려면 끄세요.\n"
+        "•  모드를 켠 채로 켜고 끈 것, 'DSP' 탭에서 바꾼 값은 바로 들리지만 저장은 안 돼요. 카드 오른쪽 위 ⋯ 메뉴의 '지금 상태 저장'을 눌러야 그 모드에 남아요.\n"
+        "•  저장 안 한 채로 카드를 누르거나 다른 모드로 바꾸면 저장해 둔 상태로 돌아가요 (Ctrl+Z 로 되돌리기).\n"
+        "•  켜고 끈 것과 'DSP' 탭의 값은 모드마다 따로예요. EQ 같은 블록과 스템EQ 의 값은 같은 장치의 모드끼리 같이 써요.\n"
+        "•  새로 넣은 블록은 저장한 모드에서만 켜져요. 지우면 그 장치의 모든 모드에서 없어져요 — 한 모드에서만 빼려면 끄세요.\n"
         "•  '+ 프로그램'으로 게임이나 재생 앱을 정해 두면, 켜져 있는 동안 그 모드로 바뀌고 끄면 원래 모드로 돌아와요.\n"
         "•  다른 DAC 에서도 쓰려면 카드의 '장치'에서 고르세요. 필요한 블록까지 복사돼요.\n"
-        "•  Ctrl+Alt+1~9 는 지금 듣는 장치의 모드를 차례대로 골라요 (그 장치에 모드가 없으면 '모든 장치'의 모드).\n"
-        "•  카드 아래의 단축키를 누르면 원하는 키로 바꿀 수 있어요. 직접 정한 키는 어느 장치를 듣든 그 모드를 켜요.")
-CHIPS = {"level": "음량 맞춤", "vital": "Vital DSP", "deesser": "디에서", "crossfeed": "크로스피드", "reverb": "리버브", "loudness": "라우드니스"}
+        "•  단축키는 카드 아래의 '+ 단축키'를 눌러 원하는 키로 만들어요. 어느 장치를 듣든 그 모드를 켜요.")
+CHIPS = {"level": "노멀라이즈", "vital": "인핸서", "deepbass": "딥 베이스", "virtualbass": "가상 저음", "tube": "진공관", "deesser": "디에서", "crossfeed": "크로스피드", "reverb": "리버브", "loudness": "라우드니스"}
 ADD_TEXT = "+\n지금 상태로 모드 만들기"
 ADD_FIRST = "+\n지금 상태로 모드 만들기\n\n지금 켜진 블록 · DSP · 스템EQ 를\n저장해 두고 한 번에 바꿔요\n예: 스피커 / 헤드폰, 음악 / 영화"
 
@@ -137,7 +137,7 @@ class ModeCard(QFrame):
     """모드 하나: 누르면 (또는 Enter · Space) 그 모드로."""
     HEIGHT, LINES = 396, 3
 
-    def __init__(self, page, mode: chains.Mode, i: int, n: int, device: str, key: str):
+    def __init__(self, page, mode: chains.Mode, i: int, n: int, device: str):
         super().__init__()
         self.page, self.id = page, mode.id
         self.setObjectName("modeCard")
@@ -159,13 +159,17 @@ class ModeCard(QFrame):
         more = QToolButton()
         more.setText("⋯")
         more.setAutoRaise(True)
-        more.setToolTip("고치기 · 이름 · 차례 · 지우기")
+        more.setToolTip("지금 상태 저장 · 고치기 · 이름 · 단축키 · 차례 · 지우기")
         more.setAccessibleName(f"{mode.name} 메뉴")
         more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         m = self.menu = QMenu(more)
+        self.act_save = m.addAction("지금 상태 저장", lambda *_a: page.save(self.id))
+        m.addSeparator()
         m.addAction("고치기…", lambda *_a: page.edit(self.id))
         m.addAction("이름 바꾸기…", lambda *_a: page.rename(self.id))
-        m.addAction("단축키 정하기…", lambda *_a: page.pick_key(self.id))
+        m.addAction("단축키 바꾸기…" if mode.key else "단축키 만들기…", lambda *_a: page.pick_key(self.id))
+        if mode.key:
+            m.addAction("단축키 지우기", lambda *_a: page.set_key(self.id, ""))
         m.addSeparator()
         m.addAction("앞으로", lambda *_a: page.move(self.id, -1)).setEnabled(i > 0)
         m.addAction("뒤로", lambda *_a: page.move(self.id, 1)).setEnabled(i < n - 1)
@@ -202,23 +206,25 @@ class ModeCard(QFrame):
         lay.addWidget(self.chips)
         self.also_lb = ElideLabel()                           # '모든 장치'에 켜 둔 것도 이 장치에 같이 걸림
         role(self.also_lb, "muted")
-        self.btn_key = QPushButton(mode.key or key or "+ 단축키")
+        self.btn_key = QPushButton(mode.key or "+ 단축키")
         self.btn_key.setObjectName("modeDev")
-        self.btn_key.setToolTip("누르면 이 모드의 단축키를 바꿔요")
-        self.btn_key.setAccessibleName(f"{mode.name} 단축키: {mode.key or key or '없음'}")
+        self.btn_key.setToolTip("누르면 이 모드의 단축키를 바꾸거나 지워요" if mode.key else "누르면 이 모드를 켜는 단축키를 만들어요")
+        self.btn_key.setAccessibleName(f"{mode.name} 단축키: {mode.key or '없음'}")
         self.btn_key.clicked.connect(lambda: page.pick_key(self.id))
         foot = button_row(self.btn_key, theme.SP3, self.also_lb, stretch=False)
         foot.setStretch(2, 1)
         lay.addLayout(foot)
 
-    def show_state(self, on: str, items: list[str], fx: list[str], also: list[str]):
-        """on: "true" = 지금 듣는 소리에 걸림 · "other" = 다른 장치에서 켜져 있음 · "" = 꺼짐."""
+    def show_state(self, on: str, items: list[str], fx: list[str], also: list[str], live: bool = False, dirty: bool = False):
+        """on: "true" = 지금 듣는 소리에 걸림 · "other" = 다른 장치에서 켜져 있음 · "" = 꺼짐. live = 그 장치의 켜진 모드, dirty = 저장 안 한 것이 있음."""
         if self.property("on") != on:
             self.setProperty("on", on)
             self.style().unpolish(self)
             self.style().polish(self)
-        self.on_lb.setText({"true": "켜짐", "other": "그 장치에서 켜짐"}.get(on, ""))
-        self.on_lb.setStyleSheet(f"color: {theme.ACCENT_TEXT if on == 'true' else theme.TEXT3}; font-weight: 700;")
+        self.act_save.setEnabled(dirty or not live)
+        self.on_lb.setText("저장 안 됨" if on and dirty else {"true": "켜짐", "other": "그 장치에서 켜짐"}.get(on, ""))
+        self.on_lb.setToolTip("켜져 있고, 저장 안 한 것이 있어요.\n⋯ 메뉴의 '지금 상태 저장'을 누르면 남고, 카드를 누르면 저장해 둔 상태로 돌아가요" if on and dirty else "")
+        self.on_lb.setStyleSheet(f"color: {theme.ORANGE if dirty else theme.ACCENT_TEXT if on == 'true' else theme.TEXT3}; font-weight: 700;")
         self.on_lb.setVisible(bool(on))
         n = self.LINES
         cut = items if len(items) <= n else items[:n - 1] + [f"외 {len(items) - n + 1}개"]
@@ -247,7 +253,7 @@ class ModeCard(QFrame):
 
 
 class ModeEditor(QDialog):
-    """지금 켜진 모드에서 무엇을 켤지 (바꾸는 대로 들리고 저장됨)."""
+    """지금 켜진 모드에서 무엇을 켤지 (바꾸는 대로 들리고, '저장'을 눌러야 남음)."""
 
     def __init__(self, page):
         super().__init__(page.win)
@@ -261,7 +267,7 @@ class ModeEditor(QDialog):
         lay.setSpacing(theme.SP3)
         self.title_lb = heading("")
         lay.addWidget(self.title_lb)
-        lay.addWidget(hint("이 모드에서 켤 것을 고르세요. 바로 들리고 바로 저장돼요."))
+        lay.addWidget(hint("이 모드에서 켤 것을 고르세요. 바로 들리고, '저장'을 눌러야 모드에 남아요."))
         card = Card("")
         cols = QHBoxLayout()
         cols.setSpacing(theme.SP4)
@@ -290,8 +296,8 @@ class ModeEditor(QDialog):
                 chk = self.dsp_checks[k] = self._check(TITLES[k], lambda on, k=k: self.win.dsp.toggle(k, on))
                 dsp.addWidget(chk)
                 continue
-            for sw, (name, _z) in vital.SWITCHES.items():      # Vital DSP 는 항목마다
-                chk = self.vital_checks[sw] = self._check(f"Vital · {name}", lambda on, sw=sw: self.win.dsp.switch_vital(sw, on))
+            for sw, (name, _z) in vital.SWITCHES.items():      # 딸깍 인핸서는 항목마다
+                chk = self.vital_checks[sw] = self._check(f"인핸서 · {name}", lambda on, sw=sw: self.win.dsp.switch_vital(sw, on))
                 dsp.addWidget(chk)
         dsp.addSpacing(theme.SP2)
         dsp.addWidget(muted_label("스템EQ"))
@@ -299,15 +305,18 @@ class ModeEditor(QDialog):
         dsp.addWidget(self.chk_stems)
         dsp.addStretch(1)
         lay.addWidget(card, 1)
-        close = role(QPushButton("닫기"), "primary")
+        self.btn_save, close = role(QPushButton("저장"), "primary"), role(QPushButton("닫기"), "ghost")
+        self.btn_save.setDefault(True)
+        self.btn_save.clicked.connect(lambda: self.save())
         close.clicked.connect(self.accept)
-        lay.addLayout(button_row(None, close))
+        lay.addLayout(button_row(None, close, self.btn_save))
         self.refresh()
 
     def refresh(self):
         c = self.win._chain()
         cur = chains.mode_of(c)
         self.title_lb.setText(cur.name if cur is not None else "지금 켜진 것")
+        self.btn_save.setEnabled(chains.mode_dirty(c))
         rows = _rows(c)
         key = [(b.id, d, b.label()) for b, d, _on in rows]
         if key != self._key:                                  # 켜고 끌 때는 표시만 바꿈
@@ -331,6 +340,12 @@ class ModeEditor(QDialog):
         for sw, chk in self.vital_checks.items():
             self._set(chk, b is not None and b.enabled and bool(b.params.get(sw, 1)), c is not None)
         self._set(self.chk_stems, bool(c is not None and c.stems.get("on")), c is not None)
+
+    def save(self):
+        m = chains.mode_of(self.win._chain())
+        if m is not None:
+            self.page.save(m.id)
+        self.accept()
 
     def _block_row(self, b: chains.Block, depth: int) -> QWidget:
         chk = self.checks[b.id] = self._check(b.label(), lambda on, i=b.id: self.toggle(i, on))
@@ -546,12 +561,12 @@ class KeyBox(QLabel):
 
 
 class KeyDialog(QDialog):
-    """모드의 단축키 정하기: 원하는 키를 함께 누름."""
+    """모드의 단축키 만들기 · 바꾸기 · 지우기: 원하는 키를 함께 누름."""
 
     def __init__(self, page, mode: chains.Mode, modes: list):
         super().__init__(page.win)
         self.page, self.mode, self.modes, self.key = page, mode, modes, mode.key
-        self.setWindowTitle("단축키 정하기")
+        self.setWindowTitle("모드 단축키")
         self.setMinimumWidth(420)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(theme.SP5, theme.SP4, theme.SP5, theme.SP4)
@@ -564,14 +579,14 @@ class KeyDialog(QDialog):
         self.note = hint("")
         self.note.setMinimumHeight(self.note.fontMetrics().lineSpacing() * 2)
         lay.addWidget(self.note)
-        base = role(QPushButton("기본으로"), "ghost")
-        base.setToolTip("정한 키를 지우고, 카드 차례대로 Ctrl+Alt+1~9 를 써요")
-        base.clicked.connect(lambda: self._set("", "정한 키를 지워요."))
+        self.btn_del = role(QPushButton("단축키 지우기"), "ghost")
+        self.btn_del.clicked.connect(lambda: (self._set("", ""), self.accept()))
+        self.btn_del.setVisible(bool(mode.key))
         self.btn_ok, no = role(QPushButton("확인"), "primary"), role(QPushButton("취소"), "ghost")
         self.btn_ok.setDefault(True)
         self.btn_ok.clicked.connect(self.accept)
         no.clicked.connect(self.reject)
-        lay.addLayout(button_row(base, None, no, self.btn_ok))
+        lay.addLayout(button_row(self.btn_del, None, no, self.btn_ok))
         self._set(self.key, "")
         self.box.setFocus()
 
@@ -663,15 +678,14 @@ class ModePage(QWidget):
         self.win._keep_modes()
         s, cs = self.win.setup, self._chains()
         self.warn_lb.setText("" if s.enabled else "전역 EQ 가 꺼져 있어요 — 원음이에요.")
-        hot = chains.mode_chain(s, self._first)
         rows = [(c, m, i) for c in cs for i, m in enumerate(c.modes)]
-        key = [(m.id, m.name, tuple(m.apps), self.name_of(c), c is hot, m.key) for c, m, _i in rows]
+        key = [(m.id, m.name, tuple(m.apps), self.name_of(c), m.key) for c, m, _i in rows]
         if key != self._key:
             self._key, self._cols = key, 0
             for w in self.cards.values():
                 w.hide()
                 w.deleteLater()
-            self.cards = {m.id: ModeCard(self, m, i, len(c.modes), self.name_of(c), f"Ctrl+Alt+{i + 1}" if c is hot and i < 9 else "")
+            self.cards = {m.id: ModeCard(self, m, i, len(c.modes), self.name_of(c))
                           for c, m, i in rows}
             self.btn_add.setText(ADD_TEXT if rows else ADD_FIRST)
         self._place()
@@ -681,7 +695,8 @@ class ModePage(QWidget):
             items, fx = _items(c, m.on, m.stems)
             also = both[0] + [x for x in both[1] if not (x == "스템EQ" and m.stems)] if c is not main else []
             here = not c.device or c.device.lower() == self._first.lower()
-            self.cards[m.id].show_state("" if m.id != c.mode or not c.enabled else "true" if here else "other", items, fx, also)
+            live = m.id == c.mode
+            self.cards[m.id].show_state("" if not live or not c.enabled else "true" if here else "other", items, fx, also, live, live and chains.mode_dirty(c))
         self._timer.start()
 
     def _place(self):
@@ -747,17 +762,28 @@ class ModePage(QWidget):
         win._run_bg(lambda: chains.mode_curve(s, device, live, Path(paths.user_dir()) / "mode_view", text, named_profile_text, chans), done)
 
     # ---------- 바꾸기 ----------
-    def pick(self, mode_id: str):
+    def pick(self, mode_id: str, keep: bool = False):
+        """keep = 이미 켜져 있으면 저장 안 한 것도 그대로 둠 (아니면 저장해 둔 상태로)."""
         c, m = self._mode(mode_id)
         if m is None:
             return
         self._select(c)
-        if c.mode != mode_id or not c.enabled:
+        if c.mode != mode_id or not c.enabled or not keep and chains.mode_dirty(c):
             self.win.use_mode(c, mode_id)
+
+    def save(self, mode_id: str):
+        """지금 켜고 끈 상태 · DSP 값을 이 모드에."""
+        c, m = self._mode(mode_id)
+        if m is None:
+            return
+        chains.save_mode(c, m)
+        self._select(c)
+        self.win._refresh_chain_view()
+        self.win._changed(f"'{m.name}' 모드에 지금 상태를 저장했어요")
 
     def edit(self, mode_id: str):
         """고치는 동안 들리게 그 모드를 켜고 엶."""
-        self.pick(mode_id)
+        self.pick(mode_id, keep=True)
         self.editor = ModeEditor(self)
         try:
             self.editor.exec()
@@ -780,7 +806,7 @@ class ModePage(QWidget):
         chains.add_mode(chain, name)
         self._select(chain)
         self.win._refresh_chain_view()
-        self.win._changed(f"'{name}' 모드를 만들었어요 — 이제 켜고 끄면 여기에 저장돼요")
+        self.win._changed(f"'{name}' 모드를 만들었어요 — 바꾼 뒤에는 ⋯ 메뉴의 '지금 상태 저장'을 누르세요")
 
     def rename(self, mode_id: str, name: str | None = None):
         _c, m = self._mode(mode_id)
@@ -821,14 +847,20 @@ class ModePage(QWidget):
         finally:
             dlg.deleteLater()
             self.win.tray.apply_hotkey_pref()
-        if ok and key != m.key:
+        if ok:
+            self.set_key(mode_id, key)
+
+    def set_key(self, mode_id: str, key: str):
+        """key = "" 면 지움."""
+        _c, m = self._mode(mode_id)
+        if m is not None and key != m.key:
             for d in self.win.setup.chains:                   # 키 하나는 모드 하나에만
                 for x in d.modes:
                     if key and x.key == key:
                         x.key = ""
             m.key = key
             self.win._refresh_chain_view()
-            self.win._changed(f"'{m.name}' 모드 단축키: {key}" if key else f"'{m.name}' 모드의 단축키를 기본으로 되돌렸어요")
+            self.win._changed(f"'{m.name}' 모드 단축키: {key}" if key else f"'{m.name}' 모드의 단축키를 지웠어요")
 
     def move(self, mode_id: str, step: int):
         c, m = self._mode(mode_id)

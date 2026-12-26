@@ -321,23 +321,23 @@ def page_personal():
 def page_dsp():
     w = window()
     c = w._chain()
-    for kind in ("vital", "crossfeed"):
+    for kind in ("vital", "tube", "deepbass", "crossfeed"):
         if kind not in [b.kind for b in c.blocks]:
             c.blocks.append(chains.Block.new(kind, on=True))
     w._fill_blocks(select=0)
     w._changed()
-    w.resize(SIZE[0], 960)                                   # 아래 카드까지 다 보이게
+    w.resize(SIZE[0], 1200)                                  # 아래 카드까지 다 보이게
     w.show_dsp()
     pump(20)
     hide_toasts(w)
     d = w.dsp
     img = annotate(grab(w), "DSP", "보정과 따로, 소리를 꾸미는 효과예요. 마음에 드는 것만 하나씩 켜 보세요", [
-        (at(w, d.cards["level"]), "곡 음량 맞춤", "곡마다 다른 크기를 비슷하게 맞춰요."),
-        (at(w, d.vital), "Vital DSP", "'Process'부터 올려 보세요. 저음이 단단해지고 소리가 또렷해져요. '원음과 비교'로 확인해요."),
-        (at(w, d.cards["deesser"]), "디에서", "'ㅅ' · 'ㅊ' 소리가 쏠 때 줄여 줘요."),
+        (at(w, d.btn_add), "+ DSP 추가", "쓸 것만 골라 넣어요. 카드 오른쪽의 X 로 빼고, 이름 앞의 화살표로 접어요."),
+        (at(w, d.vital), "딸깍 인핸서", "'Process'부터 올려 보세요. 저음이 단단해지고 소리가 또렷해져요."),
+        (at(w, d.cards["deepbass"]), "딥 베이스", "저음이 약한 헤드폰의 맨 밑 저음을 키워요."),
+        (at(w, d.cards["tube"]), "딸깍 진공관", "따뜻함은 배음, 또렷함은 음색을 바꿔요. 따뜻함 30 안팎부터 들어 보세요."),
         (at(w, d.cards["crossfeed"]), "크로스피드", "헤드폰 소리를 앞에 놓인 스피커처럼 바꿔요."),
-        (at(w, d.cards["reverb"]), "리버브", "작은 방에서 듣는 듯한 울림을 조금 더해요."),
-        (at(w, d.cards["loudness"]), "라우드니스 보정", "작은 소리로 들을 때 저음 · 고음이 약해지는 것을 채워 줘요."),
+        (at(w, d.chk_bypass), "VST/DSP 바이패스", "한꺼번에 빼고 원래 소리와 비교해요."),
     ])
     w.resize(*SIZE)
     return img

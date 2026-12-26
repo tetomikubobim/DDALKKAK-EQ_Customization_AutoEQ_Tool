@@ -1202,7 +1202,7 @@ static void TestSpectrum()
 // ---------- 라우드니스 보정 · 디더 ----------
 static std::vector<double> ImpulseDb(Engine& e, const std::vector<double>& freqs, double fs = 48000)
 {
-	const int n = 1 << 16;
+	const int n = 1 << (fs > 200000 ? 18 : 16);                      // 낮은 저음의 울림이 다 끝날 만큼
 	std::vector<float> b(static_cast<size_t>(n) * 2, 0.0f);
 	e.Reset();
 	b[0] = b[1] = 1.0f;
@@ -1518,6 +1518,159 @@ static void TestKeyShift()
 	}
 }
 
+static void TestBassHarmonics()
+{
+	wprintf(L"[bass harmonics]\n");
+	Program p = Load(L"BassHarmonics: Freq 120 Amount 60 Original 40");
+	Check(p.errorCount() == 0 && p.ops.size() == 1 && p.ops[0].bassHarmonics.freq == 120 && p.ops[0].bassHarmonics.amount == 60 && p.ops[0].bassHarmonics.original == 40, L"BassHarmonics parse");
+	Check(Load(L"BassHarmonics: Freq nan").errorCount() == 1, L"bad numbers");
+
+	auto run = [](const std::wstring& line, double fs, std::vector<float> x, int block) {
+		Engine e;
+		e.Build(Load(line.c_str(), Stereo(fs)), fs, block);
+		for (size_t at = 0; at + static_cast<size_t>(block) * 2 <= x.size(); at += static_cast<size_t>(block) * 2)
+			e.Process(&x[at], 2, &x[at], 2, block);
+		return x;
+	};
+	auto wave = [](double fs, double hz, double seconds, auto level) {
+		const int n = static_cast<int>(fs * seconds) / 480 * 480;
+		std::vector<float> x(static_cast<size_t>(n) * 2);
+		for (int i = 0; i < n; i++)
+			x[static_cast<size_t>(i) * 2] = x[static_cast<size_t>(i) * 2 + 1] = static_cast<float>(level(i / fs) * std::sin(6.283185307179586 * hz * i / fs));
+		return x;
+	};
+	auto rms = [](const std::vector<float>& x, double fs, double from, double to) {
+		double s = 0;
+		int n = 0;
+		for (int i = static_cast<int>(from * fs); i < static_cast<int>(to * fs); i++, n++)
+			s += static_cast<double>(x[static_cast<size_t>(i) * 2]) * x[static_cast<size_t>(i) * 2];
+		return 10 * std::log10(s / n + 1e-20);
+	};
+	auto tone = [](const std::vector<float>& x, double hz, double fs) {
+		std::complex<double> a = 0;
+		const int n = static_cast<int>(x.size() / 2), len = static_cast<int>(fs / 5), from = n - len;
+		for (int i = from; i < n; i++)
+			a += static_cast<double>(x[static_cast<size_t>(i) * 2]) * std::polar(1.0, -6.283185307179586 * hz * i / fs);
+		return std::abs(a) * 2 / len;
+	};
+	for (double fs : {8000.0, 44100.0, 48000.0, 96000.0, 192000.0})
+	{
+		const std::wstring at = L" at " + std::to_wstring(static_cast<int>(fs));
+		// 작은 스피커용 저음: 60 Hz → 120 · 180 Hz, 원래 저음은 고른 만큼, 저음이 아니면 그대로
+		const auto low = wave(fs, 60, 2, [](double) { return 0.25; }), mid = wave(fs, 500, 2, [](double) { return 0.25; });
+		const auto y = run(L"BassHarmonics: Freq 80 Amount 50", fs, low, 480);
+		Check(std::fabs(Db(tone(y, 60, fs) / 0.25)) < 0.1 && tone(y, 120, fs) > 0.25 * 0.03 && tone(y, 180, fs) > 0.25 * 0.04 && tone(y, 420, fs) < 0.25 * 0.002, L"bass harmonics" + at);
+		Check(tone(run(L"BassHarmonics: Freq 80 Amount 0 Original 0", fs, low, 480), 60, fs) < 0.25 * 0.55 && std::fabs(Db(tone(run(L"BassHarmonics: Freq 80 Amount 100 Original 0", fs, mid, 480), 500, fs) / 0.25)) < 0.1, L"original bass / mids untouched" + at);
+	}
+	// 노브를 돌려 새로 만들어져도 툭 튀지 않게: Vital 의 저음 컴프레서는 눌린 뒤에 들려줌
+	{
+		const double fs = 48000;
+		Engine comp, plain;
+		comp.Build(Load(L"VitalDSP: Process 60 Bass -60 BassComp 30", Stereo(fs)), fs, 480);
+		plain.Build(Load(L"VitalDSP: Process 60 Bass -60 BassComp 0", Stereo(fs)), fs, 480);
+		Check(comp.WarmFrames() == 2880 && plain.WarmFrames() == 0, L"Bass Comp settles before it is heard");
+		Engine low;                       // 가상 저음도: 거르개가 차오르기 전에는 배음이 비어 있음
+		low.Build(Load(L"BassHarmonics: Freq 80 Amount 50", Stereo(fs)), fs, 480);
+		Check(low.WarmFrames() == 2880, L"bass harmonics settle before they are heard");
+	}
+	// 이상한 값이 와도 멈추지 않고, 블록 크기가 달라도 같은 소리
+	auto loud = wave(48000, 1000, 1, [](double t) { return std::fmod(t, 0.25) < 0.05 ? 0.95 : 0.05; });
+	const wchar_t* both = L"BassHarmonics: Freq 100 Amount 80 Original 50";
+	Check(run(both, 48000, loud, 480) == run(both, 48000, loud, 32), L"same for any block size");
+	auto bad = loud;
+	bad[1000] = std::numeric_limits<float>::quiet_NaN(), bad[1003] = std::numeric_limits<float>::infinity();
+	bad = run(both, 48000, bad, 480);
+	Check(std::all_of(bad.end() - 9600, bad.end(), [](float v) { return std::isfinite(v); }) && rms(bad, 48000, 0.75, 1) > -30, L"recovers from NaN");
+}
+
+static void TestTube()
+{
+	wprintf(L"[tube]\n");
+	Program p = Load(L"Tube: Warm 60 Clear 20");
+	Check(p.errorCount() == 0 && p.ops.size() == 1 && p.ops[0].tube.warm == 60 && p.ops[0].tube.clear == 20, L"Tube parses");
+	Check(Load(L"Tube: Warm x").errorCount() == 1, L"Tube bad number");
+
+	auto run = [](const std::wstring& line, double fs, double hz, double level, double seconds) {
+		Engine e;
+		e.Build(Load(line.c_str(), Stereo(fs)), fs, 480);
+		const int n = static_cast<int>(fs * seconds) / 480 * 480;
+		std::vector<float> x(static_cast<size_t>(n) * 2);
+		for (int i = 0; i < n; i++)
+			x[static_cast<size_t>(i) * 2] = x[static_cast<size_t>(i) * 2 + 1] = static_cast<float>(level * std::sin(6.283185307179586 * hz * i / fs));
+		for (int at = 0; at < n; at += 480)
+			e.Process(&x[static_cast<size_t>(at) * 2], 2, &x[static_cast<size_t>(at) * 2], 2, 480);
+		return x;
+	};
+	auto tone = [](const std::vector<float>& x, double hz, double fs) {
+		std::complex<double> a = 0;
+		const int n = static_cast<int>(x.size() / 2), len = static_cast<int>(fs / 5), from = n - len;
+		for (int i = from; i < n; i++)
+			a += static_cast<double>(x[static_cast<size_t>(i) * 2]) * std::polar(1.0, -6.283185307179586 * hz * i / fs);
+		return std::abs(a) * 2 / len;
+	};
+	for (const wchar_t* k : {L"Tube: Warm 30", L"Tube: Warm 100 Clear 100", L"Tube: Warm 0 Clear 60"})
+		for (double fs : {8000.0, 32000.0, 44100.0, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0})
+		{
+			const double level = 0.25;
+			auto x = run(k, fs, 500, level, 1);
+			const double f1 = tone(x, 500, fs);
+			double peak = 0;
+			for (float v : x)
+				peak = (std::max)(peak, std::isfinite(v) ? std::fabs(static_cast<double>(v)) : 1e9);
+			Check(std::fabs(Db(f1 / level)) < 5 && peak < 1, std::wstring(k) + L" at " + std::to_wstring(static_cast<int>(fs)) + L" (" + std::to_wstring(Db(f1 / level)) + L" dB)");
+		}
+	// 배음: 잰 기기와 같은 양 (1 kHz -12 dBFS, 2차 · 3차 dBc). 따뜻함 0 이면 배음 없음
+	const double want[3][3] = {{30, -34.7, -51.3}, {50, -29.2, -40.2}, {100, -16.9, -19.6}};
+	for (const auto& w : want)
+	{
+		auto x = run(L"Tube: Warm " + std::to_wstring(static_cast<int>(w[0])), 48000, 1000, std::pow(10.0, -12 / 20.0), 1);
+		const double f1 = tone(x, 1000, 48000), h2 = Db(tone(x, 2000, 48000) / f1), h3 = Db(tone(x, 3000, 48000) / f1);
+		Check(std::fabs(h2 - w[1]) < 0.6 && std::fabs(h3 - w[2]) < 1.5, L"harmonics like the measured unit at " + std::to_wstring(static_cast<int>(w[0])) + L" (" + std::to_wstring(h2) + L" / " + std::to_wstring(h3) + L" dB)");
+	}
+	auto clean = run(L"Tube: Warm 0 Clear 100", 48000, 1000, 0.25, 1);
+	Check(tone(clean, 2000, 48000) < 0.25e-5, L"clear alone adds no harmonics");
+	// 또렷함: 잰 기기와 같은 모양 (1 kHz 를 기준으로 한 크기 차, dB)
+	for (double fs : {44100.0, 48000.0, 192000.0})
+	{
+		const auto rise = [&](const wchar_t* k, double hz) { return Db(tone(run(k, fs, hz, 0.05, 1), hz, fs) / tone(run(k, fs, 100, 0.05, 1), 100, fs)); };
+		const double mid = rise(L"Tube: Warm 0 Clear 50", 7000), top = rise(L"Tube: Warm 0 Clear 100", 7000), low = rise(L"Tube: Warm 0 Clear 100", 700);
+		Check(std::fabs(mid - 3.9) < 0.3 && std::fabs(top - 15.2) < 0.6 && std::fabs(low - 1.0) < 0.3, L"clear shape at " + std::to_wstring(static_cast<int>(fs)) + L" (" + std::to_wstring(mid) + L" / " + std::to_wstring(top) + L" / " + std::to_wstring(low) + L" dB)");
+	}
+	// 고음 덜기 · 직류 빼기: 잰 기기와 같은 음색 (1 kHz 를 기준으로 한 크기 차, dB. 작은 소리). 표에 없는 샘플레이트도 비슷하게
+	for (double fs : {44100.0, 48000.0, 64000.0, 96000.0, 192000.0, 384000.0})
+	{
+		const auto drop = [&](const wchar_t* k, double hz) { return Db(tone(run(k, fs, hz, 0.002, 1), hz, fs) / tone(run(k, fs, 1000, 0.002, 1), 1000, fs)); };
+		const double full = drop(L"Tube: Warm 100", 10000), some = drop(L"Tube: Warm 30", 10000), low = drop(L"Tube: Warm 30", 20);
+		Check(std::fabs(full + 2.08) < 0.25 && std::fabs(some + 0.2) < 0.1 && std::fabs(low + 0.57) < 0.05, L"warm darkens the top like the measured unit at " + std::to_wstring(static_cast<int>(fs)) + L" (" + std::to_wstring(full) + L" / " + std::to_wstring(some) + L" / " + std::to_wstring(low) + L" dB)");
+	}
+	// 이상한 값이 와도 돌아오고, 블록 크기가 달라도 같은 소리
+	auto play = [](std::vector<float> x, int block, const wchar_t* line = L"Tube: Warm 50 Clear 50") {
+		Engine e;
+		e.Build(Load(line, Stereo(48000)), 48000, block);
+		for (size_t at = 0; at + static_cast<size_t>(block) * 2 <= x.size(); at += static_cast<size_t>(block) * 2)
+			e.Process(&x[at], 2, &x[at], 2, block);
+		return x;
+	};
+	std::vector<float> noise(96000);
+	for (size_t i = 0; i < noise.size(); i++)
+		noise[i] = static_cast<float>(0.5 * std::sin(0.05 * static_cast<double>(i / 2)) + 0.2 * std::sin(0.9 * static_cast<double>(i / 2)));
+	Check(play(noise, 480) == play(noise, 32), L"same for any block size");
+	// 앞에 다른 단계가 있어도 (진공관이 이상한 값을 가리면 앞 단계가 망가진 채 남아 소리가 안 돌아옴)
+	for (const wchar_t* k : {L"Tube: Warm 50 Clear 50", L"Filter: ON PK Fc 100 Hz Gain 6 dB Q 1\nTube: Warm 50", L"BassHarmonics: Freq 80 Amount 50\nVitalDSP: Process 40 Bass -12\nTube: Warm 30\nLimiter: Ceiling -0.1"})
+	{
+		auto bad = noise;
+		bad[1000] = std::numeric_limits<float>::quiet_NaN(), bad[1003] = std::numeric_limits<float>::infinity();
+		bad = play(bad, 480, k);
+		const double hz = 0.05 * 48000 / 6.283185307179586, good = tone(play(noise, 480, k), hz, 48000);
+		Check(std::all_of(bad.end() - 9600, bad.end(), [](float v) { return std::isfinite(v) && std::fabs(v) < 2; }) && good > 0.2 && std::fabs(Db(tone(bad, hz, 48000) / good)) < 0.1, std::wstring(L"recovers from NaN: ") + k);
+	}
+	Engine e;
+	e.Build(Load(L"Tube: Warm 30"), 48000, 480);
+	Check(e.WarmFrames() == Tube::kLatency && e.TailFrames() > Tube::kLatency, L"tube warm-up and tail");
+	auto off = run(L"Tube: Warm 0 Clear 0", 48000, 500, 0.3, 0.2);
+	Check(std::fabs(off[2001 * 2] - 0.3 * std::sin(6.283185307179586 * 500 * 2001 / 48000)) < 1e-5, L"0 and 0 is untouched");
+}
+
 static void TestDeEsser()
 {
 	wprintf(L"[de-esser]\n");
@@ -1798,9 +1951,11 @@ static void TestLevelGuard()
 static void TestVital()
 {
 	wprintf(L"vital dsp\n");
-	Program p = Load(L"VitalDSP: Process 50 Bass -30 BassComp 10 MidHi 3500 LCFreq 8000 LCGain 15 Expander 20 Harmonics 5 Gain -2");
+	Program p = Load(L"VitalDSP: Process 50 Bass -30 BassComp 10 MidHi 3500 LCFreq 8000 LCGain 15 Expander 20 Harmonics 1 Gain -2");
 	Check(p.errorCount() == 0 && p.ops.size() == 1 && p.ops[0].vital.bass == -30 && p.ops[0].vital.gainDb == -2, L"VitalDSP parses");
 	Check(Load(L"VitalDSP: Process abc").errorCount() == 1, L"VitalDSP bad number");
+	p = Load(L"VitalDSP: Process 50 Bass 40 Drive -3.5 Split 1 Soft 60");
+	Check(p.errorCount() == 0 && p.ops[0].vital.drive == -3.5 && p.ops[0].vital.split == 1 && p.ops[0].vital.soft == 60, L"VitalDSP Drive · Split parses");
 	auto resp = [](const std::wstring& line, std::vector<double> fs) {
 		Engine e;
 		e.Build(Load(line), 48000, 480);
@@ -1811,105 +1966,222 @@ static void TestVital()
 	for (double v : resp(L"VitalDSP: Process 0 Bass 80 LCGain 0 Expander 0 Harmonics 0", {20, 50, 200, 1000, 5000, 20000}))
 		worst = (std::max)(worst, std::fabs(v));
 	Check(worst < 1e-4, L"Process 0 = untouched");
-	// 실물 MK2-T 의 저음 실측 곡선 (audiodrom.net, Process 12/20): Bass 가운데 · Soft 40·60·100 % · Tight 40·60·80·100 %
-	struct Curve { const wchar_t* bass; std::vector<std::pair<double, double>> pts; };
-	for (const Curve& c : {Curve{L"0", {{22, .2}, {40, -3.2}, {60, -7.3}, {80, -4.5}, {100, -1.6}, {150, -.5}, {300, -.35}}},
-			 Curve{L"-40", {{20, 2.2}, {40, 2.1}, {60, .1}, {80, -1.5}, {100, -1.85}, {200, -1}, {300, -.7}}},
-			 Curve{L"-60", {{21, 3.1}, {40, 4.3}, {60, 2.6}, {80, .6}, {100, -.7}, {200, -1.1}, {300, -.75}}},
-			 Curve{L"-100", {{21, 7}, {40, 9.8}, {55, 9.9}, {80, 6}, {100, 3.9}, {150, -.1}, {300, -.7}}},
-			 Curve{L"40", {{20, -1}, {33, -4}, {48.5, -15}, {60, -8.5}, {80, -2.8}, {130, -.5}, {300, -.15}}},
-			 Curve{L"60", {{20, -1}, {40, -2.4}, {60, -.8}, {80, .3}, {150, .7}, {300, .3}}},
-			 Curve{L"80", {{20, -.9}, {40, -.5}, {60, .9}, {100, 1.5}, {200, .8}, {300, .5}}},
-			 Curve{L"100", {{20, 0}, {40, 3.7}, {58, 4.7}, {100, 3}, {200, 1.2}, {300, .6}}}})
+	// 원본(Mk3-T)에 시험 신호를 통과시켜 잰 값 (48 kHz, -60 dBFS, 빈 설정을 뺀 dB. 입력단의 3 Hz 고역통과는 넣음)
+	const std::vector<double> at = {20, 30, 40, 57, 80, 120, 250, 1000, 3000, 6000, 10000, 16000, 20000};
+	struct Real { const wchar_t* knobs; std::vector<double> db; };
+	const std::vector<Real> real = {
+		{L"Process 70 Bass 0 MidHi 2000", {0.39, -1.21, -4.92, -22.47, -4.92, -1.53, -0.36, -0.68, 1.48, 4.8, 6.64, 7.26, 7.18}},
+		{L"Process 70 Bass -100 MidHi 2000", {9.79, 12.28, 13.89, 14.06, 11.67, 7.62, 1.46, -1.42, 1.19, 4.71, 6.6, 7.25, 7.17}},
+		{L"Process 70 Bass -20 MidHi 2000", {2.96, 3.31, 3.37, 2.4, 0.75, -0.3, -0.55, -0.66, 1.37, 4.75, 6.62, 7.26, 7.18}},
+		{L"Process 70 Bass 20 MidHi 2000", {-0.2, 0.3, 1.04, 1.95, 1.94, 1.39, 0.62, -0.27, 1.51, 4.8, 6.63, 7.26, 7.18}},
+		{L"Process 70 Bass 100 MidHi 2000", {2.95, 6.04, 8.08, 8.9, 7.38, 4.81, 1.85, 0.2, 1.59, 4.81, 6.64, 7.26, 7.18}},
+		{L"Process 40 Bass -12 MidHi 2000", {0.62, 0.4, -0.08, -0.91, -0.98, -0.65, -0.38, -0.47, 0.24, 2, 3.24, 3.71, 3.64}},
+		{L"Process 100 Bass 0 MidHi 1100", {0.96, -0.52, -3.83, -12.94, -4.32, -1.14, 0, 0.38, 5.03, 7.89, 8.8, 8.86, 8.66}},
+		{L"Process 100 Bass 0 MidHi 5000", {1, -0.42, -3.58, -13.26, -4.85, -1.5, -0.33, -1.1, -0.59, 2.76, 5.95, 8.21, 8.58}},
+		{L"Process 100 Bass 0 MidHi 22000", {1.01, -0.37, -3.47, -13.35, -5.07, -1.65, -0.45, -1.19, -2.51, -3.12, -4.1, -6.04, 3.16}},
+		{L"Process 0 LCGain 50 LCFreq 2593.4", {-0.1, -0.04, -0.02, -0.01, -0.01, 0, -0.01, -0.24, 0.29, 1.3, 1.55, 1.63, 1.67}},
+		{L"Process 0 LCGain 80 LCFreq 2593.4", {-0.1, -0.04, -0.02, -0.01, -0.01, -0.01, -0.03, -0.97, 1.94, 4.49, 5, 5.15, 5.21}},
+		{L"Process 0 LCGain 100 LCFreq 3366.6", {-0.1, -0.04, -0.02, -0.01, -0.01, -0.01, -0.03, -0.8, 0.35, 4.89, 6.42, 7, 7.13}},
+		{L"Process 100 Bass -50 MidHi 2800 Drive 5.61", {13.3, 15.87, 17.52, 17.72, 15.31, 11.14, 3.86, -3, 2.3, 8.04, 11.11, 12.5, 12.55}},
+		{L"Process 100 Bass -50 MidHi 2800 Drive -7.478", {4.93, 6.59, 7.76, 7.7, 5.57, 2.62, 0.04, -0.57, -0.03, 1.87, 3.64, 4.62, 4.68}},
+		{L"Process 0 Bass 0 Split 1 Soft 50", {3.6, 5.04, 6.08, 6.03, 4.14, 1.74, -0.11, -0.56, -0.87, -1.04, -1.28, -2.14, -3.83}},
+		{L"Process 100 Bass 50 MidHi 2800 Split 1 Soft 50", {8.33, 13, 16.1, 16.76, 13.13, 7.77, 2.26, -0.59, 0.11, 3.67, 6.03, 6.43, 4.77}},
+		{L"Process 50 Bass 30 MidHi 2800 Split 1 Soft 100", {3.14, 3.42, 2.98, 4.77, 5.29, 3.15, 0.25, -1.01, -0.99, 0.79, 2.35, 2.47, 0.8}},
+		{L"Process 0 Bass 0 Split 1 Soft 30 Drive -15.55", {0.12, 0.31, 0.43, 0.35, 0.06, -0.14, -0.22, -0.25, -0.3, -0.33, -0.37, -0.51, -0.8}},
+		{L"Process 50 Bass 30 MidHi 2800 Split 1 Soft 50 Drive 5.61", {4.35, 4.7, 4.29, 6.07, 6.48, 4.06, 0.51, -1.24, -1.63, -0.05, 1.26, 0.53, 0.25}},
+		{L"Process 85 Bass 65 MidHi 6000 LCGain 60 LCFreq 2791 Drive 1.967", {7.34, 10.9, 13.02, 13.66, 11.7, 8.25, 3.38, -0.57, 0.17, 4.23, 7.32, 10.01, 10.63}}};
+	for (const Real& c : real)
 	{
-		std::vector<double> fs;
-		for (auto& q : c.pts)
-			fs.push_back(q.first);
-		auto r = resp(std::wstring(L"VitalDSP: Process 51.7 MidHi 5000 Bass ") + c.bass, fs);
+		auto r = resp(std::wstring(L"VitalDSP: ") + c.knobs, at);
 		double err = 0;
-		for (size_t i = 0; i < fs.size(); i++)
-			err = (std::max)(err, std::fabs((std::max)(r[i] + 4.14, -12.0) - (std::max)(c.pts[i].second, -12.0)));
-		Check(err < 2.4, std::wstring(L"bass curve matches the measured hardware, bass ") + c.bass + L" (max err " + std::to_wstring(err) + L" dB)");
+		for (size_t i = 0; i < at.size(); i++)
+			err = (std::max)(err, std::fabs((std::max)(r[i], -20.0) - (std::max)(c.db[i], -20.0)));
+		Check(err < 0.12, std::wstring(L"matches the original: ") + c.knobs + L" (max err " + std::to_wstring(err) + L" dB)");
 	}
-	// Mid-Hi Tune 눈금: Tube 모델 매뉴얼의 그래프 (Process 최대, 5.5 kHz 에서 읽은 값)
-	double off = 0;
-	for (auto& q : {std::make_pair(1000, -3.1), std::make_pair(1500, -3.3), std::make_pair(2500, -3.6), std::make_pair(3000, -4.4), std::make_pair(5000, -6.3),
-			 std::make_pair(8000, -9.7), std::make_pair(14000, -12.5), std::make_pair(22000, -13.2)})
-		off = (std::max)(off, std::fabs(resp(L"VitalDSP: Process 100 Bass -30 MidHi " + std::to_wstring(q.first), {5500})[0] - q.second));
-	Check(off < 2.5, L"Mid-Hi Tune scale matches the measured curves (max err " + std::to_wstring(off) + L" dB)");
-	// 14 kHz 필터가 샘플레이트가 달라도 아날로그 식과 같음
-	for (double fs : {44100.0, 48000.0, 96000.0, 192000.0})
-		for (auto& q : {std::make_pair(L"1000", 0.245), std::make_pair(L"5000", 0.37), std::make_pair(L"22000", 0.752)})
+	// 샘플레이트가 달라도 같은 소리 (전화 음질은 그 샘플레이트에 있는 소리만)
+	for (double fs : {8000.0, 16000.0, 44100.0, 88200.0, 96000.0, 192000.0, 384000.0})
+		for (const Real* c : {&real[1], &real[6], &real[7], &real[8], &real[11], &real[13], &real[15], &real[19]})
 		{
 			Engine e;
-			e.Build(Load(std::wstring(L"VitalDSP: Process 100 BassOn 0 MidHi ") + q.first), fs, 480);
+			e.Build(Load(std::wstring(L"VitalDSP: ") + c->knobs), fs, 480);
 			e.SetMeasuring(true);
-			const std::vector<double> at = {200, 1000, 3000, 6000, 10000, 16000};
 			auto r = ImpulseDb(e, at, fs);
 			double err = 0;
 			for (size_t i = 0; i < at.size(); i++)
+				if (at[i] < 0.46 * fs)
+					err = (std::max)(err, std::fabs((std::max)(r[i], -20.0) - (std::max)(c->db[i], -20.0)));
+			Check(err < 0.08, std::wstring(c->knobs) + L" at " + std::to_wstring(static_cast<int>(fs)) + L" (max err " + std::to_wstring(err) + L" dB)");
+		}
+	// 어떤 샘플레이트에서도 큰 소리에 튀지 않고, 소리가 끝나면 조용해짐 (배음 · 저음 컴프레서까지 켜고)
+	for (double fs : {8000.0, 11025.0, 16000.0, 22050.0, 44100.0, 48000.0, 96000.0, 192000.0, 384000.0})
+		for (const wchar_t* knobs : {L"Process 100 Bass -100 BassComp 100 MidHi 22000 Drive 5.61 LCGain 100 LCFreq 20000 Expander 100", L"Process 100 Bass 100 BassComp 20 MidHi 1000 LCGain 100 LCFreq 2000",
+				 L"Process 60 Bass 80 Split 1 Soft 100 BassComp 50 Drive 5.61"})
+		{
+			Engine e;
+			e.Build(Load(std::wstring(L"VitalDSP: Harmonics 1 ") + knobs), fs, 480);
+			std::vector<float> b(960);
+			double most = 0, left = 0;
+			const int blocks = static_cast<int>(2 * fs / 480), loud = blocks / 8;
+			for (int k = 0; k < blocks; k++)
 			{
-				const std::complex<double> s(0, at[i] / 14450), h = 1.0 - 0.72 * (1.0 + 1.25 * s) / (s * s + s / q.second + 1.0);
-				err = (std::max)(err, std::fabs(r[i] - Db(std::abs(h))));
+				for (int i = 0; i < 480; i++)
+					b[static_cast<size_t>(i) * 2] = b[static_cast<size_t>(i) * 2 + 1] = k < loud ? (std::fmod((k * 480 + i) * 70 / fs, 1) < 0.5 ? 1.0f : -1.0f) : 0.0f;
+				e.Process(b.data(), 2, b.data(), 2, 480);
+				for (float v : b)
+					(k < blocks * 7 / 8 ? most : left) = (std::max)(k < blocks * 7 / 8 ? most : left, std::isfinite(v) ? std::fabs(static_cast<double>(v)) : 1e9);
 			}
-			Check(err < 1, L"Mid-Hi Tune " + std::wstring(q.first) + L" at " + std::to_wstring(static_cast<int>(fs)) + L" (max err " + std::to_wstring(err) + L" dB)");
+			Check(most > 0.5 && most < 60 && left < 1e-6, std::wstring(L"stays calm at ") + std::to_wstring(static_cast<int>(fs)) + L" Hz: " + knobs + L" (" + std::to_wstring(most) + L", " + std::to_wstring(left) + L")");
 		}
 	// 끄기: Bass 를 끄면 저음은 중역과 같은 크기, Mid-Hi 를 끄면 저음만 남고 나머지는 원음 그대로 · 중고역 배음도 없음
 	auto noBass = resp(L"VitalDSP: Process 60 BassOn 0 Bass 80", {20, 57, 200});
 	Check(std::fabs(noBass[0] - noBass[2]) < 0.1 && std::fabs(noBass[1] - noBass[2]) < 0.1, L"BassOn 0 = bass untouched");
 	worst = 0;
-	for (double v : resp(L"VitalDSP: Process 100 MidHiOn 0 BassOn 0 Harmonics 50", {20, 50, 200, 1000, 5000, 20000}))
+	for (double v : resp(L"VitalDSP: Process 100 MidHiOn 0 BassOn 0 Harmonics 1", {20, 50, 200, 1000, 5000, 20000}))
 		worst = (std::max)(worst, std::fabs(v));
 	Check(worst < 1e-4, L"both off = flat");
-	auto onlyBass = resp(L"VitalDSP: Process 100 MidHiOn 0 Bass -100", {57, 1000, 10000});
-	Check(onlyBass[0] > 18 && std::fabs(onlyBass[1]) < 1 && std::fabs(onlyBass[2]) < 0.3,
+	auto onlyBass = resp(L"VitalDSP: Process 100 MidHiOn 0 Bass -100", {57, 1000, 10000}), withHigh = resp(L"VitalDSP: Process 100 Bass -100", {57, 500});
+	Check(onlyBass[0] > 15 && std::fabs(onlyBass[0] - withHigh[0] + withHigh[1]) < 1.5 && std::fabs(onlyBass[1]) < 1 && std::fabs(onlyBass[2]) < 0.3,
 		L"MidHiOn 0 keeps the bass (" + std::to_wstring(onlyBass[0]) + L" dB)");
-	Check(Db(SineOut(L"VitalDSP: Process 100 MidHiOn 0 Harmonics 50", 3000, 0.2, {6000})[0]) < -110, L"MidHiOn 0 = no mid-hi harmonics");
-	auto t0 = resp(L"VitalDSP: Process 100 Bass 0", {20, 50, 100, 300}), t1 = resp(L"VitalDSP: Process 100 Bass 1", {20, 50, 100, 300});
-	off = 0;
-	for (size_t i = 0; i < 4; i++)
-		off = (std::max)(off, std::fabs(t0[i] - t1[i]));
-	Check(off < 0.8, L"tight bass starts smoothly (" + std::to_wstring(off) + L" dB)");
-	// LC-EQ: 실물 Mk3-T 녹음 (세기 8/10 에서 +4.8 dB → 최대 +5.7)
-	auto lc = resp(L"VitalDSP: Process 0 LCGain 80 LCFreq 2600", {100, 15000}), lcMax = resp(L"VitalDSP: Process 0 LCGain 100 LCFreq 2600", {15000});
-	Check(std::fabs(lc[0]) < 0.1 && std::fabs(lc[1] - 4.8) < 0.3 && std::fabs(lcMax[0] - 5.7) < 0.3, L"LC-EQ matches the measured level (" + std::to_wstring(lc[1]) + L" dB)");
-	// 저음 컴프레서: 큰 저음만 누르고 작은 소리 · 고음은 그대로
+	double off = 0;                                              // 원본도 80 Hz 에서 0.65 dB 움직임
+	for (const wchar_t* side : {L"-1", L"1"})
+	{
+		auto t0 = resp(L"VitalDSP: Process 100 Bass 0", {20, 80, 120, 300}), t1 = resp(std::wstring(L"VitalDSP: Process 100 Bass ") + side, {20, 80, 120, 300});
+		for (size_t i = 0; i < t0.size(); i++)
+			off = (std::max)(off, std::fabs(t0[i] - t1[i]));
+	}
+	Check(off < 0.7, L"bass knob leaves the centre smoothly (" + std::to_wstring(off) + L" dB)");
+	// 저음 컴프레서: 원본에서 잰 눌림 (Process 60 · Mid-Hi 2.8 kHz, 양쪽 같은 사인파 -54 ~ -6 dBFS 에서 6 dB 간격, 나온 크기 dB)
+	auto level = [&](const std::wstring& line, double hz, double amp, double right = 1) { return Db(SineOut(line, hz, amp, {hz}, right)[0] / amp); };
+	struct Press { const wchar_t* knobs; double hz; std::vector<double> db; };
+	for (const Press& c : {Press{L"Bass -100 BassComp 20", 50, {12.69, 12.69, 12.62, 12.48, 12.18, 11.47, 9.95, 7.34, 3.8}},
+			 Press{L"Bass -100 BassComp 30", 50, {12.69, 12.65, 12.49, 12.09, 11.15, 9.23, 6.31, 2.52, 2.11}},
+			 Press{L"Bass -100 BassComp 80", 50, {12.69, 12.26, 10.21, 6.96, 2.81, 2.17, 2.17, 2.16, 2.11}},
+			 Press{L"Bass -100 BassComp 30", 80, {10.04, 10.04, 9.93, 9.54, 8.77, 7.15, 4.44, 1.5, 0.16}},
+			 Press{L"Bass 100 BassComp 20", 80, {5.01, 5.01, 4.99, 4.93, 4.77, 4.42, 3.58, 2.11, 0.55}},
+			 Press{L"Bass 100 BassComp 50", 80, {5.01, 5.01, 4.81, 4.16, 2.79, 1.04, -0.31, -0.9, -0.91}},
+			 Press{L"Bass 0 BassComp 50", 100, {-2.39, -2.39, -2.39, -2.39, -2.43, -2.58, -3.27, -3.27, -3.27}}})
+	{
+		double err = 0;
+		for (size_t i = 0; i < c.db.size(); i++)
+			err = (std::max)(err, std::fabs(level(std::wstring(L"VitalDSP: Harmonics 1 Process 60 MidHi 2800 ") + c.knobs, c.hz, std::pow(10.0, (-54 + 6 * static_cast<double>(i)) / 20)) - c.db[i]));
+		Check(err < 0.15, std::wstring(L"presses like the original: ") + c.knobs + L" at " + std::to_wstring(static_cast<int>(c.hz)) + L" Hz (max err " + std::to_wstring(err) + L" dB)");
+	}
+	// 큰 저음만 누르고 작은 소리 · 고음은 그대로
 	const std::wstring bass = L"VitalDSP: Process 100 Bass -60 ";
-	auto level = [&](const std::wstring& line, double hz, double amp) { return Db(SineOut(line, hz, amp, {hz})[0] / amp); };
 	const double loud = level(bass, 50, 0.2) - level(bass + L"BassComp 80", 50, 0.2);
 	const double quiet = level(bass, 50, 0.0005) - level(bass + L"BassComp 80", 50, 0.0005);
 	const double high = level(bass, 8000, 0.2) - level(bass + L"BassComp 80", 8000, 0.2);
-	Check(loud > 5 && std::fabs(quiet) < 0.1 && std::fabs(high) < 0.05, L"bass compressor (loud " + std::to_wstring(loud) + L", quiet " +
+	Check(loud > 9 && std::fabs(quiet) < 0.1 && std::fabs(high) < 0.05, L"bass compressor (loud " + std::to_wstring(loud) + L", quiet " +
 		std::to_wstring(quiet) + L", high " + std::to_wstring(high) + L")");
-	const double pushed = level(bass + L"BassComp 40", 50, 0.05) - level(bass + L"BassComp 40 CompDrive 12", 50, 0.05);
-	const double same = level(bass, 50, 0.05) - level(bass + L"CompDrive 12", 50, 0.05);
-	Check(pushed > 2 && std::fabs(same) < 1e-6, L"CompDrive pushes the bass compressor only (" + std::to_wstring(pushed) + L" dB)");
-	// 풀리는 속도: 큰 저음이 끝나고 30 ms 뒤에는 거의 돌아옴 (실물 약 15 ms)
+	// Drive 를 올리면 컴프레서도 그만큼 크게 봄. 저음을 나누면 컴프레서는 Tight 만 누르고, 앞에서 커진 소리를 봄 (원본에서 잰 값, -42 ~ -6 dBFS)
+	for (const Press& c : {Press{L"Bass -100 Drive 5.61", 50, {17.33, 17.33, 17.32, 17.3, 17.2, 16.8, 14.97}},
+			 Press{L"Bass -100 BassComp 30 Drive 5.61", 50, {16.72, 15.74, 13.67, 10.32, 5.46, 4.51, 4.43}},
+			 Press{L"Bass -100 BassComp 30 Drive -15.55", 50, {3.66, 3.66, 3.62, 3.5, 3.22, 2.61, 1.62}},
+			 Press{L"Split 1 Soft 100 Bass 0 Process 0 BassComp 100", 50, {8.45, 8.45, 8.45, 8.45, 8.45, 8.45, 8.44}},
+			 Press{L"Split 1 Soft 0 Bass 100 BassComp 30", 100, {2.52, 2.45, 2.25, 1.84, 0.99, -0.18, -1.36}},
+			 Press{L"Split 1 Soft 100 Bass 100 BassComp 30", 100, {8.18, 8, 7.58, 6.75, 5.63, 4.48, 3.32}}})
 	{
-		Engine e;
-		e.Build(Load(bass + L"BassComp 80"), 48000, 480);
-		std::vector<float> x(48000 * 2);
-		for (int i = 0; i < 48000; i++)
-			x[static_cast<size_t>(i) * 2] = x[static_cast<size_t>(i) * 2 + 1] = static_cast<float>((i < 24000 ? 0.2 : 0.002) * std::sin(2 * 3.14159265358979 * 50 * i / 48000));
-		for (size_t i = 0; i < 48000; i += 480)
-			e.Process(&x[i * 2], 2, &x[i * 2], 2, 480);
-		auto top = [&](int from, int to) { float m = 0; for (int i = from; i < to; i++) m = (std::max)(m, std::fabs(x[static_cast<size_t>(i) * 2])); return Db(m); };
-		const double back = top(47000, 48000) - top(24000 + 4800, 24000 + 5760);
-		Check(std::fabs(back) < 1, L"bass compressor releases fast (" + std::to_wstring(back) + L" dB)");
+		double err = 0;
+		for (size_t i = 0; i < c.db.size(); i++)
+			err = (std::max)(err, std::fabs(level(std::wstring(L"VitalDSP: Harmonics 1 Process 60 MidHi 2800 ") + c.knobs, c.hz, std::pow(10.0, (-42 + 6 * static_cast<double>(i)) / 20)) - c.db[i]));
+		Check(err < 0.15, std::wstring(L"drives like the original: ") + c.knobs + L" (max err " + std::to_wstring(err) + L" dB)");
 	}
-	// LC 코일: LC-EQ 를 올린 만큼만, 홀수(3차) 배음, 저음은 깨끗하게
-	const std::wstring coil = L"VitalDSP: Process 0 LCFreq 3000 Harmonics 30 LCGain ";
-	auto c0 = SineOut(coil + L"0", 4000, 0.2, {8000, 12000}), c1 = SineOut(coil + L"60", 4000, 0.2, {8000, 12000}), c2 = SineOut(coil + L"60", 60, 0.2, {120, 180});
-	Check(Db(c0[1]) < -110 && Db(c1[1]) > -80 && Db(c1[0]) < -110 && Db(c2[1]) < -110, L"LC coil adds odd harmonics (" + std::to_wstring(Db(c1[1])) + L" dBFS)");
-	// 배음: 0 이면 없음. Mid-Hi 쪽은 중고역에만, Stereo Expander 쪽은 저음에도. 짝수(2차)가 홀수(3차)보다 큼
-	const std::wstring mid = L"VitalDSP: Process 100 Harmonics 50", both = mid + L" Expander 50";
-	auto clean = SineOut(L"VitalDSP: Process 100 Expander 50", 3000, 0.2, {6000, 9000});
+	// Split 이 꺼져 있으면 Soft 는 상관없음, Bass 를 끄면 나누기도 꺼짐
+	Check(resp(L"VitalDSP: Process 60 Bass 30 Soft 80", at) == resp(L"VitalDSP: Process 60 Bass 30", at) &&
+		resp(L"VitalDSP: Process 60 BassOn 0 Split 1 Soft 80", at) == resp(L"VitalDSP: Process 60 BassOn 0", at), L"Soft needs Split and Bass");
+	// 좌우를 더한 소리를 봄 (원본과 같음): 한쪽만 = 절반 크기의 양쪽, 뒤집힌 소리는 안 눌림. 한 채널만 골라 걸면 양쪽 같은 소리처럼
+	const std::wstring press = bass + L"BassComp 40";
+	const double none = level(bass, 50, 0.05), alone = level(press, 50, 0.05, 0), half = level(press, 50, 0.025), whole = level(press, 50, 0.05);
+	Check(std::fabs(alone - half) < 0.01 && std::fabs(level(press, 50, 0.05, -1) - none) < 0.06 && whole < alone - 1, L"bass compressor hears left + right (" +
+		std::to_wstring(none - alone) + L", " + std::to_wstring(none - whole) + L" dB)");
+	Check(std::fabs(level(L"Channel: L\n" + press, 50, 0.05, 0) - whole) < 0.01, L"one channel is pressed like both");
+	// 풀리는 모습: 큰 저음 0.5초가 끝난 뒤 100 · 200 · 300 · 600 ms. 많이 눌렀으면 0.3초쯤 닫혀 있다가 열리고, 조금 눌렀으면 바로 풀리기 시작함
+	auto after = [&](const std::wstring& line) {
+		std::vector<double> at50;
+		for (const std::wstring& one : {line, bass})
+		{
+			Engine e;
+			e.Build(Load(one), 48000, 480);
+			std::vector<float> y(96000 * 2);
+			for (int i = 0; i < 96000; i++)
+				y[static_cast<size_t>(i) * 2] = y[static_cast<size_t>(i) * 2 + 1] = static_cast<float>((i < 24000 ? 0.2 : 0.002) * std::sin(2 * 3.14159265358979 * 50 * i / 48000));
+			for (size_t i = 0; i < 96000; i += 480)
+				e.Process(&y[i * 2], 2, &y[i * 2], 2, 480);
+			for (int ms : {100, 200, 300, 600})     // 그때부터 한 주기 (20 ms) 의 크기
+			{
+				std::complex<double> acc = 0;
+				for (int i = 24000 + ms * 48; i < 24000 + ms * 48 + 960; i++)
+					acc += static_cast<double>(y[static_cast<size_t>(i) * 2]) * std::polar(1.0, -2 * 3.14159265358979 * 50 * i / 48000);
+				at50.push_back(Db(std::abs(acc)));
+			}
+		}
+		for (size_t i = 0; i < 4; i++)
+			at50[i] -= at50[i + 4];
+		return at50;
+	};
+	for (const auto& [comp, want] : {std::pair<const wchar_t*, std::vector<double>>{L"BassComp 80", {-9.41, -10.58, -10.5, -0.66}}, {L"BassComp 30", {-1.32, -0.69, -0.39, -0.09}}})
+	{
+		const auto got = after(bass + comp);
+		double err = 0;
+		for (size_t i = 0; i < 4; i++)
+			err = (std::max)(err, std::fabs(got[i] - want[i]));
+		Check(err < 0.15, std::wstring(L"opens like the original: ") + comp + L" (max err " + std::to_wstring(err) + L" dB)");
+	}
+	// 움직이는 저음: 0.5초마다 치는 킥 + 번갈아 나는 82 · 62 Hz 를 넣고, 100 ms 마다 50 ms 씩의 크기 (dBFS). 샘플레이트가 달라도 같음
+	auto moving = [&](const std::wstring& line, double fs) {
+		Engine e;
+		e.Build(Load(line), fs, 480);
+		const int n = static_cast<int>(2 * fs), step = static_cast<int>(fs / 10);
+		std::vector<float> y(static_cast<size_t>(n) * 2);
+		for (int i = 0; i < n; i++)
+		{
+			const double t = i / fs, b = std::fmod(t, 0.5), w = 2 * 3.14159265358979;
+			y[static_cast<size_t>(i) * 2] = y[static_cast<size_t>(i) * 2 + 1] = static_cast<float>(
+				0.4 * std::sin(w * (50 * b + 1.8 * (1 - std::exp(-b / 0.03)))) * std::exp(-b / 0.14) + 0.1 * std::sin(w * (std::fmod(t, 1) < 0.5 ? 82 : 62) * t));
+		}
+		for (int i = 0; i < n; i += 480)
+			e.Process(&y[static_cast<size_t>(i) * 2], 2, &y[static_cast<size_t>(i) * 2], 2, (std::min)(480, n - i));
+		std::vector<double> db;
+		for (int i = 0; i + step <= n; i += step)
+		{
+			double sum = 0;
+			for (int k = i; k < i + step / 2; k++)
+				sum += static_cast<double>(y[static_cast<size_t>(k) * 2]) * y[static_cast<size_t>(k) * 2];
+			db.push_back(10 * std::log10(sum / (step / 2)));
+		}
+		return db;
+	};
+	for (const Real& c : {Real{L"Process 100 Bass -100 BassComp 30", {-5.57, -10.86, -12.14, -13.29, -14.29, -8.56, -10.56, -11.15, -12.19, -13.77, -8.84, -11.4, -12.35, -13.38, -14.32, -8.56, -10.56, -11.15, -12.19, -13.77}},
+			 Real{L"Process 100 Bass -70 BassComp 60", {-6.17, -13.54, -17.1, -19.56, -21.1, -9.82, -13.8, -15.6, -17.55, -19.55, -9, -13.54, -17.1, -19.56, -21.1, -9.82, -13.8, -15.6, -17.55, -19.55}},
+			 Real{L"Process 100 Bass 100 BassComp 30", {-9.13, -20.75, -18.56, -17.31, -17.22, -12.36, -21.07, -19.66, -18.87, -19.27, -11.81, -20.79, -18.81, -17.42, -17.26, -12.37, -21.08, -19.66, -18.87, -19.27}},
+			 Real{L"Process 70 Bass 60 BassComp 60", {-12.34, -17.09, -20.51, -23.44, -24.31, -13.16, -17.43, -19.35, -21.52, -24.38, -12.24, -17.09, -20.51, -23.3, -24.32, -13.17, -17.43, -19.35, -21.52, -24.38}},
+			 Real{L"Process 70 Split 1 Soft 60 Bass 50 BassComp 40", {-7.46, -10.6, -14.54, -17.6, -19.44, -8.06, -10.9, -12.86, -14.82, -16.99, -7.34, -10.6, -14.54, -17.43, -19.45, -8.06, -10.9, -12.86, -14.82, -16.99}}})
+		for (double fs : {48000.0, 44100.0, 96000.0})
+		{
+			const auto got = moving(std::wstring(L"VitalDSP: Harmonics 1 MidHi 2800 ") + c.knobs, fs);
+			double err = 0;
+			for (size_t i = 0; i < c.db.size(); i++)
+				err = (std::max)(err, std::fabs(got[i] - c.db[i]));
+			Check(err < 0.3, std::wstring(L"moves like the original: ") + c.knobs + L" at " + std::to_wstring(static_cast<int>(fs)) + L" (max err " + std::to_wstring(err) + L" dB)");
+		}
+	// 배음: 원본에서 잰 2차 · 3차 (-14 dBFS 사인파, 나온 크기 dBFS). 나가는 소리에 늘 조금 + Process · Bass 만큼, Drive 는 나가는 소리가 커진 만큼만
+	struct Warm { const wchar_t* knobs; double hz, second, third; };
+	for (const Warm& c : {Warm{L"Process 100 Bass -60 Drive 4.375", 100, -55.1, -44.0},
+			 Warm{L"Process 100 Bass -60 Drive 4.375", 500, -83.3, -86.4},
+			 Warm{L"Process 100 Bass 80 Drive 4.375", 100, -54.2, -54.4},
+			 Warm{L"Process 100 Bass 80 Drive 4.375", 1000, -81.4, -98.0},
+			 Warm{L"Expander 100", 1000, -88.7, -129.2},
+			 Warm{L"Process 100 Split 1 Soft 35 Bass 50", 200, -80.5, -82.7},
+			 Warm{L"Process 0 Split 1 Soft 50 Bass 0", 200, -92.1, -128.8}})
+	{
+		auto o = SineOut(std::wstring(L"VitalDSP: Harmonics 1 MidHi 6000 ") + c.knobs, c.hz, std::pow(10.0, -14 / 20.0), {2 * c.hz, 3 * c.hz});
+		Check(std::fabs(Db(o[0]) - c.second) < 0.3 && (c.third < -110 ? Db(o[1]) < -110 : std::fabs(Db(o[1]) - c.third) < 1.5), std::wstring(L"harmonics like the original: ") + c.knobs + L" at " +
+			std::to_wstring(static_cast<int>(c.hz)) + L" Hz (" + std::to_wstring(Db(o[0])) + L", " + std::to_wstring(Db(o[1])) + L" dBFS)");
+	}
+	auto clean = SineOut(L"VitalDSP: Process 100 Bass -80 Expander 50", 3000, 0.2, {6000, 9000}), idle = SineOut(L"VitalDSP: Harmonics 1 Drive 5", 1000, 0.5, {0, 1000, 2000});
 	Check(Db(clean[0]) < -110 && Db(clean[1]) < -110, L"no harmonics at 0");
-	auto h3k = SineOut(mid, 3000, 0.2, {3000, 6000, 9000}), h60 = SineOut(mid, 60, 0.2, {60, 120});
-	Check(Db(h3k[1] / h3k[0]) > -40 && h3k[1] > h3k[2], L"mid-hi tube adds even harmonics (" + std::to_wstring(Db(h3k[1] / h3k[0])) + L" dB)");
-	Check(Db(h60[1] / h60[0]) < -80, L"mid-hi tube leaves the bass clean (" + std::to_wstring(Db(h60[1] / h60[0])) + L" dB)");
-	auto e60 = SineOut(both, 60, 0.2, {60, 120, 180});
-	Check(Db(e60[1] / e60[0]) > -45 && e60[1] > e60[2], L"expander tube adds bass harmonics (" + std::to_wstring(Db(e60[1] / e60[0])) + L" dB)");
+	Check(std::fabs(idle[1] - 0.5) < 1e-6 && Db(idle[2]) < -110, L"nothing turned up = untouched, no harmonics");
+	const std::wstring mid = L"VitalDSP: Process 100 Bass -100 Harmonics 1", both = mid + L" Expander 100";
 	// 접혀 내려온 소리(에일리어싱): 11 kHz 의 3 · 4 · 5차가 들리는 대역으로 안 돌아옴. 샘플레이트마다
 	const std::wstring all = both + L" LCFreq 3000 LCGain 100";
 	for (double fs : {44100.0, 48000.0, 96000.0, 192000.0})
@@ -1930,10 +2202,10 @@ static void TestVital()
 	// Stereo Expander: 가운데 소리는 그대로, 한쪽 소리는 반대쪽에 뒤집혀, 합(모노)은 그대로
 	const std::wstring wide = L"VitalDSP: Process 0 Expander 100";
 	Check(std::fabs(SineOut(wide, 1000, 0.2, {1000}, 1)[0] - 0.2) < 1e-6, L"expander keeps the centre");
-	Check(std::fabs(SineOut(wide, 1000, 0.2, {1000}, -1)[0] - 0.46) < 1e-6, L"expander widens the sides 2.3 times");
-	Check(std::fabs(SineOut(wide, 1000, 0.2, {1000}, 0)[0] - 0.33) < 1e-6, L"expander feeds the difference back");
+	Check(std::fabs(SineOut(wide, 1000, 0.2, {1000}, -1)[0] / 0.2 - 2.24638) < 1e-5, L"expander widens the sides 2.25 times");
+	Check(std::fabs(SineOut(wide, 1000, 0.2, {1000}, 0)[0] / 0.2 - 1.62319) < 1e-5, L"expander feeds the difference back");
 	Engine one;
-	one.Build(Load(L"Channel: L\nVitalDSP: Process 100 Bass -50 Expander 100 Harmonics 50"), 48000, 480);
+	one.Build(Load(L"Channel: L\nVitalDSP: Process 100 Bass -50 Expander 100 Harmonics 1 Split 1 Soft 50"), 48000, 480);
 	std::vector<float> b(960, 0.1f);
 	one.Process(b.data(), 2, b.data(), 2, 480);
 	Check(b[1] == 0.1f && b[959] == 0.1f && b[958] != 0.1f, L"only the selected channel");
@@ -2156,7 +2428,7 @@ static void TestStems()
 				worst = (std::max)(worst, std::fabs(out[i * 2 + c] - in(t - total + i - delay, c) * g));
 		return worst;
 	};
-	{   // 곡 음량 맞춤과 같이: 스템이 켜지면 스템 지연만 (0.1초를 더 안 늦춤), 크기는 늦춘 소리의 제자리에
+	{   // 자동 노멀라이즈와 같이: 스템이 켜지면 스템 지연만 (0.1초를 더 안 늦춤), 크기는 늦춘 소리의 제자리에
 		FILE* f = nullptr;
 		_wfopen_s(&f, cfg.c_str(), L"wb");
 		fprintf(f, "LevelMatch: On\nStemSplit: Delay 300\nCopy: L=L+-VOCL R=R+-VOCR\nChannel: VOCL VOCR\nPreamp: -200 dB\nChannel: all\nCopy: L=L+VOCL R=R+VOCR\n");
@@ -2432,6 +2704,8 @@ int wmain()
 	TestHostLoad();
 	TestHostMeter();
 	TestSpectrum();
+	TestBassHarmonics();
+	TestTube();
 	TestDeEsser();
 	TestKeyShift();
 	TestLevelMatch();

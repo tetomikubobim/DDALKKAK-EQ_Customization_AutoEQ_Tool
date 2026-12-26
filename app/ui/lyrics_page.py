@@ -460,7 +460,7 @@ class LyricsPage(QWidget):
                 self.watcher.stop()
 
     def keep_watching(self, who: str, on: bool):
-        """탭이 안 보여도 지금 곡을 계속 볼지: 곡별 스템EQ(ui/stem_songs.py) · 곡 음량 맞춤(ui/level_match.py)."""
+        """탭이 안 보여도 지금 곡을 계속 볼지: 곡별 스템EQ(ui/stem_songs.py) · 자동 노멀라이즈(ui/level_match.py)."""
         if on != (who in self._keep):
             (self._keep.add if on else self._keep.discard)(who)
             self._run_state()

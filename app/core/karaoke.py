@@ -255,6 +255,17 @@ def mics() -> list[str]:
         return []
 
 
+def why_no_mic(e: Exception) -> str:
+    """마이크를 못 연 까닭. Windows 가 준 번호(PortAudioError 의 세 번째)로 알기 쉽게."""
+    host = e.args[2] if len(e.args) > 2 else None
+    code = host[1] & 0xFFFFFFFF if isinstance(host, tuple) and len(host) > 1 and isinstance(host[1], int) else 0
+    if code == 0x80070005:                               # E_ACCESSDENIED
+        return "Windows 설정의 '개인 정보 및 보안 → 마이크'에서 앱의 마이크 사용을 켜 주세요"
+    if code == 0x8889000A:                               # AUDCLNT_E_DEVICE_IN_USE
+        return "다른 앱이 이 마이크를 혼자 쓰고 있어요"
+    return str(e) or type(e).__name__
+
+
 class Mic:
     """마이크 하나를 받아 둠. 콜백은 쌓기만 하고, take() 로 가져감."""
 
@@ -589,6 +600,7 @@ class Session:
     """노래방을 켠 동안 원곡 보컬과 마이크를 스레드 하나에서 들음. 마이크를 열고 닫는 것은 start · stop 을 부른 스레드에서."""
 
     QUIET_S = 3.0                                      # 마이크에서 이만큼 아무것도 안 오면 빠진 것
+    MUTE_S = 8.0                                       # 연 뒤로 이만큼 0 만 오면 음소거된 것
 
     def __init__(self, tap=VocalTap, open_mic=Mic):
         self.ref, self.mine, self.back = PitchStream(), PitchStream(), PitchStream(level)
@@ -601,8 +613,11 @@ class Session:
         self.error = ""
         self.level = -120.0                            # 마이크 크기 (dB)
         self.mic_name = ""
+        self.lost = False                              # 마이크가 빠졌음 (reopen 으로 다시 엶)
+        self.muted = False                             # 마이크에서 0 만 옴
         self._new_tap, self._open_mic = tap, open_mic
         self._mic, self._stop = None, None
+        self._from: list = [None]                      # 듣는 스레드가 읽을 마이크
 
     @property
     def running(self) -> bool:
@@ -615,34 +630,55 @@ class Session:
         try:
             self._mic = self._open_mic(mic_name)
         except Exception as e:  # noqa: BLE001 - 빠짐 · 권한 없음 · 다른 앱이 독점
-            self.error = str(e) or type(e).__name__
+            self.error = why_no_mic(e)
             return False
-        self.mic_name, self._stop = mic_name, threading.Event()
-        threading.Thread(target=self._run, args=(self._stop, self._mic, self._new_tap(), self.ref, self.mine, self.back), daemon=True).start()
+        self.mic_name, self._stop, self._from = mic_name, threading.Event(), [self._mic]
+        threading.Thread(target=self._run, args=(self._stop, self._from, self._new_tap(), self.ref, self.mine, self.back), daemon=True).start()
         return True
 
     def stop(self):
         if self._stop is not None:
             self._stop.set()
-        mic, self._mic, self._stop, self.level, self.mic_name = self._mic, None, None, -120.0, ""
+        self._stop, self.level, self.mic_name = None, -120.0, ""
+        self.lost = self.muted = False
+        self._shut()
+
+    def reopen(self) -> bool:
+        """빠진 마이크를 다시 엶. 모아 둔 소리와 점수는 그대로 이어짐. 아직 없으면 False (또 부르면 됨)."""
+        if self._stop is None:
+            return False
+        self._shut()
+        try:
+            audio_devices.refresh(force=True)
+            self._mic = self._from[0] = self._open_mic(self.mic_name)
+        except Exception:  # noqa: BLE001 - 아직 안 꽂음
+            return False
+        return True
+
+    def _shut(self):
+        mic, self._mic, self._from[0] = self._mic, None, None
         if mic is not None:
             try:
                 mic.close()
             except Exception:  # noqa: BLE001 - 이미 빠진 장치
                 pass
 
-    def _run(self, stop: threading.Event, mic, tap, ref: PitchStream, mine: PitchStream, back: PitchStream):
-        heard = scored = time.monotonic()
+    def _run(self, stop: threading.Event, box: list, tap, ref: PitchStream, mine: PitchStream, back: PitchStream):
+        heard = scored = begun = time.monotonic()
+        voiced = False                                   # 0 이 아닌 소리가 온 적이 있음
         try:
             while not stop.wait(STEP_S):
-                now, got = time.monotonic(), mic.take()
+                now, mic = time.monotonic(), box[0]
+                got = mic.take() if mic is not None else None
                 if got is not None:
-                    heard = now
+                    heard, voiced = now, voiced or bool(np.any(got[0]))
                     mine.push(*got)
                 if stop.is_set():
                     break
                 self.level = mine.frames[-1][2] if mine.frames else -120.0
-                self.error = "마이크에서 소리가 안 와요" if now - heard > self.QUIET_S else ""
+                self.lost = now - heard > self.QUIET_S
+                self.error = "마이크에서 소리가 안 와요. 다시 꽂으면 이어서 들어요" if self.lost else ""
+                self.muted = not voiced and not self.lost and now - begun > self.MUTE_S
                 tap.key = self.key
                 got = tap.read(self.device)
                 if got is not None:
@@ -681,11 +717,13 @@ class Rounds:
     """곡의 처음 · 끝 가르기. 소리는 재생 정보보다 delay 만큼 늦게 들리므로 자르는 때도 그만큼 뒤."""
 
     AGAIN_S = 5.0                                      # 이보다 앞으로 돌아가면 처음부터 다시 부르는 것
+    GONE_S = 3.0                                       # 재생 정보가 이만큼 비어 있으면 끝난 것 (앱 · 브라우저가 잠깐 비울 때가 있음)
 
     def __init__(self):
         self.id, self.title = "", ""
         self._pos = self._last = self.played = 0.0
         self.duration, self.start, self._done = 0.0, 0.0, False
+        self._gone: float | None = None                    # 재생 정보가 비기 시작한 때
         self._cuts: list[tuple[float, float, float, str, bool]] = []      # (볼 때, 처음, 끝, 제목, 끝까지 불렀는지)
 
     def finish(self, now: float, delay: float):
@@ -709,7 +747,7 @@ class Rounds:
 
     def _cut(self, now: float, delay: float):
         at = now + delay
-        if self.id and not self._done:
+        if self.id and not self._done and self.played > 0:      # 결과를 본 뒤로 안 부른 곡은 뺌
             self._cuts.append((at + 1.2, self.start, at, self.title, self.whole()))      # 1.2 = 마이크가 늦는 몫
         self.start, self.played = at, 0.0
 
@@ -717,10 +755,12 @@ class Rounds:
         """s = now_playing.State (또는 None). 0.1초마다."""
         dt, self._last = min(1.0, now - self._last), now
         if s is None:
-            if self.id:
-                self._cut(now, delay)
+            self._gone = now if self._gone is None else self._gone
+            if self.id and now - self._gone >= self.GONE_S:
+                self._cut(self._gone, delay)
                 self.id = ""
             return
+        self._gone = None
         pos = s.position(now)
         if s.id != self.id:
             self._cut(now, delay)

@@ -28,7 +28,7 @@ LAYOUTS = {1: ("C",), 2: SIDES, 4: ("L", "R", "RL", "RR"), 6: ("L", "R", "C", "L
 _ALIAS = {"SL": "RL", "SR": "RR", "RL": "SL", "RR": "SR", "SUB": "LFE"}         # 장치에 없으면 대신 (엔진의 FindChannel 과 같음)
 SKIP_NAMES = {
     "Copy": "채널 섞기", "Convolution": "컨볼루션", "MultiConvolution": "컨볼루션", "VSTPlugin": "VST",
-    "LoudnessCorrection": "라우드니스 보정", "VitalDSP": "Vital DSP", "Expression": "식", "NewChannel": "새 채널",
+    "LoudnessCorrection": "라우드니스 보정", "VitalDSP": "딸깍 인핸서", "Expression": "식", "NewChannel": "새 채널",
     "SubwooferRouting": "서브우퍼", "FilterCurve": "필터 곡선", "Hilbert": "힐베르트", "Velvet": "벨벳",
 }
 IGNORE = {"Device", "Stage", "Eval", "Caption", "Delay", "Dither", "Limiter", "Send", "ReadReg"}

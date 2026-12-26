@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import ClassVar
 
-from . import engine_ctl, setup_backup, shortcut, stems, vital
+from . import engine_ctl, setup_backup, shortcut, stems, tube, vital
 
 CHAINS_JSON = "chains.json"
 CHAINS_FILE = "chains.txt"
@@ -45,8 +45,11 @@ KINDS = (  # (종류, 메뉴 이름, 설명) — '+ 추가' 메뉴 차례
     ("peq", "PEQ", "필터를 하나씩 (피크 · 셸프 · 로우컷 · 하이컷 …)"),
     ("basic", "기본 조정", "프리앰프 · 지연 · 채널 섞기 · 밸런스"),
     ("geq", "그래픽 EQ", "주파수별 dB"),
-    ("level", "곡 음량 맞춤", "곡마다 다른 크기를 비슷하게"),
-    ("vital", "Vital DSP", "저음 · 선명함 · 넓이를 노브로"),
+    ("level", "자동 노멀라이즈", "곡마다 다른 크기를 비슷하게"),
+    ("vital", "딸깍 인핸서", "저음 · 선명함 · 넓이를 노브로"),
+    ("deepbass", "딥 베이스", "맨 밑의 저음 채우기"),
+    ("virtualbass", "가상 저음", "작은 스피커에서도 저음이 있는 것처럼"),
+    ("tube", "딸깍 진공관", "진공관을 지난 듯 따뜻하게"),
     ("deesser", "디에서", "'ㅅ' 소리가 쏠 때만 줄이기"),
     ("crossfeed", "HRTF 크로스피드 (5128 기반)", "앞 스피커로 듣는 것처럼"),
     ("reverb", "리버브", "작은 방 울림 (크로스피드 뒤에)"),
@@ -59,7 +62,7 @@ KINDS = (  # (종류, 메뉴 이름, 설명) — '+ 추가' 메뉴 차례
 )
 OLD_KINDS = {"filter": "필터", "preamp": "프리앰프", "channel": "채널 고르기"}   # 읽을 때만 (옮김)
 KIND_NAMES = {k: n for k, n, _ in KINDS}
-DSP_KINDS = ("level", "vital", "deesser", "crossfeed", "reverb", "loudness")      # 'DSP' 탭에서 켜고 끄는 것 — 체인 맨 끝에 이 차례로 (블록 목록엔 안 보임).
+DSP_KINDS = ("level", "vital", "deepbass", "virtualbass", "tube", "deesser", "crossfeed", "reverb", "loudness")      # 'DSP' 탭에서 켜고 끄는 것 — 체인 맨 끝에 이 차례로 (블록 목록엔 안 보임).
 # level 은 자리만 여기고 실제로는 스템보다도 앞 (엔진이 들어온 소리에 바로, _front_lines)
 
 # PEQ 필터 종류 (저장 값, 이름). HP/LP 는 기울기(slope)로 2차 섹션을 겹침.
@@ -139,6 +142,9 @@ def default_params(kind: str) -> dict:
                            [2000.0, 0.0], [4000.0, 0.0], [8000.0, 0.0], [16000.0, 0.0]]},
         "vital": dict(vital.DEFAULTS),
         "level": {"target": -14.0},
+        "deepbass": {"hz": 20, "amount": 50},
+        "virtualbass": {"fc": 80, "harm": 50, "orig": 100},
+        "tube": dict(tube.DEFAULTS),
         "deesser": {"amount": 50, "freq": 7000},
         "crossfeed": {},
         "reverb": {"amount": 50},
@@ -191,9 +197,15 @@ class Block:
         if k == "geq":
             return f"그래픽 EQ · {len(p.get('points') or [])}점"
         if k == "vital":
-            return f"Vital DSP · {float(p.get('process', 0)):.0f}%"
+            return f"딸깍 인핸서 · {float(p.get('process', 0)):.0f}%"
         if k == "level":
-            return "곡 음량 맞춤"
+            return "자동 노멀라이즈"
+        if k == "deepbass":
+            return f"딥 베이스 · {int(p.get('hz', 20))} Hz {int(p.get('amount', 50))}%"
+        if k == "virtualbass":
+            return f"가상 저음 · {_virtual_int(p, 'fc', 40, 200)} Hz {_virtual_int(p, 'harm')}%"
+        if k == "tube":
+            return f"딸깍 진공관 · 따뜻함 {tube.value(p, 'warm')} · 또렷함 {tube.value(p, 'clear')}"
         if k == "deesser":
             return f"디에서 · {int(p.get('amount', 50))}%"
         if k == "crossfeed":
@@ -255,22 +267,51 @@ def _known(d: dict) -> bool:
     return bool(d.get("kind")) and (d["kind"] in KIND_NAMES or d["kind"] in OLD_KINDS)   # 없어진 종류 (XTC · 3D 업믹스) 는 빠짐
 
 
+def _params_from(kind: str, raw: dict) -> dict:
+    """저장된 값 → 지금 쓰는 값 (예전 눈금은 옮기고, 없는 값은 처음 값으로)."""
+    if kind == "vital":
+        raw = vital.upgrade(raw)
+    if kind == "deesser":                                      # 없앤 '보컬에만' (이제 늘 소리 전체에)
+        raw = {k: v for k, v in raw.items() if k != "vocal"}
+    if kind in ("deepbass", "virtualbass", "tube"):            # 나누기 · 바꾸기 전의 값은 버림
+        raw = {k: v for k, v in raw.items() if k in default_params(kind) or k == "title"}
+    return {**default_params(kind), **raw}
+
+
+def _split_deepbass(c: "Chain"):
+    """예전 딥 베이스의 '작은 스피커'(type 1) → 가상 저음 블록. 모드마다 종류가 다를 수 있어서 모드의 켜짐 · 값도 나눔."""
+    b = next((b for b in c.blocks if b.kind == "deepbass"), None)
+    if b is None:
+        return
+    small = lambda p: int((p or {}).get("type") or 0) == 1      # noqa: E731
+    now = small(b.params)
+    if not now and not any(small(m.knobs.get(b.id)) for m in c.modes):
+        return
+    v = Block("virtualbass", dict(b.params), b.enabled and now, b.id + "v")
+    b.enabled = b.enabled and not now
+    for m in c.modes:
+        k = m.knobs.get(b.id) or b.params
+        on = m.on.get(b.id, False)
+        m.on[b.id], m.on[v.id] = on and not small(k), on and small(k)
+        m.knobs[b.id], m.knobs[v.id] = dict(k), dict(k)
+    c.blocks.insert(c.blocks.index(b) + 1, v)
+    if now and not any(m.on[b.id] for m in c.modes):            # 헤드폰 쪽은 아무 데서도 안 씀
+        c.blocks.remove(b)
+
+
 def _block_from(d: dict) -> Block:
     raw = d.get("params") or {}
-    if d["kind"] == "vital":
-        raw = vital.upgrade(raw)
-    if d["kind"] == "deesser":                                 # 없앤 '보컬에만' (이제 늘 소리 전체에)
-        raw = {k: v for k, v in raw.items() if k != "vocal"}
-    return Block(d["kind"], {**default_params(d["kind"]), **raw}, bool(d.get("enabled", True)),
+    return Block(d["kind"], dict(raw) if d["kind"] == "deepbass" else _params_from(d["kind"], raw), bool(d.get("enabled", True)),
                  str(d.get("id") or uuid.uuid4().hex[:8]),
                  [_block_from(x) for x in (d.get("children") or []) if _known(x)])          # 그룹 안 그룹도 됨
 
 
 def _mode_from(d: dict) -> "Mode":
-    on = d.get("on")
+    on, knobs = d.get("on"), d.get("knobs")
     return Mode(str(d.get("name") or "모드"), {str(k): bool(v) for k, v in on.items()} if isinstance(on, dict) else {},
                  bool(d.get("stems")), [str(x) for x in d.get("apps") or [] if x] if isinstance(d.get("apps"), list) else [],
-                 str(d.get("id") or uuid.uuid4().hex[:8]), shortcut.clean(d.get("key")))
+                 str(d.get("id") or uuid.uuid4().hex[:8]), shortcut.clean(d.get("key")),
+                 {str(k): dict(v) for k, v in knobs.items() if isinstance(v, dict)} if isinstance(knobs, dict) else {})
 
 
 def _ch_text(ch: str) -> str:
@@ -313,13 +354,14 @@ def migrate_blocks(blocks: list[Block]) -> list[Block]:
 
 @dataclass
 class Mode:
-    """모드: 이 장치에서 무엇을 켜고 끌지만 적어 둔 것. 블록 · DSP · 스템EQ 의 내용(값)은 모든 모드가 같이 씀."""
+    """모드: 이 장치에서 무엇을 켜고 끌지 + DSP 값을 적어 둔 것. 블록(EQ · VST …) · 스템EQ 의 값은 모든 모드가 같이 씀."""
     name: str
-    on: dict = field(default_factory=dict)         # {블록 id: 켜짐} — 그룹 안 블록 · DSP 블록까지. Vital DSP 는 항목마다도 ("id/bass_on")
+    on: dict = field(default_factory=dict)         # {블록 id: 켜짐} — 그룹 안 블록 · DSP 블록까지. 딸깍 인핸서는 항목마다도 ("id/bass_on")
     stems: bool = False                            # 스템EQ 켜짐
     apps: list = field(default_factory=list)       # 이 프로그램(exe 이름)이 켜지면 저절로 이 모드로 (core/auto_mode.py)
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
-    key: str = ""                                  # 직접 정한 단축키 (core/shortcut.py, "" = 차례대로 Ctrl+Alt+1~9)
+    key: str = ""                                  # 직접 정한 단축키 (core/shortcut.py, "" = 없음)
+    knobs: dict = field(default_factory=dict)      # {DSP 블록 id: {값 이름: 값}} — 'DSP' 탭의 것만
 
 
 @dataclass
@@ -330,7 +372,7 @@ class Chain:
     blocks: list[Block] = field(default_factory=list)
     stems: dict = field(default_factory=dict)      # 스템별 EQ ('스템EQ' 탭, 빈 dict = 안 씀) — 늘 블록보다 앞
     modes: list[Mode] = field(default_factory=list)      # '모드' 탭 (없으면 아무 영향 없음)
-    mode: str = ""                                # 지금 켜진 모드 (id, "" = 없음) — 켜고 끈 것이 여기에 바로 적힘 (keep_mode)
+    mode: str = ""                                # 지금 켜진 모드 (id, "" = 없음) — 켜고 끈 것은 save_mode 를 불러야 적힘
     song: str = ""                                # 곡별 스템EQ: 지금 stems 에 걸린 곡 ("" = 원래 값)
     song_base: dict = field(default_factory=dict) # 그동안 남겨 둔 원래 값 (stems.values)
 
@@ -362,28 +404,55 @@ def mode_of(chain: Chain | None) -> Mode | None:
 
 
 def _parts(b: Block, bid: str = "") -> dict:
-    """모드에 적을 Vital DSP 항목별 켜짐."""
+    """모드에 적을 딸깍 인핸서 항목별 켜짐."""
     return {f"{bid or b.id}/{k}": bool(b.params.get(k, 1)) for k in vital.SWITCHES} if b.kind == "vital" else {}
 
 
+def _knobs(b: Block) -> dict:
+    """모드에 적을 DSP 값 (켜고 끄는 것은 on 에)."""
+    return {k: v for k, v in b.params.items() if k not in ("ch", "title") and not (b.kind == "vital" and k in vital.SWITCHES)}
+
+
+def _live(chain: Chain) -> dict:
+    """지금 켜고 끈 상태 (Mode.on 과 같은 모양)."""
+    on = {}
+    for b, _d, _e in walk(chain.blocks):
+        on[b.id] = b.enabled
+        on.update(_parts(b))
+    return on
+
+
 def keep_mode(chain: Chain):
-    """지금 켜고 끈 상태를 켜진 모드에 적음. 다른 모드에는 새 블록만 채움: 맨 위 단계는 꺼진 채로 (그 모드 소리가 그대로이게),
-    그룹 안에 넣은 것은 지금 그대로 (그룹 내용은 같이 쓰는 것), 있던 블록을 묶은 새 그룹은 안에 켜 둔 게 있으면 켬."""
-    cur = mode_of(chain)
-    if cur is None:
+    """모드들에 적힌 것을 지금 있는 블록에 맞춤. 켜고 끈 것 · DSP 값은 안 적음 (save_mode 에서만).
+    지운 블록은 빼고, 새 블록은 채움: 맨 위 단계는 꺼진 채로 (그 모드 소리가 그대로이게), 그룹 안에 넣은 것은 지금 그대로
+    (그룹 내용은 같이 쓰는 것), 있던 블록을 묶은 새 그룹은 안에 켜 둔 게 있으면 켬. DSP 값이 안 적힌 모드(예전 파일)는 지금 값으로."""
+    if mode_of(chain) is None:
         chain.mode = ""
     rows = [(b, depth) for b, depth, _eff in walk(chain.blocks)]
     for s in chain.modes:
         old, s.on = s.on, {}
-        if s is cur:
-            s.on, s.stems = {b.id: b.enabled for b, _d in rows}, bool(chain.stems.get("on"))
-            for b, _d in rows:
-                s.on.update(_parts(b))
-            continue
         for b, depth in rows:
             inside = [old[x.id] for x, _d, _e in walk(b.children) if x.id in old]
             s.on[b.id] = old[b.id] if b.id in old else any(inside) if inside else b.enabled and depth > 0
             s.on.update({k: old.get(k, v) for k, v in _parts(b).items()})
+        s.knobs = {b.id: s.knobs.get(b.id) or _knobs(b) for b in dsp_blocks(chain)}
+
+
+def save_mode(chain: Chain, mode: Mode):
+    """지금 켜고 끈 상태 · DSP 값을 이 모드에 적음 (그 모드가 켜진 것이 됨)."""
+    keep_mode(chain)
+    mode.on, mode.stems = _live(chain), bool(chain.stems.get("on"))
+    mode.knobs = {b.id: _knobs(b) for b in dsp_blocks(chain)}
+    chain.mode = mode.id
+
+
+def mode_dirty(chain: Chain | None) -> bool:
+    """켜진 모드에 저장 안 한 것이 있는지."""
+    m = mode_of(chain)
+    if m is None:
+        return False
+    keep_mode(chain)
+    return m.on != _live(chain) or m.stems != bool(chain.stems.get("on")) or m.knobs != {b.id: _knobs(b) for b in dsp_blocks(chain)}
 
 
 def mode_name(chain: Chain) -> str:
@@ -400,13 +469,12 @@ def add_mode(chain: Chain, name: str = "") -> Mode:
     keep_mode(chain)
     s = Mode(name or mode_name(chain))
     chain.modes.append(s)
-    chain.mode = s.id
-    keep_mode(chain)
+    save_mode(chain, s)
     return s
 
 
 def use_mode(chain: Chain, mode_id: str) -> Mode | None:
-    """이 모드로 바꿈: 적어 둔 대로 켜고 끔 (값은 안 건드림)."""
+    """이 모드로 바꿈: 적어 둔 대로 켜고 끄고 DSP 값을 맞춤 (블록 · 스템EQ 의 값은 안 건드림). 저장 안 한 것은 없어짐."""
     s = next((x for x in chain.modes if x.id == mode_id), None)
     if s is None:
         return None
@@ -414,6 +482,8 @@ def use_mode(chain: Chain, mode_id: str) -> Mode | None:
     for b, _d, _e in walk(chain.blocks):
         b.enabled = bool(s.on.get(b.id, b.enabled))
         b.params.update({k.split("/")[1]: int(s.on.get(k, v)) for k, v in _parts(b).items()})
+    for b in dsp_blocks(chain):
+        b.params.update(s.knobs[b.id])
     if chain.stems:
         chain.stems["on"] = s.stems
     chain.mode = s.id
@@ -432,7 +502,7 @@ def send_mode(dst: Chain, src: Chain, mode: Mode) -> Mode:
     new.apps = [a for a in mode.apps if a.lower() not in used]
 
     def dup(b: Block, top: bool) -> Block:
-        n = Block(b.kind, copy.deepcopy(b.params), not top and mode.on.get(b.id, b.enabled))
+        n = Block(b.kind, {**copy.deepcopy(b.params), **mode.knobs.get(b.id, {})}, not top and mode.on.get(b.id, b.enabled))
         new.on[n.id] = True if top else n.enabled
         new.on.update({k: mode.on.get(o, v) for (k, v), o in zip(_parts(b, n.id).items(), _parts(b))})
         n.children = [dup(x, False) for x in b.children]
@@ -440,13 +510,11 @@ def send_mode(dst: Chain, src: Chain, mode: Mode) -> Mode:
     sent = [b for b in src.blocks if mode.on.get(b.id)]
     fx = {id(b) for b in dsp_blocks(src)}
     for b in sent:
-        have = dsp_block(dst, b.kind) if id(b) in fx else None       # DSP 는 장치마다 하나: 쓰는 중이면 그 값을 같이 씀
+        have = dsp_block(dst, b.kind) if id(b) in fx else None       # DSP 는 장치마다 하나: 있으면 그것을 쓰고 값은 이 모드에만
         if have is None:
             dst.blocks.append(dup(b, True))
             continue
-        if not have.enabled and not any(m.on.get(have.id) for m in dst.modes):
-            have.params = copy.deepcopy(b.params)
-        new.on[have.id] = True
+        new.on[have.id], new.knobs[have.id] = True, dict(mode.knobs[b.id])
         new.on.update({k: mode.on.get(o, v) for (k, v), o in zip(_parts(b, have.id).items(), _parts(b))})
     if mode.stems and not (dst.stems.get("on") or any(m.stems for m in dst.modes)):
         dst.stems = {**stems.own(src), "on": False}
@@ -475,14 +543,13 @@ LIMIT_DB = -0.1                        # 안전 리미터의 천장
 @dataclass
 class Setup:
     enabled: bool = True               # 전역 EQ 켜기 (끄면 원음 — user.txt 만)
-    vst_bypass: bool = False           # VST 바이패스 (Ctrl+Alt+V)
+    vst_bypass: bool = False           # VST/DSP 바이패스 (Ctrl+Alt+V) — VST 와 DSP 탭 블록을 모두 뺌 (자동 노멀라이즈 · 리미터는 그대로)
     chains: list[Chain] = field(default_factory=lambda: [Chain()])
     preamp_db: float = 0.0             # 전체 프리앰프 (왼쪽 띠 노브) — 모든 체인 앞에
     preamp_auto: bool = False          # 자동: 결과가 0 dB 를 넘는 만큼 내림 (앱이 계산해서 preamp_db 에 넣음)
     dither: int = 0                    # 디더 비트 (0 = 끔, 16, 24) — 모든 체인의 맨 끝
     dither_hp: bool = False            # 잡음을 고역으로 밀기
     limiter: bool = False              # 안전 리미터 (기본 끔) — 0 dB 를 넘는 순간만 줄임, 디더 바로 앞. 켜면 2 ms 늦음
-    vital_ab: bool = False             # 'DSP' 탭에서 Vital DSP 를 원음과 비교하는 중 (잠깐 빼 둠)
     rescued: ClassVar[str] = ""       # chains.json 을 못 읽어서 백업으로 되살렸을 때 알릴 말 (저장 안 함)
     ai_ab: str = ""                    # AI EQ 블록(id)을 빼고 비교하는 중 — 필터 대신 같은 크기로 들리게 음량만
     preamp_dev: dict = field(default_factory=dict)   # 자동일 때 자기 체인이 있는 장치의 프리앰프 {장치: dB} (나머지 장치는 preamp_db)
@@ -557,15 +624,24 @@ class Setup:
         s = Setup(bool(d.get("enabled", True)), bool(d.get("vst_bypass", False)), chains or [Chain()],
                   float(d.get("preamp_db", 0.0) or 0.0), bool(d.get("preamp_auto", False)),
                   int(d.get("dither", 0) or 0) if d.get("dither") in DITHER_BITS else 0, bool(d.get("dither_hp", False)),
-                  bool(d.get("limiter", False)), bool(d.get("vital_ab", False)), str(d.get("ai_ab") or ""),
+                  bool(d.get("limiter", False)), str(d.get("ai_ab") or ""),
                   {str(k): float(v) for k, v in (d.get("preamp_dev") or {}).items()}, bool(d.get("raw_ab", False)), min(0.0, float(d.get("mr") or 0.0)))
         s.main_chain()
+        for c in s.chains:
+            _split_deepbass(c)
+            for b, _d, _e in walk(c.blocks):
+                if b.kind in ("deepbass", "virtualbass"):
+                    b.params = _params_from(b.kind, b.params)
         for c in s.chains:                                # 항목별로 나누기 전에 만든 모드: 지금 켜진 항목 그대로
             for b, _d, _e in walk(c.blocks):
                 for m in c.modes:
                     m.on = {**_parts(b), **m.on}
         for c in s.chains:
             settle_dsp(c)
+            for b in dsp_blocks(c):
+                for m in c.modes:
+                    if m.knobs.get(b.id):
+                        m.knobs[b.id] = _knobs(Block(b.kind, _params_from(b.kind, m.knobs[b.id])))
             keep_mode(c)
         return s
 
@@ -727,6 +803,11 @@ def _rel(folder: Path, p: Path) -> str:
     return str(p.relative_to(folder)).replace("/", "\\")
 
 
+def bypassed(setup: Setup, kind: str) -> bool:
+    """'VST/DSP 바이패스'로 지금 빠져 있는 종류인지. 자동 노멀라이즈는 계속 걸림 (사용자 결정)."""
+    return setup.vst_bypass and (kind == "vst" or kind in DSP_KINDS and kind != "level")
+
+
 def block_lines(b: Block, folder: Path, setup: Setup, profile_text=None, notes: list | None = None,
                 chan: str = "all") -> list[str]:
     """블록 하나 → 엔진 줄들. profile_text(name) → APO txt (이름으로 고른 프로필).
@@ -770,8 +851,10 @@ def block_lines(b: Block, folder: Path, setup: Setup, profile_text=None, notes: 
     if k == "geq":
         pts = [(float(a), float(b_)) for a, b_ in (p.get("points") or [])]
         return ["GraphicEQ: " + "; ".join(f"{f:.10g} {g:.10g}" for f, g in sorted(pts))] if pts else []
-    if k == "vital":                                       # 비교 중이면 원음 — 음량을 맞춰 두어서 빼기만 하면 같은 크기
-        return [] if setup.vital_ab else [vital.line(p)]
+    if bypassed(setup, k):
+        return ["# (VST bypassed)" if k == "vst" else "# (DSP bypassed)"]
+    if k == "vital":
+        return [vital.line(p)]
     if k == "crossfeed":
         from .spatial import default_model, headroom_db
         m = default_model()
@@ -805,6 +888,12 @@ def block_lines(b: Block, folder: Path, setup: Setup, profile_text=None, notes: 
         return _cached(sub, _hash(["reverb", 1, amount]), make)
     if k == "level":                                       # 맨 앞에 따로 (_front_lines)
         return []
+    if k == "deepbass":
+        return [deepbass_line(p)] if int(p.get("amount", 50)) > 0 else []
+    if k == "virtualbass":
+        return [bass_harmonics_line(p)] if _virtual_int(p, "harm") > 0 or _virtual_int(p, "orig") < 100 else []
+    if k == "tube":
+        return [tube.line(p)] if tube.value(p, "warm") or tube.value(p, "clear") else []
     if k == "deesser":
         return [deesser_line(p)]
     if k == "loudness":
@@ -847,8 +936,6 @@ def block_lines(b: Block, folder: Path, setup: Setup, profile_text=None, notes: 
         notes.append(f"프리셋 '{p.get('name')}' 이(가) 없어요")
         return []
     if k == "vst":
-        if setup.vst_bypass:
-            return ["# (VST bypassed)"]
         if not p.get("path"):
             return []
         e = engine_ctl.PluginEntry(p.get("name", ""), p["path"], p.get("kind", ""), True, p.get("chunk", ""),
@@ -928,12 +1015,47 @@ def match_db(setup: Setup, chain: Chain, folder: Path, profile_text=None, curves
     return max(-60.0, curves_offset_db([np.maximum(y, -120.0) for y in curves]))
 
 
+# 딥 베이스: 헤드폰 앰프에 달린 저음 스위치(10 · 20 · 40 Hz)를 잰 곡선 그대로 — 1차 셸프, 최대 12.4 dB (Sound On Sound 의 측정 그래프에서 읽음).
+DEEP_FC = {10: 17.9, 20: 49.0, 40: 106.7}            # 고르는 자리 → 셸프 가운데 (키우는 양이 절반인 주파수)
+DEEP_DB = 12.4
+
+
+def deepbass_line(p: dict) -> str:
+    """세기는 가운데 주파수를 두고 키우는 양만 바꿈. Q = √A/(1+A) (A = 10^(dB/40)) 이면 2차 셸프가 정확히 1차 셸프가 됨."""
+    g = DEEP_DB * min(100, max(0, int(p.get("amount", 50)))) / 100
+    a = 10 ** (g / 40)
+    return f"Filter: ON LSC Fc {DEEP_FC.get(int(p.get('hz', 20)), DEEP_FC[20]):g} Hz Gain {g:.10g} dB Q {a ** 0.5 / (1 + a):.10g}"
+
+
+# 가상 저음: 저음을 키우는 대신 그 배음을 만들어 더함 (engine/core/BassHarmonics.h)
+def _virtual_int(p: dict, key: str, lo: int = 0, hi: int = 100) -> int:
+    return min(hi, max(lo, int(p.get(key, default_params("virtualbass")[key]))))
+
+
+def bass_harmonics_line(p: dict) -> str:
+    return f"BassHarmonics: Freq {_virtual_int(p, 'fc', 40, 200)} Amount {_virtual_int(p, 'harm')} Original {_virtual_int(p, 'orig')}"
+
+
+def _original_bass_db(p: dict, f):
+    """'원래 저음'을 줄인 만큼 (배음은 소리에 따라 달라져서 빼고): 12 dB/oct 로우컷을 그만큼 섞은 것."""
+    import numpy as np
+    s, keep = 1j * np.asarray(f, float) / _virtual_int(p, "fc", 40, 200), _virtual_int(p, "orig") / 100
+    return 20 * np.log10(np.abs(keep + (1 - keep) * s * s / (s * s + 2 ** 0.5 * s + 1)) + 1e-6)
+
+
+def _burst_room_db(b: Block) -> float:
+    """그래프에는 안 보이지만 순간의 소리가 커지는 것 → 자동 프리앰프가 비워 둘 자리 (곡으로 잰 값)."""
+    if b.kind == "virtualbass" and (h := _virtual_int(b.params, "harm")):
+        return 3 * 10 ** ((h - 100) * 0.012)
+    return 0.0
+
+
 def deesser_line(p: dict) -> str:
     return f"DeEsser: Amount {min(100, max(0, int(p.get('amount', 50))))} Freq {min(12000, max(3000, int(p.get('freq', 7000))))}"
 
 
 def level_block(setup: Setup, chain: Chain | None) -> Block | None:
-    """이 장치에 걸리는 곡 음량 맞춤: 장치 것이 켜져 있으면 그것, 아니면 '모든 장치' 것."""
+    """이 장치에 걸리는 자동 노멀라이즈: 장치 것이 켜져 있으면 그것, 아니면 '모든 장치' 것."""
     for c in (chain, setup.main_chain()):
         if c is not None and c.enabled:
             b = next((b for b in leaves(c.blocks, True) if b.kind == "level"), None)
@@ -943,7 +1065,7 @@ def level_block(setup: Setup, chain: Chain | None) -> Block | None:
 
 
 def _front_lines(setup: Setup, raw: bool = False) -> list[str]:
-    """맨 앞에 오는 것: 곡 음량 맞춤 · 스템 (장치 것이 '모든 장치' 것을 대신함). raw = '원음과 비교' 중: 나누기만 하고 안 바꿈."""
+    """맨 앞에 오는 것: 자동 노멀라이즈 · 스템 (장치 것이 '모든 장치' 것을 대신함). raw = '원음과 비교' 중: 나누기만 하고 안 바꿈."""
     out: list[str] = []
     main = setup.main_chain()
     for c in setup.chains:
@@ -1092,7 +1214,7 @@ def import_convolution(src: Path, info=None) -> str:
 
 # ---------- 단축키·트레이용 ----------
 def mode_chain(setup: Setup, device: str = "") -> Chain | None:
-    """단축키로 모드를 바꿀 곳: 이 장치에 모드가 있으면 그 장치, 없으면 '모든 장치' (둘 다 없으면 None)."""
+    """이 장치에서 쓰는 모드가 있는 곳: 이 장치에 모드가 있으면 그 장치, 없으면 '모든 장치' (둘 다 없으면 None)."""
     return next((c for c in (setup.chain_for(device) if device else None, setup.main_chain()) if c is not None and c.modes), None)
 
 
@@ -1135,7 +1257,7 @@ def chain_response(setup: Setup, chain: Chain, f, folder: Path, live_text=None, 
     """이 체인이 걸리는 장치에서 들리는 EQ (크기만): '모든 장치' 체인 + (장치 체인이면) 그 장치 체인.
     live_text() → 예전 Auto EQ 블록의 profile.txt, profile_text(name) → 저장된 프로필 APO txt. 반환 apo_response.Response.
     master: 전체 프리앰프 포함 · only: 이 종류의 블록만 (예: Auto EQ 만 따로 그릴 때).
-    level: Vital DSP 의 저음 컴프레서를 이 크기(dB)의 소리에서 눌린 대로 (없으면 안 넣음) · names: 장치 채널 이름."""
+    level: 딸깍 인핸서의 저음 컴프레서를 이 크기(dB)의 소리에서 눌린 대로 (없으면 안 넣음) · names: 장치 채널 이름."""
     from . import apo_response as ar
     ev = ar.Evaluator(f, names=names)
     if not setup.enabled:
@@ -1161,6 +1283,8 @@ def chain_response(setup: Setup, chain: Chain, f, folder: Path, live_text=None, 
                 continue
             ev.run(f"Channel: {ch}", folder)
             p = b.params
+            if bypassed(setup, b.kind):
+                continue
             try:
                 if b.kind == "profile":
                     name = p.get("profile") or LIVE
@@ -1171,16 +1295,18 @@ def chain_response(setup: Setup, chain: Chain, f, folder: Path, live_text=None, 
                     else:
                         text = profile_text(name) if profile_text else ""
                     ev.run(text or "", folder)
-                elif b.kind in ("peq", "basic", "geq", "text"):
+                elif b.kind == "virtualbass":
+                    ev.add(ev.sel, _original_bass_db(p, ev.f))
+                elif b.kind in ("peq", "basic", "geq", "text", "deepbass"):
                     ev.run("\n".join(block_lines(b, folder, setup, chan=ch)), folder)
                 elif b.kind == "vital":
-                    ev.add(ev.sel, vital.response_db(p, ev.f, ev.fs, level), vital.trim_db(p))
+                    ev.add(ev.sel, vital.response_db(p, ev.f, level), vital.trim_db(p))
                 elif b.kind == "preset":
                     it = next((i for i in engine_ctl.list_imported_all(folder) if i.name == p.get("name")), None)
                     if it is not None:
                         ev.run(engine_ctl._decode(it.main.read_bytes()), it.main.parent)
-                elif b.kind == "vst" and setup.vst_bypass:
-                    continue
+                elif b.kind == "tube":
+                    ev.add(ev.sel, tube.response_db(p, ev.f))
                 elif b.kind in GRAPH_SKIP:
                     ev.r.skip(GRAPH_SKIP[b.kind])
             except Exception as e:  # noqa: BLE001 — 그래프는 못 그려도 나머지는
@@ -1196,10 +1322,11 @@ def auto_preamp_db(setup: Setup, folder: Path, live_text=None, profile_text=None
     from . import apo_response as ar
     from .fr import GRID
     c = chain or setup.main_chain()
-    vs = [b.params for x in {id(x): x for x in (setup.main_chain(), c)}.values() if x.enabled
-          for b in leaves(x.blocks, True) if b.kind == "vital"]
-    wide = sum(vital.headroom_db(p) for p in vs) + stems.boost_db(setup.stems_for(c))
-    comp, peak = any(vital.live(p)["bass_comp"] and vital.live(p)["bass"] for p in vs), 0.0
+    on = [b for x in {id(x): x for x in (setup.main_chain(), c)}.values() if x.enabled for b in leaves(x.blocks, True)
+          if not bypassed(setup, b.kind)]
+    vs = [b.params for b in on if b.kind == "vital"]
+    wide = sum(vital.headroom_db(p) for p in vs) + sum(map(_burst_room_db, on)) + stems.boost_db(setup.stems_for(c))
+    comp, peak = any(vital.live(p)["bass_comp"] for p in vs), 0.0
     for n in sorted({k for x in channels for k in ((x,) if x in ar.LAYOUTS else (6, 8))}):
         mine = 0.0
         for _ in range(8 if comp else 1):     # 프리앰프를 내리면 저음 컴프레서가 덜 눌러서 다시 커짐 → 멈출 때까지
@@ -1224,7 +1351,7 @@ def set_auto_preamp(setup: Setup, folder: Path, live_text=None, profile_text=Non
 def with_mode(setup: Setup, device: str, mode_id: str) -> Setup:
     """이 모드를 켰을 때의 설정 (사본). 이 장치에 걸리는 체인만, 비교 중이라는 표시는 빼고."""
     s = Setup.from_json(setup.to_json())
-    s.enabled, s.vital_ab, s.ai_ab, s.raw_ab = True, False, "", False
+    s.enabled, s.ai_ab, s.raw_ab = True, "", False
     s.chains = [c for c in s.chains if not c.device or c.device.lower() == device.lower()]
     c = s.chain_for(device)
     if c is not None:

@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QPointF, QRect, QSize, Qt, QTimer
-from PySide6.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPen, QPixmap
+from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QSize, Qt, QTimer
+from PySide6.QtGui import QBrush, QColor, QCursor, QLinearGradient, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QComboBox, QLabel, QFrame, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
-                               QVBoxLayout, QHBoxLayout, QWidget, QMessageBox, QApplication, QSizePolicy)
+                               QVBoxLayout, QHBoxLayout, QWidget, QMessageBox, QApplication, QSizePolicy, QToolTip)
 
 import html
 import weakref
@@ -620,11 +620,44 @@ def section(text: str) -> QLabel:
     return theme.role(QLabel(text), "section")
 
 
+class _QuickTip(QObject):
+    """도움말을 Qt 기본(0.7초)보다 빨리 띄움. 누르거나 벗어나면 안 뜸."""
+
+    def __init__(self, w: QWidget, ms: int):
+        super().__init__(w)
+        self.w = w
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.setInterval(ms)
+        self.timer.timeout.connect(self.show)
+        w.installEventFilter(self)
+
+    def show(self):
+        if self.w.toolTip() and self.w.isVisible():
+            QToolTip.showText(QCursor.pos(), self.w.toolTip(), self.w)
+
+    def eventFilter(self, _w, e):  # noqa: N802
+        t = e.type()
+        if t == QEvent.Type.Enter:
+            self.timer.start()
+        elif t in (QEvent.Type.Leave, QEvent.Type.MouseButtonPress, QEvent.Type.Wheel):
+            self.timer.stop()
+        elif t == QEvent.Type.ToolTip:                    # 이미 띄웠음 (다시 띄우면 깜빡임)
+            return True
+        return False
+
+
+def quick_tip(w: QWidget, ms: int = 300) -> QWidget:
+    _QuickTip(w, ms)
+    return w
+
+
 def help_icon(text: str) -> QLabel:
     """ⓘ — 마우스를 올리면 자세한 설명. 화면엔 한 줄 요약만 두고 긴 설명은 여기로."""
     lb = QLabel("ⓘ")
     lb.setToolTip(text)
     lb.setCursor(Qt.CursorShape.WhatsThisCursor)
+    quick_tip(lb, 60)
     return theme.role(lb, "help")
 
 

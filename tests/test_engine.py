@@ -299,7 +299,7 @@ def test_meter_reader():
         b.seq, b.v[0], b.v[47], b.v[3] = 1, 0.5, 0.25, float("nan")
         lv = r.read(guid)
         assert len(lv.bands) == 48 and lv.bands[0] == 0.5 and lv.bands[47] == 0.25 and lv.bands[3] == 0.0
-        # 버전 3: 곡 음량 맞춤이 잰 칸
+        # 버전 3: 자동 노멀라이즈이 잰 칸
         assert r.level(guid) is None and ctypes.sizeof(engine_ctl._MeterLevel) == 8 + 64 * 8
         x = engine_ctl._MeterLevel.from_address(v + ctypes.sizeof(engine_ctl._MeterShm) + ctypes.sizeof(engine_ctl._MeterBands))
         shm.version, x.seq, x.gain, x.v[63], x.peak[0] = 3, 70, -2.5, 0.125, 0.75
@@ -317,7 +317,7 @@ def test_meter_reader():
 
 
 def test_level_writer():
-    """곡 음량 맞춤: 앱이 엔진의 제어 메모리(engine/apo/Level.h 의 CtlShm)에 크기를 씀. 엔진이 없으면 아무 일도 없음."""
+    """자동 노멀라이즈: 앱이 엔진의 제어 메모리(engine/apo/Level.h 의 CtlShm)에 크기를 씀. 엔진이 없으면 아무 일도 없음."""
     if sys.platform != "win32":
         return
     import ctypes

@@ -48,10 +48,10 @@ public:
 	// 라우드니스 보정이 볼 볼륨 (dB). 값을 바꾸면 부드럽게 따라감. 모르면 NaN → 기준 볼륨으로 봄 (보정 없음).
 	void SetVolumeSource(const std::atomic<float>* v) { volume_ = v; }
 	void SetVolume(float db) { ownVolume_.store(db, std::memory_order_relaxed); }
-	// 그래프를 잴 때 (DdkCheck): 소리 크기에 따라 달라지는 것(Vital DSP 의 저음 컴프레서 · 배음)을 빼고 선형 부분만
+	// 그래프를 잴 때 (DdkCheck): 소리 크기에 따라 달라지는 것(딸깍 인핸서의 저음 컴프레서 · 배음)을 빼고 선형 부분만
 	void SetMeasuring(bool on) { measuring_ = on; }
 	bool UsesVolume() const { return usesVolume_; }
-	bool LevelMatch() const { return levelMatch_; }   // 곡 음량 맞춤 (처리는 EngineHost)
+	bool LevelMatch() const { return levelMatch_; }   // 자동 노멀라이즈 (처리는 EngineHost)
 	// 스템 분리가 켜져 있으면 늦출 길이 (ms), 아니면 0. 결과는 SetStemSource 로 받은 곳에서 (한 번에 maxFrames 까지만)
 	double StemDelayMs() const { return stemDelayMs_; }
 	bool StemAuto() const { return stemAuto_; }   // 길이가 바뀌어도 조용할 때까지 기다렸다 바꿈

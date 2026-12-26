@@ -20,6 +20,8 @@ from .lyrics_view import sub_lines
 from .theme import role
 
 KEY_MAX = 6                         # 음정은 위아래로 이만큼 (반음)
+MIC_AGAIN_S = 15.0                  # 빠진 마이크: 장치가 바뀌면 바로, 아니면 이만큼마다 다시 열어 봄
+NEXT_S = 10.0                       # 다음 곡을 누르고 이 안에 나온 곡만 틀어 줌
 JUMP_S, JUMP_LEAD_S = 3.0, 3.0      # 간주 점프: 그 가사의 LEAD 앞으로. 소리가 늦게 나오는 만큼을 빼고도 JUMP_S 는 빨라질 때만
 
 
@@ -124,6 +126,7 @@ class KaraokeBar(QFrame):
         self.on = False
         self.session, self.rounds = karaoke.Session(), karaoke.Rounds()
         self._looked = 0.0
+        self._mic_try: tuple = ((), 0.0)                     # 빠진 마이크를 다시 열어 본 때의 (장치들, 때)
         self.setObjectName("card")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.btn = QPushButton("노래방")                      # 재생 단추 옆에 (lyrics_page 가 놓음)
@@ -262,7 +265,7 @@ class KaraokeBar(QFrame):
             self.win.setup.ahead = letters.DELAY_MS
             self.letters.start()
             return
-        if self._dl is not None:
+        if self._dl is not None:                             # 받는 중 (껐다 켜서 그만두던 것이면 done 이 다시 받음)
             return
         dl = self._dl = stems.Download(letters.MODEL)
 
@@ -271,14 +274,16 @@ class KaraokeBar(QFrame):
             if err is not None:
                 if self.on:
                     toast(self.win, f"글자 맞추기 모델을 못 받았어요: {err}", 4500)
-            elif self.on and ok:
+            elif self.on:
                 self._letters_begin()
-                if self.win.setup.mr:
+                if ok and self.win.setup.mr:
                     self.win.apply(quiet=True)
         self.win._run_bg(dl.run, done)
 
     def _letters_poll(self, s):
         """지금 곡의 가사와 들리는 자리를 알려 줌."""
+        if self._dl is not None and self.win.stems.helper.state in ("slow", "unsupported"):      # 보컬을 못 나누면 받아도 못 씀
+            self._dl.cancelled = True
         if not self.letters.running:
             return
         if self.letters.state == "error" and self.win.setup.ahead:      # 맞추기가 안 되면 오래 늦출 까닭이 없음
@@ -374,7 +379,12 @@ class KaraokeBar(QFrame):
         now = time.monotonic() if now is None else now
         if now - self._looked >= 1.0:
             self._looked = now
+            if why := self._broken():
+                self.set_on(False)
+                toast(self.win, why, 4500)
+                return
             self.session.device = self.win._listening()
+            self._mic_again(now)
         got = self.tap.read(self.session.device)
         if got is not None:
             self.voice.push(*got)
@@ -396,11 +406,29 @@ class KaraokeBar(QFrame):
                 if r.tier != karaoke.NONE:
                     self.songs.append((done[2], r))
                 self.scores.hide()
-                self.result.show_score(r, done[2], self.rounds.title == done[2], True, bool(self._wait))
+                self.result.show_score(r, done[2], self.rounds.title == done[2], True, bool(self._wait), self._more())
             else:                                            # 보여 줄 것이 없는데 멈춰 있지 않게
                 self._go_on()
         self.btn_jump.setEnabled(self._ahead(s, now) is not None)
         self._show()
+
+    def _broken(self) -> str:
+        """켜 둔 채로는 더 못 하게 된 까닭 (엔진을 뺌 · 모델 받기를 취소함)."""
+        st = self.win.stems
+        if why := st._blocked():
+            return why
+        if st.download is None and not st._dl_error and not stems.model_ready(stems.six(self.win.setup)):
+            return "분리 모델을 다 안 받아서 노래방을 껐어요. 다시 켜면 받아요."
+        return ""
+
+    def _mic_again(self, now: float):
+        """빠진 마이크를 다시 열어 봄."""
+        if not self.session.lost:
+            return
+        devs = audio_devices.stamp()
+        if devs != self._mic_try[0] or now - self._mic_try[1] >= MIC_AGAIN_S:
+            self._mic_try = devs, now
+            self.session.reopen()
 
     # ---------- 곡이 끝나면 멈춤 ----------
     def _hold(self, s, now: float):
@@ -414,6 +442,8 @@ class KaraokeBar(QFrame):
             self._fill.forget()
             if old and self.win.setup.key:
                 self._key_off = now + delay
+        if self._after[0] and now - self._after[1] > NEXT_S:      # 다음 곡이 없었음: 나중에 고른 곡까지 틀지 않게
+            self._after = ("", 0.0)
         if self._after[0] and s is not None and s.id != self._after[0]:
             if not s.playing and now - self._after[1] > 1.0 and s.can_toggle:
                 w.press("play")
@@ -438,13 +468,22 @@ class KaraokeBar(QFrame):
                 r.resume()
                 self.result.hide()
 
+    def _more(self) -> bool:
+        """점수판을 닫으면 다음 곡이 나오는지. 유튜브 영상 하나처럼 '다음'이 없으면 False: 마저 틀어서 앱이 알아서 넘어가게."""
+        s = self.page.watcher.state
+        return self._wait != "next" or s is None or s.can_next
+
     def _go_on(self):
         """점수판을 닫음: 멈춰 두었으면 다음 곡으로."""
         wait, self._wait = self._wait, ""
         w = self.page.watcher
+        if wait:
+            self.rounds.resume()                             # 다음 곡이 없어서 이 곡을 이어 부르면 거기서부터 다시 셈
         if wait == "next" and w.state is not None and w.state.can_next:
             w.press("next")
             self._after = w.state.id, time.monotonic()
+        elif wait == "next" and w.state is not None and not w.state.playing:
+            w.press("play")
         elif wait == "play":
             w.seek(0.0)
             w.press("play")
@@ -466,7 +505,7 @@ class KaraokeBar(QFrame):
             self._wait, self._stopped, self._wait_at = "next", False, now
         self.songs.append((self.rounds.title, r))
         self.scores.hide()
-        self.result.show_score(r, self.rounds.title, True, True, bool(self._wait))
+        self.result.show_score(r, self.rounds.title, True, True, bool(self._wait), self._more())
         self._show()
 
     def _can_finish(self) -> bool:
@@ -538,14 +577,14 @@ class KaraokeBar(QFrame):
 
     def _show_song(self, i: int):
         title, r = self.songs[i]
-        self.result.show_score(r, title, False, False, bool(self._wait))
+        self.result.show_score(r, title, False, False, bool(self._wait), self._more())
 
     def message(self) -> str:
         """음정 선 대신 보일 글 ('' = 음정 선)."""
         st, h, s = self.win.stems, self.win.stems.helper, self.session
         if st.download is not None:
             return f"처음 한 번 분리 모델을 받는 중 · {st.download.got / 1e6:.0f} / {st.download.size / 1e6:.0f} MB"
-        if st._dl_error:
+        if st._dl_error and not stems.model_ready(stems.six(self.win.setup)):
             return f"모델을 못 받았어요: {st._dl_error}"
         if not self.win.setup.enabled:
             return "왼쪽의 전원이 꺼져 있어서 원래 노래가 나와요"
@@ -562,8 +601,12 @@ class KaraokeBar(QFrame):
         heard, now = self.page.heard, self.page.watcher.state
         if heard.waiting and heard.left > 0.3 and now is not None and now.playing and not self.page.ending(now):
             return f"{math.ceil(heard.left)}초 뒤에 노래가 나와요"
+        if now is not None and now.playing and not h.playing() and (d := next((d for d in self.win.devices if d.default), None)) is not None and not d.attached:
+            return f"지금 듣는 장치({d.label})가 연결되어 있지 않아요. '보정' 탭에서 연결해 주세요"
         if not s.running:
             return "마이크를 고르면 음정을 보고 점수를 매겨요"
+        if s.muted:
+            return "마이크에서 소리가 전혀 없어요. 음소거를 확인해 주세요"
         return "" if h.playing() or s.ref.frames else "노래를 틀어 주세요"
 
     def _show(self):

@@ -1,5 +1,5 @@
 """
-폰 앱의 Vital DSP · 디에서가 PC 와 같은지 확인할 기준값 → docs/mobile/golden_vital.json · golden_deesser.json (폰 저장소의 app/src/test/resources/ 로 복사).
+폰 앱의 딸깍 인핸서 · 디에서가 PC 와 같은지 확인할 기준값 → docs/mobile/golden_vital.json · golden_deesser.json (폰 저장소의 app/src/test/resources/ 로 복사).
 선형 응답 · 음량 맞춤 · 자동 프리앰프는 app/core/vital.py · chains.py, 처리 결과는 엔진 코드(engine/core/Vital.cpp · DeEsser.h)를 그대로 빌드해 돌린 것.
 실행: python tools/make_dsp_golden.py  (Visual Studio Build Tools 필요)
 """
@@ -33,6 +33,20 @@ CASES = [
     {"process": 60, "bass_on": 0, "bass": -70, "mid_hi": 1200},
     {"process": 90, "bass": -60, "bass_comp": 40, "drive": 100, "expander": 30, "lc_gain": 100, "lc_freq": 12000, "mid_hi": 9000},
     {"process": 70, "drive": 40, "harmonics_on": 0, "lc_on": 0, "lc_gain": 50, "expander_on": 0, "expander": 70},
+    {"process": 80, "bass": -50, "bass_comp": 30, "drive": -60},
+    {"process": 60, "split": 1, "soft": 60, "tight": 50, "bass_comp": 30, "drive": 50, "lc_gain": 70},
+    {"process": 0, "split": 1, "soft": 100, "bass": -80, "expander": 20},
+    {"process": 90, "split": 1, "soft": 30, "tight": 100, "bass_comp": 60, "mid_hi_on": 0, "harmonics_on": 0, "drive": 80},
+    {"process": 60, "split": 1, "soft": 60, "tight": 50, "bass_on": 0},
+]
+# 예전 눈금(2 · 3판)으로 저장된 값 → 지금 눈금 (폰 앱도 읽을 때 같은 값으로 옮기는지)
+OLD = [
+    {"process": 50, "bass": -30, "bass_comp": 0, "mid_hi": 2000, "lc_gain": 0, "expander": 0},
+    {"process": 100, "bass": -100, "bass_comp": 100, "mid_hi": 1000, "lc_gain": 100, "expander": 100},
+    {"process": 35, "bass": 0, "bass_comp": 20, "mid_hi": 3500, "lc_gain": 40, "expander": 30},
+    {"process": 72, "bass": 45, "bass_comp": 63, "mid_hi": 9300, "lc_gain": 65, "expander": 81, "mid_hi_on": 0},
+    {"process": 0, "bass": -65, "bass_comp": 7, "mid_hi": 22000, "lc_gain": 12, "expander": 5},
+    {"process": 40, "bass": -12, "bass_comp": 20, "mid_hi": 3000, "lc_gain": 30, "expander": 50, "drive": 45, "rev": 3},
 ]
 # 디에서: (세기, 주파수, 들어오는 크기 배수). 마지막은 -60 dB 아래라 안 건드림
 DEESS = [(50, 7000, 1.0), (100, 6500, 1.0), (20, 8000, 1.0), (70, 5000, 0.1), (0, 7000, 1.0), (50, 7000, 0.001)]
@@ -59,9 +73,9 @@ def main():
         v = vital.live(p)
         rows.append("V " + " ".join(repr(float(x)) for x in (
             v["process"], v["bass"], v["bass_comp"], v["mid_hi"], v["lc_freq"], v["lc_gain"], v["expander"],
-            vital.harmonics(v["drive"]), vital.push_db(v["drive"]), v["mid_hi_on"], v["bass_on"], vital.trim_db(p))))
+            p["harmonics_on"], vital.drive_db(v["drive"]), v["mid_hi_on"], v["bass_on"], v["split"], v["soft"], vital.trim_db(p))))
         s = chains.Setup(chains=[chains.Chain(blocks=[chains.Block.new("vital", **p)])])
-        out.append({"params": {k: x for k, x in p.items() if k != "rev"},
+        out.append({"params": p,
                     "response_db": [round(float(x), 5) for x in vital.response_db(p, np.array(FREQS, float))],
                     "trim": vital.trim_db(p), "bass_up": round(vital.bass_up_db(p), 4),
                     "auto_preamp": chains.auto_preamp_db(s, Path("."))})
@@ -73,7 +87,8 @@ def main():
     for o, line in zip(out, lines):
         o["out"] = [float(x) for x in line.split()]
     f = ROOT / "docs" / "mobile" / "golden_vital.json"
-    f.write_text(json.dumps({"note": "tools/make_dsp_golden.py", "freqs": FREQS, "n": 9600, "from": 7680, "step": 7, "cases": out},
+    old = [{"old": o, "new": vital.upgrade(o)} for o in ({"rev": 2, **o} for o in OLD)]
+    f.write_text(json.dumps({"note": "tools/make_dsp_golden.py", "freqs": FREQS, "n": 9600, "from": 7680, "step": 7, "cases": out, "old": old},
                             ensure_ascii=False), encoding="utf-8")
     print(f, f.stat().st_size)
     f = f.with_name("golden_deesser.json")
