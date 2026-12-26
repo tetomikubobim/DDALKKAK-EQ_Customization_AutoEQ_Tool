@@ -1,6 +1,6 @@
 """
-폰 앱의 딸깍 인핸서 · 디에서가 PC 와 같은지 확인할 기준값 → docs/mobile/golden_vital.json · golden_deesser.json (폰 저장소의 app/src/test/resources/ 로 복사).
-선형 응답 · 음량 맞춤 · 자동 프리앰프는 app/core/vital.py · chains.py, 처리 결과는 엔진 코드(engine/core/Vital.cpp · DeEsser.h)를 그대로 빌드해 돌린 것.
+폰 앱의 딸깍 인핸서 · 디에서 · 딥 베이스 · 진공관이 PC 와 같은지 확인할 기준값 → docs/mobile/golden_vital.json · golden_deesser.json · golden_tube.json (폰 저장소의 app/src/test/resources/ 로 복사).
+선형 응답 · 음량 맞춤 · 자동 프리앰프는 app/core/vital.py · chains.py, 처리 결과는 엔진 코드(engine/core/Vital.cpp · DeEsser.h · Tube.cpp)를 그대로 빌드해 돌린 것.
 실행: python tools/make_dsp_golden.py  (Visual Studio Build Tools 필요)
 """
 from __future__ import annotations
@@ -16,7 +16,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from app.core import chains, vital  # noqa: E402
+from app.core import chains, tube, vital  # noqa: E402
 
 FREQS = [20, 31.5, 50, 57, 80, 100, 200, 500, 1000, 2000, 3000, 5000, 8000, 10000, 12500, 16000, 20000]
 CASES = [
@@ -50,13 +50,20 @@ OLD = [
 ]
 # 디에서: (세기, 주파수, 들어오는 크기 배수). 마지막은 -60 dB 아래라 안 건드림
 DEESS = [(50, 7000, 1.0), (100, 6500, 1.0), (20, 8000, 1.0), (70, 5000, 0.1), (0, 7000, 1.0), (50, 7000, 0.001)]
+# 진공관: (따뜻함, 또렷함, 들어오는 크기 배수)
+TUBES = [(30, 0, 1.0), (0, 40, 1.0), (30, 50, 1.0), (100, 100, 1.0), (73, 12, 0.1), (47, 0, 2.0), (5, 97, 0.01), (100, 0, 3.0)]
+DEEP = [(hz, a) for hz in (10, 20, 40) for a in (0, 25, 50, 100)]
+# 자동 프리앰프 (EQ 는 빼고): 켠 블록들
+PREAMP = [{"deepbass": {"hz": 20, "amount": 50}}, {"deepbass": {"hz": 40, "amount": 100}}, {"tube": {"warm": 30, "clear": 0}}, {"tube": {"warm": 0, "clear": 60}},
+          {"deepbass": {"hz": 10, "amount": 100}, "tube": {"warm": 60, "clear": 100}},
+          {"vital": {"process": 80, "bass": -60, "bass_comp": 40, "expander": 30}, "deepbass": {"hz": 40, "amount": 70}, "tube": {"warm": 40, "clear": 30}}]
 VCVARS = [Path(rf"C:\Program Files (x86)\Microsoft Visual Studio\{v}\BuildTools\VC\Auxiliary\Build\vcvars64.bat") for v in (18, 2022)]
 
 
 def build(d: Path) -> Path:
     vc = next(p for p in VCVARS if p.exists())
     core = ROOT / "engine" / "core"
-    src = " ".join(f'"{p}"' for p in (ROOT / "tools" / "dsp_golden.cpp", core / "Vital.cpp", core / "Biquad.cpp", core / "Text.cpp", core / "Expr.cpp"))
+    src = " ".join(f'"{p}"' for p in (ROOT / "tools" / "dsp_golden.cpp", core / "Vital.cpp", core / "Tube.cpp", core / "Biquad.cpp", core / "Text.cpp", core / "Expr.cpp"))
     bat = d / "b.bat"
     bat.write_text(f'@call "{vc}" >nul\r\n@cl /nologo /O2 /EHsc /std:c++17 /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS {src} '
                    f'/Fe:"{d / "g.exe"}" /link advapi32.lib\r\n', encoding="mbcs")
@@ -79,7 +86,7 @@ def main():
                     "response_db": [round(float(x), 5) for x in vital.response_db(p, np.array(FREQS, float))],
                     "trim": vital.trim_db(p), "bass_up": round(vital.bass_up_db(p), 4),
                     "auto_preamp": chains.auto_preamp_db(s, Path("."))})
-    rows += [f"D {a} {f} {g}" for a, f, g in DEESS]
+    rows += [f"D {a} {f} {g}" for a, f, g in DEESS] + [f"T {a} {c} {g}" for a, c, g in TUBES]
     with tempfile.TemporaryDirectory(dir=ROOT.anchor) as t:      # 한글 사용자 폴더를 피함
         r = subprocess.run([str(build(Path(t)))], input="\n".join(rows) + "\n", capture_output=True, text=True, check=True)
     lines = r.stdout.strip().splitlines()
@@ -95,6 +102,25 @@ def main():
     f.write_text(json.dumps({"note": "tools/make_dsp_golden.py", "n": 14400, "step": 23, "cases": [
         {"amount": a, "freq": q, "level": g, "out": [float(x) for x in line.split()]} for (a, q, g), line in zip(DEESS, lines[len(CASES):])]}),
         encoding="utf-8")
+    print(f, f.stat().st_size)
+    fr, here = np.array(FREQS, float), Path(".")
+
+    def setup(blocks: dict) -> chains.Setup:
+        return chains.Setup(chains=[chains.Chain(blocks=[chains.Block.new(k, **v) for k, v in blocks.items()])])
+
+    def deep(p: dict) -> list[float]:
+        s = setup({"deepbass": p})
+        return [round(float(x), 6) for x in chains.chain_response(s, s.chains[0], fr, here, master=False).db["L"]]
+
+    f = f.with_name("golden_tube.json")
+    f.write_text(json.dumps({
+        "note": "tools/make_dsp_golden.py", "freqs": FREQS, "n": 9600, "step": 11,
+        "tube": [{"warm": a, "clear": c, "level": g, "out": [float(x) for x in line.split()],
+                  "response_db": [round(float(x), 6) for x in tube.response_db({"warm": a, "clear": c}, fr)],
+                  "distortion": [[db, round(tube.distortion({"warm": a, "clear": c}, db), 6)] for db in (-50, -33, -14, -3)]}
+                 for (a, c, g), line in zip(TUBES, lines[len(CASES) + len(DEESS):])],
+        "deep": [{"hz": h, "amount": a, "response_db": deep({"hz": h, "amount": a})} for h, a in DEEP],
+        "preamp": [{"blocks": b, "db": chains.auto_preamp_db(setup(b), here)} for b in PREAMP]}, ensure_ascii=False), encoding="utf-8")
     print(f, f.stat().st_size)
 
 
