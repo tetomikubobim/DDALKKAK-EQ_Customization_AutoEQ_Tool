@@ -3738,18 +3738,28 @@ class ProcessorWindow(QMainWindow):
         for c in self.setup.chains:
             chains.keep_mode(c)
 
-    def use_mode(self, c: chains.Chain, mode_id: str) -> str | None:
-        """모드로 바꾸고 바로 적용. 모드 이름 (없는 모드가면 None)."""
-        s = chains.use_mode(c, mode_id)
-        if s is None:
+    def use_mode(self, c: chains.Chain, mode_id: str, auto: bool = False) -> str | None:
+        """모드로 바꾸고 바로 적용. 모드 이름 (없는 모드면 None). auto = 프로그램 때문에 (저장 안 한 것은 돌아올 때 되살림)."""
+        s = (chains.auto_use if auto else chains.use_mode)(c, mode_id)
+        if s is None and not (auto and not c.mode):
             return None
         c.enabled = True                                   # '블록 모두 끄기' 해 둔 장치여도 고른 모드가 들리게
         self._fill_blocks()
         self.stems.tick()
         self._sync_spatial()
         self.apply(quiet=True)
-        toast(self, f"모드: {s.name}" + (f" · {c.name}" if c.device and sum(bool(x.modes) for x in self.setup.chains) > 1 else ""))
-        return s.name
+        name = s.name if s is not None else "꺼짐"
+        toast(self, f"모드: {name}" + (f" · {c.name}" if c.device and sum(bool(x.modes) for x in self.setup.chains) > 1 else ""))
+        return name
+
+    def mode_off(self, c: chains.Chain):
+        """모드를 끔 — 소리는 그대로."""
+        m = chains.mode_of(c)
+        if m is None:
+            return
+        chains.mode_off(c)
+        self._refresh_chain_view()
+        self._changed(f"'{m.name}' 모드를 껐어요 — 소리는 그대로예요")
 
     def tick_apps(self):
         """모드에 정해 둔 프로그램이 켜지고 꺼졌는지 (정해 둔 게 없으면 안 봄)."""
@@ -3759,7 +3769,7 @@ class ProcessorWindow(QMainWindow):
         if names is None:
             return
         for c, mode_id in self.auto_mode.step(self.setup, names):
-            self.use_mode(c, mode_id)
+            self.use_mode(c, mode_id, auto=True)
         back = self.auto_mode.saved()
         if back != (ui_prefs.get("mode_auto") or {}):
             ui_prefs.put("mode_auto", back)
@@ -3785,6 +3795,10 @@ class ProcessorWindow(QMainWindow):
                 a = m.addAction(s.name.replace("&", "&&") + (f"\t{s.key}" if s.key else ""), lambda *_a, x=x, s=s: self.use_mode(x, s.id))
                 a.setCheckable(True)
                 a.setChecked(s.id == x.mode)
+            if chains.mode_of(x) is not None:
+                m.addAction("모드 끄기", lambda *_a, x=x: self.mode_off(x))
+            if x is not both[-1]:
+                m.addSeparator()
         return m
 
     def _show_mode(self):
@@ -3795,7 +3809,7 @@ class ProcessorWindow(QMainWindow):
         name, dirty = s.name if s is not None else "모드 고르기", chains.mode_dirty(c)
         self.btn_mode.setText(self.btn_mode.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, 66 if dirty else 76).replace("&", "&&") + (" *" if dirty else ""))
         self.btn_mode.setToolTip(f"모드: {name}" + (f" ({c.name if c.device else '모든 장치'})" if s is not None else "")
-                                 + ("\n* 저장 안 한 것이 있어요 (모드 탭 → ⋯ → 지금 상태 저장)" if dirty else "") + "\n누르면 다른 모드로 바꿔요")
+                                 + ("\n* 저장 안 한 것이 있어요 (모드 탭 → ⋯ → 지금 상태 저장)" if dirty else "") + "\n누르면 다른 모드로 바꾸거나 꺼요")
         self.btn_mode.setVisible(bool(c.modes))
         self.modes.refresh()
         self.tray.set_modes(tuple((m.id, m.key) for x in self.setup.chains for m in x.modes if m.key))

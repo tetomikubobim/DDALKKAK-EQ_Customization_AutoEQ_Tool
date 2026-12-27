@@ -135,8 +135,9 @@ class AutoMode:
                 st.back = c.mode
             st.order = [i for i in st.order if i in run] + new
             want = st.order[-1] if st.order else st.back
-            if not any(m.id == want for m in c.modes):
-                want = c.mode                          # 원래 모드가 없었거나 지워짐: 그대로 둠
+            kept = not st.order and c.away is not None and c.away.id == want      # 저장 안 한 상태로 (모드가 꺼져 있었어도)
+            if not kept and not any(m.id == want for m in c.modes):
+                want = c.mode                          # 원래 모드가 지워짐: 그대로 둠
             st.last = want
             if want != c.mode:
                 out.append((c, want))

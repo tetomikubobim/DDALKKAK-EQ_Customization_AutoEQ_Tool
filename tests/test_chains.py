@@ -869,6 +869,15 @@ def test_modes():
     assert live() == {100} and "Gain -5" in text()
     chains.use_mode(c, b.id)
     assert live() == {200, 300}
+    # 끄기: 소리는 그대로, 바꿔도 '저장 안 됨'이 아님. 다시 고르면 저장해 둔 켜짐으로, 값은 고친 그대로
+    before = text()
+    chains.mode_off(c)
+    assert chains.mode_of(c) is None and text() == before and not chains.mode_dirty(c)
+    spk.enabled, hp.children[0].params["filters"][0]["gain"] = True, 6
+    assert live() == {100, 200, 300} and not chains.mode_dirty(c)
+    chains.use_mode(c, b.id)
+    assert live() == {200, 300} and "Fc 200 Hz Gain 6 dB" in text()
+    hp.children[0].params["filters"][0]["gain"] = 3
     # 새 블록은 저장한 모드에서만 켜짐, 그룹 안에 넣은 것은 같이
     new = B("peq", **pk(900))
     c.blocks.insert(0, new)
@@ -1024,6 +1033,30 @@ def test_auto_mode():
     step("game.exe", auto=b)
     c.modes.remove(c.modes[0])
     assert step(auto=b) == "게임"
+    # 저장 안 한 것 · 모드를 꺼 둔 상태에서 켜져도, 끄면 그 켜짐으로 돌아옴 (앱을 껐다 켜도)
+    c.blocks[0].enabled = True
+    chains.save_mode(c, c.modes[0])
+    chains.use_mode(c, c.modes[1].id)
+    for off in (False, True):
+        c.blocks[0].enabled = False
+        if off:
+            chains.mode_off(c)
+        was, b = c.mode, AutoMode()
+        for ch, i in b.step(s, {"game.exe"}):
+            chains.auto_use(ch, i)
+        assert chains.mode_of(c).name == "게임" and c.blocks[0].enabled and b.saved() == {GUID: was}
+        s = chains.Setup.from_json(s.to_json())
+        c, b = s.chain_for(GUID), AutoMode(b.saved())
+        for names in ({"game.exe"}, set()):
+            for ch, i in b.step(s, names):
+                chains.auto_use(ch, i)
+        assert c.mode == was and not c.blocks[0].enabled and c.away is None, off
+    # 게임 중에 직접 고르면 그것이 이기고, 남겨 둔 것은 버림
+    chains.mode_off(c)
+    chains.auto_use(c, c.modes[0].id)
+    assert c.away is not None
+    chains.use_mode(c, c.modes[1].id)
+    assert c.away is None
     # 한 프로그램은 모드 하나에만, 다른 장치에 보내면 같이 감 (거기서 이미 쓰면 빼고)
     auto_mode.set_apps(c, c.modes[1], ["GAME.exe"])
     assert c.modes[0].apps == [] and c.modes[1].apps == ["GAME.exe"]

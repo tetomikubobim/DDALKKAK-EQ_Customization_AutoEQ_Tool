@@ -3735,7 +3735,7 @@ def test_mode_keys():
         KeyDialog.exec = lambda dlg: dlg._set("", "") or False
         p.pick_key(base.id)
         assert base.key == "Ctrl+Shift+1", "취소하면 그대로"
-        assert [a.text() for a in w._mode_menu(device=SMSL.id).actions()] == ["기본\tCtrl+Shift+1", "게임"]
+        assert [a.text() for a in w._mode_menu(device=SMSL.id).actions()] == ["기본\tCtrl+Shift+1", "게임", "모드 끄기"]
         KeyDialog.exec = lambda dlg: (not dlg.btn_del.isHidden(), dlg.btn_del.click(), dlg.result() == 1)[2]
         p.pick_key(base.id)
         assert base.key == "" and hk.own == () and p.cards[base.id].btn_key.text() == "+ 단축키", "창에서 지우기"
@@ -3794,6 +3794,18 @@ def test_mode_apps():
         p.editor = None
         w.tick_apps()
         assert c.mode == base.id and p.cards[base.id].property("on") == "true"
+        # 저장 안 한 채로 · 모드를 꺼 둔 채로 게임을 켜도, 끄면 그대로
+        for off in (False, True):
+            c.blocks[0].enabled = False
+            w._changed()
+            if off:
+                w.mode_off(c)
+            now.add("game.exe")
+            w.tick_apps()
+            assert c.mode == game.id and c.blocks[0].enabled
+            now.clear()
+            w.tick_apps()
+            assert c.mode == ("" if off else base.id) and not c.blocks[0].enabled
     finally:
         auto_mode.running, auto_mode.windowed = real
         if "exec" in vars(AppsDialog):
@@ -3867,10 +3879,40 @@ def test_modes():
     assert live() == {100, 900} and not w.dsp.checks["crossfeed"].isChecked() and not ed.dsp_checks["crossfeed"].isChecked()
     assert lit() == [a.id] and w.btn_mode.text() == "스피커"
     n = len(w._history)
-    QTest.mouseClick(p.cards[a.id], Qt.MouseButton.LeftButton)
-    assert lit() == [a.id] and len(w._history) == n, "켜진 모드를 다시 눌러도 그대로"
+    p.pick(a.id)
+    assert lit() == [a.id] and len(w._history) == n, "켜진 모드를 또 골라도 (트레이 · 단축키) 그대로"
     QTest.keyClick(p.cards[b.id], Qt.Key.Key_Return)
     assert lit() == [b.id]
+    p.pick(a.id)
+    # 켜진 카드를 한 번 더 누르면 꺼짐: 소리는 그대로, 바꿔도 '저장 안 됨'이 아님. 다시 누르면 저장해 둔 켜짐으로
+    QTest.mouseClick(p.cards[a.id], Qt.MouseButton.LeftButton)
+    assert smsl.mode == "" and lit() == [] and w.btn_mode.text() == "모드 고르기" and p.cards[a.id].on_lb.isHidden() and not p.cards[a.id].act_off.isEnabled()
+    w.apply(quiet=True)
+    assert live() == {100, 900} and not any("끄기" in x.text() for x in w._mode_menu().actions())
+    spk.enabled = False
+    w._changed()
+    w.apply(quiet=True)
+    assert live() == {900} and w.btn_mode.text() == "모드 고르기"
+    QTest.mouseClick(p.cards[a.id], Qt.MouseButton.LeftButton)
+    assert live() == {100, 900} and lit() == [a.id]
+    # 저장 안 한 것이 있으면 첫 번째는 저장해 둔 상태로 (새로 넣은 블록은 지우지 않고 끔, 고친 값은 그대로), 두 번째에 꺼짐
+    more = pk(700)
+    smsl.blocks.insert(0, more)
+    spk.children[0].params["filters"][0]["fc"] = 200
+    w._fill_blocks()
+    w._changed()
+    w.apply(quiet=True)
+    assert live() == {200, 700, 900} and w.btn_mode.text() == "스피커 *"
+    QTest.mouseClick(p.cards[a.id], Qt.MouseButton.LeftButton)
+    assert live() == {200, 900} and w.btn_mode.text() == "스피커" and smsl.blocks[0] is more and not more.enabled
+    spk.children[0].params["filters"][0]["fc"] = 100
+    smsl.blocks.remove(more)
+    w._fill_blocks()
+    p.cards[a.id].act_off.trigger()
+    assert smsl.mode == "" and "소리는 그대로" in common.last_toast
+    p.pick(a.id)
+    next(x for x in w._mode_menu().actions() if x.text() == "모드 끄기").trigger()
+    assert smsl.mode == ""
     p.pick(a.id)
     # 저장 안 하고 카드를 누르거나 다른 모드로 갔다 오면 저장해 둔 상태로, 되돌리기로 되살림. '고치기'를 여는 것은 안 건드림
     for back in (lambda: p.pick(a.id), lambda: (p.pick(b.id), p.pick(a.id))):
@@ -3903,7 +3945,7 @@ def test_modes():
     w.tray._build_menu()
     assert "모드" in menu()
     acts = w._mode_menu().actions()
-    assert [(x.text(), x.isChecked()) for x in acts] == [("스피커", False), ("헤드폰", True)]
+    assert [(x.text(), x.isChecked()) for x in acts] == [("스피커", False), ("헤드폰", True), ("모드 끄기", False)]
     acts[0].trigger()
     assert live() == {100, 700, 900}
     # 되돌리기: 모드 바꾼 것 · 지운 것
@@ -3970,7 +4012,7 @@ def test_modes():
     w.apply(quiet=True)
     assert live() == {100, 700} and w.setup.main_chain().modes[0].name == "전체" and w.btn_mode.text() == "전체"
     p.pick(smsl.modes[0].id)
-    assert [x.text().split("\t")[0] for x in w._mode_menu(device=SMSL.id).actions()] == [SMSL.label, "밤 && 헤드폰", "스피커", "모든 장치", "전체"]
+    assert [x.text().split("\t")[0] for x in w._mode_menu(device=SMSL.id).actions()] == [SMSL.label, "밤 && 헤드폰", "스피커", "모드 끄기", "", "모든 장치", "전체", "모드 끄기"]
 
     # 카드에서 다른 장치 고르기: 장치끼리는 복사 (묻지 않음), 빈 장치면 바로 켜짐. SMSL 은 그대로
     FAKE.attached.add(DEV.id)

@@ -21,7 +21,7 @@ import shutil
 import threading
 import time
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import ClassVar
 
@@ -376,6 +376,7 @@ class Chain:
     mode: str = ""                                # 지금 켜진 모드 (id, "" = 없음) — 켜고 끈 것은 save_mode 를 불러야 적힘
     song: str = ""                                # 곡별 스템EQ: 지금 stems 에 걸린 곡 ("" = 원래 값)
     song_base: dict = field(default_factory=dict) # 그동안 남겨 둔 원래 값 (stems.values)
+    away: Mode | None = None                      # 프로그램 때문에 모드가 저절로 바뀐 동안 남겨 둔, 저장 안 한 상태 (id = 그때 모드, "" = 꺼짐)
 
     def used(self) -> bool:
         """블록 · 스템 설정 · 모드가 있는지 (없는 장치 줄은 목록에 안 보임)."""
@@ -404,6 +405,11 @@ def mode_of(chain: Chain | None) -> Mode | None:
     return next((s for s in chain.modes if s.id == chain.mode), None) if chain is not None and chain.mode else None
 
 
+def _saved(chain: Chain) -> list[Mode]:
+    """켜짐이 적혀 있는 것 모두 (모드 + 프로그램이 켜진 동안 남겨 둔 것)."""
+    return chain.modes + ([chain.away] if chain.away is not None else [])
+
+
 def _parts(b: Block, bid: str = "") -> dict:
     """모드에 적을 딸깍 인핸서 항목별 켜짐."""
     return {f"{bid or b.id}/{k}": bool(b.params.get(k, 1)) for k in vital.SWITCHES} if b.kind == "vital" else {}
@@ -430,7 +436,7 @@ def keep_mode(chain: Chain):
     if mode_of(chain) is None:
         chain.mode = ""
     rows = [(b, depth) for b, depth, _eff in walk(chain.blocks)]
-    for s in chain.modes:
+    for s in _saved(chain):
         old, s.on = s.on, {}
         for b, depth in rows:
             inside = [old[x.id] for x, _d, _e in walk(b.children) if x.id in old]
@@ -444,7 +450,7 @@ def save_mode(chain: Chain, mode: Mode):
     keep_mode(chain)
     mode.on, mode.stems = _live(chain), bool(chain.stems.get("on"))
     mode.knobs = {b.id: _knobs(b) for b in dsp_blocks(chain)}
-    chain.mode = mode.id
+    chain.mode, chain.away = mode.id, None
 
 
 def mode_dirty(chain: Chain | None) -> bool:
@@ -479,6 +485,12 @@ def use_mode(chain: Chain, mode_id: str) -> Mode | None:
     s = next((x for x in chain.modes if x.id == mode_id), None)
     if s is None:
         return None
+    _put(chain, s)
+    chain.mode, chain.away = s.id, None
+    return s
+
+
+def _put(chain: Chain, s: Mode):
     keep_mode(chain)
     for b, _d, _e in walk(chain.blocks):
         b.enabled = bool(s.on.get(b.id, b.enabled))
@@ -487,7 +499,25 @@ def use_mode(chain: Chain, mode_id: str) -> Mode | None:
         b.params.update(s.knobs[b.id])
     if chain.stems:
         chain.stems["on"] = s.stems
-    chain.mode = s.id
+
+
+def mode_off(chain: Chain):
+    """모드를 끔: 소리는 그대로 두고, 이제 어느 모드도 아님."""
+    chain.mode, chain.away = "", None
+
+
+def auto_use(chain: Chain, mode_id: str) -> Mode | None:
+    """프로그램 때문에 저절로 바꿈. 저장 안 한 상태는 남겨 두었다가, 프로그램을 꺼서 돌아올 때 되살림 ("" = 모드를 안 켰던 때로)."""
+    away = chain.away
+    if away is not None and away.id == mode_id:
+        _put(chain, away)
+        chain.mode, chain.away = mode_id, None
+        return mode_of(chain)
+    if away is None and (not chain.mode or mode_dirty(chain)):
+        away = Mode("", _live(chain), bool(chain.stems.get("on")), id=chain.mode, knobs={b.id: _knobs(b) for b in dsp_blocks(chain)})
+    s = use_mode(chain, mode_id)
+    if s is not None:
+        chain.away = away
     return s
 
 
@@ -621,7 +651,8 @@ class Setup:
             chains.append(Chain(str(c.get("device", "")), str(c.get("name", "모든 장치")), bool(c.get("enabled", True)), blocks,
                                 stems.clean(c["stems"]) if c.get("stems") else {},
                                 [_mode_from(x) for x in c.get("modes") or [] if isinstance(x, dict)], str(c.get("mode") or ""),
-                                str(c.get("song") or ""), stems.values(c.get("song_base")) if c.get("song") else {}))
+                                str(c.get("song") or ""), stems.values(c.get("song_base")) if c.get("song") else {},
+                                replace(_mode_from(c["away"]), id=str(c["away"].get("id") or "")) if isinstance(c.get("away"), dict) else None))
         s = Setup(bool(d.get("enabled", True)), bool(d.get("vst_bypass", False)), chains or [Chain()],
                   float(d.get("preamp_db", 0.0) or 0.0), bool(d.get("preamp_auto", False)),
                   int(d.get("dither", 0) or 0) if d.get("dither") in DITHER_BITS else 0, bool(d.get("dither_hp", False)),
@@ -635,12 +666,12 @@ class Setup:
                     b.params = _params_from(b.kind, b.params)
         for c in s.chains:                                # 항목별로 나누기 전에 만든 모드: 지금 켜진 항목 그대로
             for b, _d, _e in walk(c.blocks):
-                for m in c.modes:
+                for m in _saved(c):
                     m.on = {**_parts(b), **m.on}
         for c in s.chains:
             settle_dsp(c)
             for b in dsp_blocks(c):
-                for m in c.modes:
+                for m in _saved(c):
                     if m.knobs.get(b.id):
                         m.knobs[b.id] = _knobs(Block(b.kind, _params_from(b.kind, m.knobs[b.id])))
             keep_mode(c)
@@ -1437,7 +1468,7 @@ def with_mode(setup: Setup, device: str, mode_id: str) -> Setup:
         c.enabled = True
         use_mode(c, mode_id)
     for c in s.chains:
-        c.modes, c.mode = [], ""
+        c.modes, c.mode, c.away = [], "", None
     if s.preamp_auto:                                      # 켠 것에 맞춰 다시 계산됨 (mode_curve)
         s.preamp_db, s.preamp_dev = 0.0, {}
     return s

@@ -3,6 +3,7 @@
 카드마다 어느 장치의 것인지 고름 (지금 듣는 장치의 것이 맨 앞).
 
 모드에는 켜짐/꺼짐과 DSP 탭의 값이 있고, 블록 · 스템EQ 의 값은 모든 모드가 같이 씀 (chains.Mode). 카드 ⋯ 메뉴의 '지금 상태 저장'을 눌러야 저장됨.
+켜진 카드를 다시 누르면 저장 안 한 것이 있을 때는 저장해 둔 상태로, 없으면 모드를 끔 (소리는 그대로).
 카드의 곡선은 그 모드를 켰을 때의 EQ — 켜지 않은 모드도 따로 계산함 (chains.mode_curve, 실제 설정은 안 건드림).
 """
 from __future__ import annotations
@@ -26,9 +27,10 @@ from .theme import role
 HELP = ("지금 켜진 블록 · DSP · 스템EQ 를 모드로 저장해 두고 한 번에 바꿔요. 한 장치에서 모드는 하나만 켜져요.\n\n"
         "•  모드를 켠 채로 켜고 끈 것, 'DSP' 탭에서 바꾼 값은 바로 들리지만 저장은 안 돼요. 카드 오른쪽 위 ⋯ 메뉴의 '지금 상태 저장'을 눌러야 그 모드에 남아요.\n"
         "•  저장 안 한 채로 카드를 누르거나 다른 모드로 바꾸면 저장해 둔 상태로 돌아가요 (Ctrl+Z 로 되돌리기).\n"
+        "•  켜진 카드를 한 번 더 누르면 모드가 꺼져요. 소리는 그대로예요.\n"
         "•  켜고 끈 것과 'DSP' 탭의 값은 모드마다 따로예요. EQ 같은 블록과 스템EQ 의 값은 같은 장치의 모드끼리 같이 써요.\n"
         "•  새로 넣은 블록은 저장한 모드에서만 켜져요. 지우면 그 장치의 모든 모드에서 없어져요 — 한 모드에서만 빼려면 끄세요.\n"
-        "•  '+ 프로그램'으로 게임이나 재생 앱을 정해 두면, 켜져 있는 동안 그 모드로 바뀌고 끄면 원래 모드로 돌아와요.\n"
+        "•  '+ 프로그램'으로 게임이나 재생 앱을 정해 두면, 켜져 있는 동안 그 모드로 바뀌고 끄면 원래 상태로 돌아와요.\n"
         "•  다른 DAC 에서도 쓰려면 카드의 '장치'에서 고르세요. 필요한 블록까지 복사돼요.\n"
         "•  단축키는 카드 아래의 '+ 단축키'를 눌러 원하는 키로 만들어요. 어느 장치를 듣든 그 모드를 켜요.")
 CHIPS = {"level": "노멀라이즈", "vital": "인핸서", "deepbass": "딥 베이스", "virtualbass": "가상 저음", "tube": "진공관", "deesser": "디에서", "crossfeed": "크로스피드", "reverb": "리버브", "loudness": "라우드니스"}
@@ -134,7 +136,7 @@ class Chips(QWidget):
 
 
 class ModeCard(QFrame):
-    """모드 하나: 누르면 (또는 Enter · Space) 그 모드로."""
+    """모드 하나: 누르면 (또는 Enter · Space) 그 모드로, 켜진 것을 누르면 끔."""
     HEIGHT, LINES = 396, 3
 
     def __init__(self, page, mode: chains.Mode, i: int, n: int, device: str):
@@ -165,6 +167,7 @@ class ModeCard(QFrame):
         m = self.menu = QMenu(more)
         self.act_save = m.addAction("지금 상태 저장", lambda *_a: page.save(self.id))
         m.addSeparator()
+        self.act_off = m.addAction("모드 끄기", lambda *_a: page.off(self.id))
         m.addAction("고치기…", lambda *_a: page.edit(self.id))
         m.addAction("이름 바꾸기…", lambda *_a: page.rename(self.id))
         m.addAction("단축키 바꾸기…" if mode.key else "단축키 만들기…", lambda *_a: page.pick_key(self.id))
@@ -222,8 +225,10 @@ class ModeCard(QFrame):
             self.style().unpolish(self)
             self.style().polish(self)
         self.act_save.setEnabled(dirty or not live)
+        self.act_off.setEnabled(live)
         self.on_lb.setText("저장 안 됨" if on and dirty else {"true": "켜짐", "other": "그 장치에서 켜짐"}.get(on, ""))
-        self.on_lb.setToolTip("켜져 있고, 저장 안 한 것이 있어요.\n⋯ 메뉴의 '지금 상태 저장'을 누르면 남고, 카드를 누르면 저장해 둔 상태로 돌아가요" if on and dirty else "")
+        self.on_lb.setToolTip("" if not on else "켜져 있고, 저장 안 한 것이 있어요.\n⋯ 메뉴의 '지금 상태 저장'을 누르면 남고, 카드를 누르면 저장해 둔 상태로 돌아가요"
+                              if dirty else "카드를 한 번 더 누르면 모드가 꺼져요 (소리는 그대로)")
         self.on_lb.setStyleSheet(f"color: {theme.ORANGE if dirty else theme.ACCENT_TEXT if on == 'true' else theme.TEXT3}; font-weight: 700;")
         self.on_lb.setVisible(bool(on))
         n = self.LINES
@@ -238,7 +243,7 @@ class ModeCard(QFrame):
 
     def mouseReleaseEvent(self, e):  # noqa: N802
         if e.button() == Qt.MouseButton.LeftButton and self.rect().contains(e.position().toPoint()):
-            self.page.pick(self.id)
+            self.page.press(self.id)
         else:
             super().mouseReleaseEvent(e)
 
@@ -247,7 +252,7 @@ class ModeCard(QFrame):
 
     def keyPressEvent(self, e):  # noqa: N802
         if e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
-            self.page.pick(self.id)
+            self.page.press(self.id)
         else:
             super().keyPressEvent(e)
 
@@ -770,6 +775,20 @@ class ModePage(QWidget):
         self._select(c)
         if c.mode != mode_id or not c.enabled or not keep and chains.mode_dirty(c):
             self.win.use_mode(c, mode_id)
+
+    def press(self, mode_id: str):
+        """카드를 누름: 켜져 있고 저장 안 한 것도 없으면 끄고, 아니면 저장해 둔 상태로."""
+        c, m = self._mode(mode_id)
+        if m is not None and c.mode == mode_id and c.enabled and not chains.mode_dirty(c):
+            self.off(mode_id)
+        else:
+            self.pick(mode_id)
+
+    def off(self, mode_id: str):
+        c, m = self._mode(mode_id)
+        if m is not None and c.mode == mode_id:
+            self._select(c)
+            self.win.mode_off(c)
 
     def save(self, mode_id: str):
         """지금 켜고 끈 상태 · DSP 값을 이 모드에."""
