@@ -83,6 +83,7 @@ def test_launch_setup():
     iss = (ROOT / "installer" / "DDALKKAK_EQ.iss").read_text("utf-8-sig")
     main = (ROOT / "main.py").read_text("utf-8")
     assert "{param:UPDATE|0}" in iss and "DDALKKAK_EQ_instance_lock" in iss and "DDALKKAK_EQ_instance_lock" in main
+    assert "--engine-updated" in iss and "--engine-updated" in main, "설치 파일이 엔진도 바꾸고 앱에 알림"
     assert upd.SETUP_NAME.match("DDALKKAK_EQ_setup_v2.0.0.exe") and not upd.SETUP_NAME.match("DDALKKAK_EQ_TEST_setup_v2.0.0.exe")
 
 

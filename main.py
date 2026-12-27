@@ -162,6 +162,8 @@ def main():
     if not (start_hidden and w.tray.available):
         w.show()
         QTimer.singleShot(600, w.maybe_guide)      # 처음 켰을 때만 안내
+    if "--engine-updated" in sys.argv:             # 앱을 업데이트하면서 설치 파일이 엔진도 바꿨음
+        QTimer.singleShot(1500, w.engine_updated)
     if splash is not None:
         splash.finish(w)
     code = app.exec()

@@ -18,13 +18,14 @@ import hashlib
 import json
 import re
 import shutil
+import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import ClassVar
 
-from . import engine_ctl, setup_backup, shortcut, stems, tube, vital
+from . import engine_ctl, paths, setup_backup, shortcut, stems, tube, vital
 
 CHAINS_JSON = "chains.json"
 CHAINS_FILE = "chains.txt"
@@ -1212,6 +1213,21 @@ def import_convolution(src: Path, info=None) -> str:
     return _rel(folder, dst)
 
 
+def convolution_note(path: Path, chans: list[str]) -> str:
+    """WAV 채널 수가 적용 채널 수와 다를 때 어떻게 걸리는지 (엔진 BuildConvolution 과 같은 차례). 같거나 1채널이면 ''."""
+    try:
+        import soundfile as sf
+        n = sf.info(str(path)).channels
+    except Exception:  # noqa: BLE001 — 없거나 못 읽는 파일 (엔진이 오류로 알려 줌)
+        return ""
+    if n == 1 or n == len(chans) or not chans:
+        return ""
+    if n > len(chans):
+        return (f"WAV 는 {n}채널인데 적용 채널은 {len(chans)}개({' '.join(chans)})라 앞의 {len(chans)}개만 쓰여요. "
+                "채널을 섞는 파일이면 같이 받은 txt 를 '프리셋 가져오기'로 넣으세요.")
+    return f"WAV 는 {n}채널이라 차례로 돌아가며 걸려요: " + " · ".join(f"{c} ← {i % n + 1}번" for i, c in enumerate(chans))
+
+
 # ---------- 단축키·트레이용 ----------
 def mode_chain(setup: Setup, device: str = "") -> Chain | None:
     """이 장치에서 쓰는 모드가 있는 곳: 이 장치에 모드가 있으면 그 장치, 없으면 '모든 장치' (둘 다 없으면 None)."""
@@ -1314,9 +1330,72 @@ def chain_response(setup: Setup, chain: Chain, f, folder: Path, live_text=None, 
     return ev.r
 
 
+# 자동 프리앰프가 엔진으로 재지 않는 것: 스템은 따로 더함(stems.boost_db) · 라우드니스는 볼륨 따라 달라짐 · VST 는 저장할 때마다 열기엔 느리고 소리에 따라 달라짐
+NOT_MEASURED = {STEMS_SKIP, GRAPH_SKIP["vst"], GRAPH_SKIP["loudness"]}
+_GAIN_LOCK = threading.Lock()
+_GAIN_CACHE: dict = {}                   # (엔진이 읽은 글 · 파일 · 장치 · 채널 수) → 잰 것
+
+
+def _file_stamps(text: str, folder: Path) -> tuple:
+    """글이 부르는 파일의 (경로, 수정 시각, 크기) — 내용이 바뀌면 다시 재게."""
+    out = []
+    for m in _FILE_RE.finditer(text):
+        try:
+            st = (folder / m.group(1).strip('"')).stat()
+            out.append((m.group(1), st.st_mtime_ns, st.st_size))
+        except OSError:
+            pass
+    return tuple(out)
+
+
+def _measured_extra(*a) -> dict:
+    try:
+        return _measure_extra(*a)
+    except OSError:                                        # 재려고 쓰는 파일이 막혀도 저장은 되게 (파이썬 것만으로)
+        return {}
+
+
+def _measure_extra(setup: Setup, c: Chain, folder: Path, live_text, profile_text, n: int) -> dict:
+    """파이썬이 못 그리는 것(컨볼루션 · 채널 섞기 · 크로스피드 · 리버브, 프리셋 안의 것도)이 더하는 크기 {채널: dB 곡선}.
+    있을 때만 엔진(DdkCheck)으로 재서 파이썬 곡선과의 차이를 냄. 없거나 못 재면 {}. 실제 설정은 안 건드림."""
+    from . import apo_response as ar
+    from .fr import GRID
+    r = chain_response(setup, c, GRID, folder, live_text, profile_text, master=False, names=ar.LAYOUTS[n])
+    if not set(r.skipped) - NOT_MEASURED or engine_ctl.check_exe() is None:
+        return {}
+    s = Setup.from_json(setup.to_json())
+    s.ai_ab, s.raw_ab, s.mr, s.limiter, s.dither = "", False, 0.0, False, 0
+    s.preamp_auto, s.preamp_db, s.preamp_dev = False, 0.0, {}
+    s.chains = [x for x in s.chains if not x.device or x.device.lower() == c.device.lower()]
+    for x in s.chains:
+        x.stems = {}
+        for b in leaves(x.blocks):
+            if b.kind in ("vst", "loudness", "level"):
+                b.enabled = False
+    view = Path(paths.user_dir()) / "preamp_view"
+    with _GAIN_LOCK:                                       # 저장 · 모드 카드가 같이 부를 수 있음
+        view.mkdir(parents=True, exist_ok=True)
+        live = (live_text() if live_text else "") or ""
+        (view / engine_ctl.PROFILE_FILE).write_text(live, "utf-8")
+        text = _view_text(s, folder, view, profile_text)
+        key = (text, live, _file_stamps(text, view), c.device.lower(), n)
+        if key not in _GAIN_CACHE:
+            gain = ar.engine_gain(text, view, GRID, c.device, n, timeout=15)
+            if gain is None:
+                return {}
+            while len(_GAIN_CACHE) >= 32:
+                _GAIN_CACHE.pop(next(iter(_GAIN_CACHE)))
+            _GAIN_CACHE[key] = gain
+        gain = _GAIN_CACHE[key]
+    soft = (lambda v: smooth(v, 9)) if any(b.kind == "reverb" for x in s.chains if x.enabled for b in leaves(x.blocks, True)) else (lambda v: v)
+    # 리버브의 잔물결은 1/6 옥타브로 (spatial.headroom_db 와 같게) · 소리가 안 나오는 채널은 파이썬 것 그대로
+    return {k: soft(v) - soft(r.db[k]) for k, v in gain.items() if k in r.db and float(v.max()) > -100}
+
+
 def auto_preamp_db(setup: Setup, folder: Path, live_text=None, profile_text=None, chain: Chain | None = None,
                    channels=(0,)) -> float:
-    """자동 프리앰프: 이 체인의 장치(없으면 '모든 장치')에서 결과(파이썬으로 그린 크기, 전체 프리앰프 빼고)가 0 dB 를 넘는 만큼 내림 (0 이하).
+    """자동 프리앰프: 이 체인의 장치(없으면 '모든 장치')에서 결과(전체 프리앰프 빼고)가 0 dB 를 넘는 만큼 내림 (0 이하).
+    필터는 파이썬으로 그린 크기, 컨볼루션 · 채널 섞기 등이 있으면 엔진으로 잰 만큼 더해서.
     channels: 그 장치의 채널 수 (0 = 모름 → 5.1 · 7.1 이라고 보고 C · LFE · 서라운드까지)."""
     import numpy as np
     from . import apo_response as ar
@@ -1328,10 +1407,10 @@ def auto_preamp_db(setup: Setup, folder: Path, live_text=None, profile_text=None
     wide = sum(vital.headroom_db(p) for p in vs) + sum(map(_burst_room_db, on)) + stems.boost_db(setup.stems_for(c))
     comp, peak = any(vital.live(p)["bass_comp"] for p in vs), 0.0
     for n in sorted({k for x in channels for k in ((x,) if x in ar.LAYOUTS else (6, 8))}):
-        mine = 0.0
+        mine, extra = 0.0, _measured_extra(setup, c, folder, live_text, profile_text, n)
         for _ in range(8 if comp else 1):     # 프리앰프를 내리면 저음 컴프레서가 덜 눌러서 다시 커짐 → 멈출 때까지
             r = chain_response(setup, c, GRID, folder, live_text, profile_text, master=False, level=-mine, names=ar.LAYOUTS[n])
-            top = max([0.0] + [float(np.max(db)) + wide for db in r.db.values()])
+            top = max([0.0] + [float(np.max(db + extra.get(k, 0.0))) + wide for k, db in r.db.items()])
             done, mine = top - mine < 0.1, max(mine, top)
             if done:
                 break
@@ -1471,7 +1550,7 @@ def move_many(chain: Chain, blocks: list[Block], group: Block | None, index: int
 
 # ---------- 가져온 프리셋 → 블록 (그룹 안에 줄마다) ----------
 _LINE = re.compile(r"^\s*([A-Za-z]+\d*)\s*(?:\s[^:]*)?:\s*(.*?)\s*$")
-_NUM = r"(-?[\d.]+)"
+_NUM = r"(-?(?:\d+\.?\d*|\.\d+))"             # 1.2.3 같은 것은 안 맞음 → 그 줄은 '직접 쓰기'로 (엔진이 읽는 대로)
 _F_GAIN = re.compile(rf"^(ON|OFF)\s+(PK|PEQ|Modal|LSC|HSC)\s+Fc\s+{_NUM}\s*Hz\s+Gain\s+{_NUM}\s*dB\s+Q\s+{_NUM}$", re.I)
 _F_Q = re.compile(rf"^(ON|OFF)\s+(LPQ|HPQ|BP|NO|AP)\s+Fc\s+{_NUM}\s*Hz\s+Q\s+{_NUM}$", re.I)
 _F_AP1 = re.compile(rf"^(ON|OFF)\s+AP\s+Fc\s+{_NUM}\s*Hz\s+Order\s+1$", re.I)

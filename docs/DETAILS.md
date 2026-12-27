@@ -56,7 +56,7 @@
 - GRAS·711 장비는 Harman IE 2019v2 / OE 2018 타겟 (각 장비 DF 도 들어 있음 — 개인화 크기 예측용)
 
 ## 받기 (사용자)
-- [Releases](https://github.com/tetomikubobim/DDALKKAK-EQ_Customization_AutoEQ_Tool/releases) 에서 `DDALKKAK_EQ_setup_v<버전>.exe` 를 받아 설치 (Windows 10/11 64비트). 사용자 폴더(`%LOCALAPPDATA%\Programs\DDALKKAK_EQ`)에 깔려서 관리자 승인이 필요 없음 — 엔진을 설치할 때만 한 번
+- [Releases](https://github.com/tetomikubobim/DDALKKAK-EQ_Customization_AutoEQ_Tool/releases) 에서 `DDALKKAK_EQ_setup_v<버전>.exe` 를 받아 설치 (Windows 10/11 64비트). 사용자 폴더(`%LOCALAPPDATA%\Programs\DDALKKAK_EQ`)에 깔려서 관리자 승인이 필요 없음 — 엔진을 설치하거나 엔진이 바뀐 버전으로 업데이트할 때만 한 번
 - SmartScreen 경고가 뜨면 '추가 정보' → '실행' (서명 안 된 개인 제작 프로그램)
 - **1.x 에서 오는 경우**: 설치한 뒤 압축을 풀어 둔 예전 폴더를 지우면 됨. 프로필 · 설정은 그대로 이어짐
 - 제거: Windows 설정 → 앱 (또는 제어판) 에서 '딸깍EQ' 제거. 엔진도 같이 제거되고 장치는 원래대로, 프로필 · 설정은 지울지 물어봄 (기본 남김)

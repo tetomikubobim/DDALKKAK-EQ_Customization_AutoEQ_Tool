@@ -497,6 +497,7 @@ void Engine::Build(const Program& program, double sampleRate, int maxFrames)
 	fs_ = sampleRate;
 	buf_.assign(names_.size(), std::vector<double>(static_cast<size_t>(maxFrames), 0.0));
 
+	LoadIrs(program.ops, sampleRate);
 	BiquadStage* lastBiquad = nullptr;   // 바로 앞 단계가 같은 채널의 바이쿼드면 이어 붙임
 	for (const Op& op : program.ops)
 	{
@@ -570,7 +571,7 @@ void Engine::Build(const Program& program, double sampleRate, int maxFrames)
 		}
 		case Op::Kind::Convolution:
 		case Op::Kind::MultiConvolution:
-			BuildConvolution(op, sampleRate, maxFrames);
+			BuildConvolution(op, maxFrames);
 			break;
 		case Op::Kind::Vst:
 			BuildVst(op, sampleRate, maxFrames);
@@ -762,39 +763,45 @@ void Engine::Build(const Program& program, double sampleRate, int maxFrames)
 	tailFrames_ = static_cast<int>((std::min)(tail, 10.0 * sampleRate));
 }
 
-const WavData* Engine::LoadIr(const Op& op, double sampleRate)
+void Engine::LoadIrs(const std::vector<Op>& ops, double sampleRate)
 {
-	auto it = wavs_.find(op.file);
-	if (it != wavs_.end())
-		return it->second.get();
-	auto w = std::make_unique<WavData>();
-	std::wstring err;
-	std::wstring where = op.source + L":" + std::to_wstring(op.line);
-	if (!ReadWav(op.file, *w, err))
+	auto isConv = [](const Op& op) { return op.kind == Op::Kind::Convolution || op.kind == Op::Kind::MultiConvolution; };
+	auto where = [](const Op& op) { return op.source + L":" + std::to_wstring(op.line) + L" " + op.command; };
+	bool minPhase = false;   // 하나라도 앞이 잘리면 모두 최소위상으로 — 좌우가 다른 파일이어도 늦는 시간이 같게
+	for (const Op& op : ops)
 	{
-		diags_.push_back({Diagnostic::Level::Error, op.source, op.line, op.command + L": " + err});
-		wavs_[op.file] = nullptr;
-		return nullptr;
+		if (!isConv(op) || wavs_.count(op.file))
+			continue;
+		auto w = std::make_unique<WavData>();
+		std::wstring err;
+		if (!ReadWav(op.file, *w, err))
+		{
+			diags_.push_back({Diagnostic::Level::Error, op.source, op.line, op.command + L": " + err});
+			wavs_[op.file] = nullptr;
+			continue;
+		}
+		int cut = TrimSilentTail(*w);
+		if (cut > 0)
+			notes_.push_back(where(op) + L": dropped " + std::to_wstring(cut) + L" silent samples at the end");
+		minPhase = minPhase || ResampleCutsStart(*w, sampleRate);
+		wavs_[op.file] = std::move(w);
 	}
-	int cut = TrimSilentTail(*w);
-	if (cut > 0)
-		notes_.push_back(where + L" " + op.command + L": dropped " + std::to_wstring(cut) + L" silent samples at the end");
-	if (w->sampleRate != sampleRate)
+	for (const Op& op : ops)
 	{
+		WavData* w = isConv(op) ? wavs_[op.file].get() : nullptr;
+		if (!w || w->sampleRate == sampleRate)
+			continue;
 		for (auto& c : w->data)
-			c = ResampleIr(c, w->sampleRate, sampleRate);
-		notes_.push_back(where + L" " + op.command + L": impulse response resampled from " + FormatNumber(w->sampleRate) +
+			c = ResampleIr(c, w->sampleRate, sampleRate, minPhase);
+		notes_.push_back(where(op) + L": impulse response resampled from " + FormatNumber(w->sampleRate) +
 			L" to " + FormatNumber(sampleRate) + L" Hz");
 		w->sampleRate = sampleRate;
 	}
-	const WavData* p = w.get();
-	wavs_[op.file] = std::move(w);
-	return p;
 }
 
-void Engine::BuildConvolution(const Op& op, double sampleRate, int maxFrames)
+void Engine::BuildConvolution(const Op& op, int maxFrames)
 {
-	const WavData* w = LoadIr(op, sampleRate);
+	const WavData* w = wavs_[op.file].get();   // LoadIrs 가 읽어 둠 (못 읽었으면 없음)
 	auto s = std::make_unique<ConvStage>();
 	std::wstring where = op.source + L":" + std::to_wstring(op.line);
 	if (op.kind == Op::Kind::Convolution)

@@ -62,8 +62,8 @@ public:
 
 private:
 	void RunStages(int frames);
-	const WavData* LoadIr(const Op& op, double sampleRate);
-	void BuildConvolution(const Op& op, double sampleRate, int maxFrames);
+	void LoadIrs(const std::vector<Op>& ops, double sampleRate);
+	void BuildConvolution(const Op& op, int maxFrames);
 	void BuildVst(const Op& op, double sampleRate, int maxFrames);
 
 	std::vector<std::unique_ptr<Stage>> stages_;

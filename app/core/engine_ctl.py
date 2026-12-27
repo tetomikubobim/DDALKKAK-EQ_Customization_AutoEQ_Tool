@@ -854,6 +854,7 @@ def preset_plugins(src: Path) -> list[str]:
 def import_preset(src: Path, info: EngineInfo | None = None, name: str | None = None) -> ImportResult:
     """EqualizerAPO 프리셋과 부르는 파일을 config\\imported\\<이름> 으로 복사. 경로는 상대 경로로 고쳐 씀."""
     src = Path(src).resolve()
+    src.read_bytes()                                # 못 읽는 파일이면 폴더를 만들기 전에 OSError
     base = config_path(info).parent / IMPORTED_DIR
     nm = _safe_name(name or src.stem)
     folder = base / nm
@@ -942,7 +943,11 @@ def import_preset(src: Path, info: EngineInfo | None = None, name: str | None = 
         res.copied.append(str(dest))
 
     done[src] = res.main
-    copy_text(src, res.main, 0)
+    try:
+        copy_text(src, res.main, 0)
+    except OSError:
+        shutil.rmtree(folder, ignore_errors=True)   # 복사하다 만 폴더는 안 남김
+        raise
     return res
 
 

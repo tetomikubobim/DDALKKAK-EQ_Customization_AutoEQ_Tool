@@ -25,6 +25,7 @@ _NUM = r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?"
 SIDES = ("L", "R")
 LAYOUTS = {1: ("C",), 2: SIDES, 4: ("L", "R", "RL", "RR"), 6: ("L", "R", "C", "LFE", "RL", "RR"),       # 장치 채널 수 → 채널 이름
            8: ("L", "R", "C", "LFE", "RL", "RR", "SL", "SR")}
+MASKS = {2: "0x3", 4: "0x33", 6: "0x3F", 8: "0x63F"}                                                       # 그 이름들의 Windows 채널 마스크
 _ALIAS = {"SL": "RL", "SR": "RR", "RL": "SL", "RR": "SR", "SUB": "LFE"}         # 장치에 없으면 대신 (엔진의 FindChannel 과 같음)
 SKIP_NAMES = {
     "Copy": "채널 섞기", "Convolution": "컨볼루션", "MultiConvolution": "컨볼루션", "VSTPlugin": "VST",
@@ -314,10 +315,9 @@ def ir_to_db(ir: np.ndarray, fs: int, f: np.ndarray, frac: float = 48.0) -> np.n
     return 10 * np.log10(p + 1e-24)
 
 
-def engine_response(config: Path, f: np.ndarray, guid: str, channels: int = 2, fs: int = FS,
-                    exe=None, timeout: float = 60.0, volume: float | None = None) -> tuple[dict | None, str]:
-    """DdkCheck 로 config.txt 를 실제 엔진에 돌려 응답. ({"L":…, "R":…, "LR":…, "RL":…} | None, 오류).
-    L/R = 같은 쪽 (왼→왼 · 오→오), LR = 왼쪽 입력이 오른쪽 출력으로, RL = 그 반대 (XTC · 크로스피드 같은 것)."""
+def engine_ir(config: Path, guid: str, channels: int = 2, fs: int = FS, exe=None, timeout: float = 60.0,
+              volume: float | None = None) -> tuple[tuple[int, np.ndarray] | None, str]:
+    """DdkCheck 로 config.txt 를 실제 엔진에 돌린 임펄스 응답. ((샘플레이트, ir[입력, 출력, n]) | None, 오류)."""
     import os
     import subprocess
     import tempfile
@@ -333,17 +333,13 @@ def engine_response(config: Path, f: np.ndarray, guid: str, channels: int = 2, f
     try:
         r = subprocess.run([str(exe), str(config), "--guid", guid or "{00000000-0000-0000-0000-000000000000}",
                             "--rate", str(fs), "--channels", str(max(2, channels)), "--ir", out, "--ir-len", "65536",
+                            *(["--mask", MASKS[channels]] if channels in MASKS else []),
                             *(["--volume", f"{volume:.2f}"] if volume is not None else [])],
                            capture_output=True, timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if not Path(out).stat().st_size:
             err = [ln.split("\t", 2)[-1] for ln in r.stdout.decode("utf-8", "replace").splitlines() if ln.startswith("error")]
             return None, (err[0] if err else f"엔진 검사가 끝나지 않았어요 (코드 {r.returncode})")
-        rate, ir = read_ir_file(out)
-        out_db = {s: ir_to_db(ir[i, i], rate, f) for i, s in enumerate(SIDES[:ir.shape[0]])}
-        if ir.shape[0] >= 2 and ir.shape[1] >= 2:
-            out_db["LR"] = ir_to_db(ir[0, 1], rate, f)
-            out_db["RL"] = ir_to_db(ir[1, 0], rate, f)
-        return out_db, ""
+        return read_ir_file(out), ""
     except subprocess.TimeoutExpired:
         return None, "엔진 검사가 너무 오래 걸려요"
     except (OSError, ValueError) as e:
@@ -353,3 +349,44 @@ def engine_response(config: Path, f: np.ndarray, guid: str, channels: int = 2, f
             os.unlink(out)
         except OSError:
             pass
+
+
+def engine_response(config: Path, f: np.ndarray, guid: str, channels: int = 2, fs: int = FS,
+                    exe=None, timeout: float = 60.0, volume: float | None = None) -> tuple[dict | None, str]:
+    """실제 엔진으로 잰 응답. ({"L":…, "R":…, "LR":…, "RL":…} | None, 오류).
+    L/R = 같은 쪽 (왼→왼 · 오→오), LR = 왼쪽 입력이 오른쪽 출력으로, RL = 그 반대 (XTC · 크로스피드 같은 것)."""
+    got, err = engine_ir(config, guid, channels, fs, exe, timeout, volume)
+    if got is None:
+        return None, err
+    rate, ir = got
+    out_db = {s: ir_to_db(ir[i, i], rate, f) for i, s in enumerate(SIDES[:ir.shape[0]])}
+    if ir.shape[0] >= 2 and ir.shape[1] >= 2:
+        out_db["LR"] = ir_to_db(ir[0, 1], rate, f)
+        out_db["RL"] = ir_to_db(ir[1, 0], rate, f)
+    return out_db, ""
+
+
+def engine_gain(text: str, folder: Path, f: np.ndarray, guid: str, channels: int = 2, fs: int = FS, exe=None,
+                timeout: float = 60.0) -> dict | None:
+    """실제 엔진으로 잰, 출력 채널마다 소리가 커질 수 있는 정도 {채널: dB} (못 재면 None). text 는 folder 에 써 놓고 잼.
+    좌우 입력은 한쪽만 · L=R(모노) · L=-R(역상) 중 가장 큰 것 — spatial.SpatialModel.gain_curve_db 와 같은 기준.
+    5.1 · 7.1 이면 나머지 채널로 들어온 소리도 두 개씩 재서 더함 (서로 다른 소리로 보고 파워로)."""
+    from concurrent.futures import ThreadPoolExecutor
+    names = LAYOUTS.get(channels, SIDES)
+    pairs = [names[i:i + 2] for i in range(0, len(names), 2)]
+
+    def one(k: int):
+        # DdkCheck 는 앞의 두 채널에만 임펄스를 넣음 → 다른 채널은 그 둘을 옮겨서
+        move = "" if k == 0 else "Device: all\nChannel: all\nCopy: {}=L {}=R L=0*L R=0*R\n".format(*pairs[k])
+        cfg = Path(folder) / f"gain{k}.txt"
+        cfg.write_text(move + text, "utf-8")
+        got, _err = engine_ir(cfg, guid, channels, fs, exe, timeout)
+        if got is None or got[1].shape[0] < 2:
+            return None
+        rate, (a, b) = got
+        return [np.maximum.reduce([ir_to_db(h, rate, f) for h in (a[i], b[i], a[i] + b[i], a[i] - b[i])]) for i in range(a.shape[0])]
+    with ThreadPoolExecutor(len(pairs)) as ex:
+        got = list(ex.map(one, range(len(pairs))))
+    if any(g is None for g in got):
+        return None
+    return {name: 10 * np.log10(sum(10 ** (g[i] / 10) for g in got)) for i, name in enumerate(names)}

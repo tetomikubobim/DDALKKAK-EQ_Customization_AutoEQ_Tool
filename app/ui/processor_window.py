@@ -145,6 +145,47 @@ def pencil_icon(color: str):
     return _PENCIL[color]
 
 
+_FOLDER: dict = {}
+
+
+def folder_icon(color: str) -> QIcon:
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QPainter, QPen, QPixmap, QPolygonF
+    if color not in _FOLDER:
+        pm = QPixmap(56, 56)
+        pm.fill(QColor(0, 0, 0, 0))
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor(color), 4.5)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.drawPolygon(QPolygonF([QPointF(*q) for q in ((6, 46), (6, 12), (22, 12), (28, 19), (50, 19), (50, 46))]))
+        p.drawLine(QPointF(6, 27), QPointF(50, 27))
+        p.end()
+        _FOLDER[color] = QIcon(pm)
+    return _FOLDER[color]
+
+
+def folder_button(tip: str) -> QToolButton:
+    """이름 바로 옆의 폴더 아이콘 (다른 파일로 바꾸기)."""
+    b = QToolButton()
+    b.setObjectName("cardTool")
+    b.setProperty("folder", True)
+    b.setIcon(folder_icon(theme.TEXT2))
+    b.setIconSize(QSize(18, 18))
+    b.setFixedSize(30, 28)
+    b.setToolTip(tip)
+    b.setAccessibleName(tip)
+    b.setCursor(Qt.CursorShape.PointingHandCursor)
+    return b
+
+
+def name_label(text: str = "") -> ElideLabel:
+    lb = ElideLabel()
+    lb.set_full(text)
+    return lb
+
+
 def upmix_layout(plugin_ch, device_ch: int) -> int:
     """업믹서 VST 의 배치 (engine_ctl.LAYOUTS 번호). 장치에 그만큼 채널이 있을 때만 '스테레오 → 5.1/7.1…'로 잡고,
     아니면 0 (자동 — EqualizerAPO 처럼 장치 채널에 맞춤). 2채널 장치에 5.1 로 잡으면 센터 · LFE 소리가 버려짐."""
@@ -631,6 +672,9 @@ class ProcessorWindow(QMainWindow):
         try:
             self._relabel()
             self._show_power()
+            for b in self.findChildren(QToolButton):
+                if b.property("folder"):
+                    b.setIcon(folder_icon(theme.TEXT2))
             if self._glass is not None:
                 self._apply_glass()
         except RuntimeError:                              # 창이 이미 닫힘
@@ -761,7 +805,7 @@ class ProcessorWindow(QMainWindow):
         # 프리셋 (예전 방식: 파일을 통째로 Include)
         lay = panel("preset")
         self.ed_preset = QComboBox()
-        self.ed_preset_import = QPushButton("다른 파일…")
+        self.ed_preset_import = folder_button("다른 프리셋 파일 불러오기")
         lay.addLayout(button_row(muted_label("프리셋"), self.ed_preset, self.ed_preset_import))
         self.ed_preset_expand = QPushButton("블록으로 펼치기")
         role(self.ed_preset_expand, "soft")
@@ -776,14 +820,16 @@ class ProcessorWindow(QMainWindow):
         self.ed_preset_expand.clicked.connect(self.expand_preset_block)
         # VST
         lay = panel("vst")
-        self.ed_vst_name = plain(QLabel(""))
-        self.ed_vst_name.setWordWrap(True)
-        lay.addWidget(self.ed_vst_name)
+        self.ed_vst_name = name_label()
+        self.ed_vst_swap = folder_button("다른 플러그인으로 바꾸기")
+        lay.addLayout(button_row(self.ed_vst_name, self.ed_vst_swap, None))
+        self.ed_vst_path = plain(QLabel(""))
+        self.ed_vst_path.setWordWrap(True)
+        role(self.ed_vst_path, "hint")
+        lay.addWidget(self.ed_vst_path)
         self.ed_vst_edit = QPushButton("편집 창")
         role(self.ed_vst_edit, "primary")
-        self.ed_vst_swap = QPushButton("다른 플러그인으로 바꾸기 ▾")
-        role(self.ed_vst_swap, "ghost")
-        lay.addLayout(button_row(self.ed_vst_edit, self.ed_vst_swap, None))
+        lay.addLayout(button_row(self.ed_vst_edit, None))
         self.chk_vst_live = QCheckBox("바꾸면 바로 적용")
         self.chk_vst_live.setToolTip("켜면 편집 창에서 바꾸는 대로 엔진에 바로 걸어요. 플러그인이 불안정하면 꺼 두세요 — "
                                      "그러면 편집 창을 닫을 때 한 번만 저장하고 적용해요.")
@@ -793,14 +839,15 @@ class ProcessorWindow(QMainWindow):
         self.ed_vst_msg = status_label(theme.ORANGE, bold=False)
         lay.addWidget(self.ed_vst_msg)
         self.ed_vst_edit.clicked.connect(lambda: self.edit_plugin())
-        self.ed_vst_swap.clicked.connect(self.show_swap_menu)
+        self.ed_vst_swap.clicked.connect(lambda: self.show_swap_menu())
         self.chk_vst_live.toggled.connect(lambda on: ui_prefs.put("vst_live", bool(on)))
         # 컨볼루션
         lay = panel("convolution")
-        self.ed_conv_lb = plain(QLabel(""))
-        self.ed_conv_lb.setWordWrap(True)
-        self.ed_conv_pick = QPushButton("WAV 고르기…")
-        lay.addLayout(button_row(self.ed_conv_lb, None, self.ed_conv_pick))
+        self.ed_conv_lb = name_label()
+        self.ed_conv_pick = folder_button("다른 WAV 파일 고르기")
+        lay.addLayout(button_row(self.ed_conv_lb, self.ed_conv_pick, None))
+        self.ed_conv_note = status_label(theme.ORANGE, bold=False)
+        lay.addWidget(self.ed_conv_note)
         lay.addWidget(hint("WAV 의 채널이 적용 채널에 차례로 걸려요. 여러 채널을 섞는 파일(BRIR)은 '프리셋 가져오기'로 넣으세요."))
         self.ed_conv_pick.clicked.connect(lambda: self.pick_convolution())
         # 방 보정
@@ -815,7 +862,9 @@ class ProcessorWindow(QMainWindow):
         lay = panel("group")
         self.ed_group_name = QLineEdit()
         self.ed_group_name.setMaxLength(40)
-        lay.addLayout(button_row(muted_label("이름"), self.ed_group_name))
+        self.ed_group_swap = folder_button("다른 프리셋 파일로 바꾸기 (자리 · 켜짐 · 적용 채널은 그대로)")
+        lay.addLayout(button_row(muted_label("이름"), self.ed_group_name, self.ed_group_swap))
+        self.ed_group_swap.clicked.connect(lambda: self.swap_preset())
         self.ed_group_src = plain(QLabel(""))
         self.ed_group_src.setWordWrap(True)
         role(self.ed_group_src, "hint")
@@ -1833,13 +1882,13 @@ class ProcessorWindow(QMainWindow):
             sub.addSeparator()
         sub.addAction("파일에서 찾기…", lambda: self.add_plugin_file(target))
 
-    def show_swap_menu(self):
-        b = self._block()
-        if b is None or b.kind != "vst":
+    def show_swap_menu(self, target: chains.Block | None = None, btn: QWidget | None = None):
+        b, btn = target or self._block(), btn or self.ed_vst_swap
+        if b is None or b.kind != "vst" or self._editor is not None:
             return
         m = QMenu(self)
         self._fill_plugin_menu(m, b)
-        m.exec(self.ed_vst_swap.mapToGlobal(self.ed_vst_swap.rect().bottomLeft()))
+        m.exec(btn.mapToGlobal(btn.rect().bottomLeft()))
 
     def _parent_group(self, b: chains.Block) -> chains.Block | None:
         c = self._chain()
@@ -1870,7 +1919,8 @@ class ProcessorWindow(QMainWindow):
         if group is not None:
             self._folded.discard(group.id)
         if group is None and cur is not None and cur.kind == "group" and cur.params.get("source") and block_kind != "group":
-            c.blocks.insert(c.blocks.index(cur) + 1, b)
+            lst, group = chains.find_parent(c, cur)   # 프리셋이 직접 만든 그룹 안에 있을 수도
+            lst.insert(next(i for i, x in enumerate(lst) if x is cur) + 1, b)
         elif group is None:
             c.blocks.append(b)                        # 그룹은 늘 맨 위 단계에 만듦
             if block_kind == "profile":
@@ -2148,6 +2198,7 @@ class ProcessorWindow(QMainWindow):
             self.ed_group_src.setText(f"가져온 프리셋 '{src}' — 안의 내용을 여기서 바로 고쳐요 (가져온 그대로면 원본과 같은 소리)."
                                       if src else "그룹을 끄면 안의 블록이 한꺼번에 꺼져요. 목록에서 블록을 그룹 줄 가운데로 끌어 놓으면 "
                                                   "안에 들어가요. 줄 앞의 ▾ 로 목록에서 접어요.")
+            self.ed_group_swap.setVisible(bool(src))
             self.ed_group_view.setVisible(bool(src))
             self.ed_group_reset.setVisible(bool(src))
             self._fill_group_view(b)
@@ -2182,14 +2233,18 @@ class ProcessorWindow(QMainWindow):
                 "그룹 안이라 파일을 통째로 걸어요. '블록으로 펼치기'를 누르면 그 자리에 블록으로 풀려요." if in_group else
                 "장치 · 조건(If)에 따라 채널을 바꾸는 줄이 있어서 파일을 통째로 걸어요 (그대로 엔진이 읽어요).")
         elif k == "vst":
-            self.ed_vst_name.setText(f"{p.get('name', '')}   ({p.get('kind', '')})\n{p.get('path', '')}" if p.get("path") else
-                                     "아직 플러그인을 안 골랐어요.")
+            self.ed_vst_name.set_full(f"{p.get('name', '')}   ({p.get('kind', '')})" if p.get("path") else "아직 플러그인을 안 골랐어요.")
+            self.ed_vst_path.setText(p.get("path") or "")
+            self.ed_vst_path.setVisible(bool(p.get("path")))
+            self.ed_vst_swap.setEnabled(self._editor is None)
             self.ed_vst_edit.setEnabled(self._editor is None and engine_ctl.vst_exe() is not None)
             if self._editor is None:
                 self.ed_vst_msg.setText("" if p.get("chunk") or not p.get("path") else
                                         "저장된 설정이 없어서 플러그인 기본값으로 돌아요 — '편집 창'에서 맞추고 닫으면 저장돼요.")
         elif k == "convolution":
-            self.ed_conv_lb.setText(p.get("file") or "파일을 고르세요")
+            self.ed_conv_lb.set_full(p.get("file") or "파일을 고르세요")
+            self.ed_conv_lb.setToolTip(p.get("source") or p.get("file") or "")
+            self._show_conv_note(self.ed_conv_note, b)
         elif k == "room":
             from ..core import speaker
             m = speaker.load_measurement(chains.folder_of(self.info)) if self.info.installed else None
@@ -2250,11 +2305,15 @@ class ProcessorWindow(QMainWindow):
             ed.load(x, chans)
             v.addWidget(ed)
         elif k == "convolution":
-            lb = plain(QLabel(x.params.get("file") or "파일을 고르세요"))
-            lb.setWordWrap(True)
-            pick = QPushButton("WAV 고르기…")
+            lb = name_label(x.params.get("file") or "파일을 고르세요")
+            lb.setToolTip(x.params.get("source") or x.params.get("file") or "")
+            pick = folder_button("다른 WAV 파일 고르기")
             pick.clicked.connect(lambda _c=False, x=x: self.pick_convolution(x))
-            v.addLayout(button_row(lb, None, pick))
+            v.addLayout(button_row(lb, pick, None))
+            note = status_label(theme.ORANGE, bold=False)
+            self._show_conv_note(note, x)
+            v.addWidget(note)
+            chip.on_change = lambda ch, x=x, note=note: (self._group_child_set(x, "ch", ch), self._show_conv_note(note, x))
         elif k == "text":
             t = QPlainTextEdit(str(x.params.get("text", "")))
             t.setStyleSheet("font-family: Consolas, monospace;")
@@ -2278,24 +2337,29 @@ class ProcessorWindow(QMainWindow):
             ed.load(x, self._volume_device())
             v.addWidget(ed)
         elif k == "vst":
-            lb = plain(QLabel(f"{x.params.get('name', '')}   ({x.params.get('kind', '')})"))
-            lb.setWordWrap(True)
+            lb = name_label(f"{x.params.get('name', '')}   ({x.params.get('kind', '')})")
+            swap = folder_button("다른 플러그인으로 바꾸기")
+            swap.setEnabled(self._editor is None)
+            swap.clicked.connect(lambda _c=False, x=x, btn=swap: self.show_swap_menu(x, btn))
             ed = QPushButton("편집 창")
             role(ed, "primary")
             ed.setEnabled(self._editor is None and engine_ctl.vst_exe() is not None)
             ed.clicked.connect(lambda _c=False, x=x: self.edit_plugin(x))
-            v.addLayout(button_row(lb, None, ed))
+            v.addLayout(button_row(lb, swap, None, ed))
             if not x.params.get("chunk"):
                 v.addWidget(hint("저장된 설정이 없어서 플러그인 기본값으로 돌아요 — '편집 창'에서 맞추고 닫으면 저장돼요."))
         else:
-            lb = plain(QLabel(x.label()))
-            lb.setWordWrap(True)
+            lb = name_label(x.label())
             role(lb, "hint")
+            swap = None
+            if x.kind == "group" and x.params.get("source"):
+                swap = folder_button("다른 프리셋 파일로 바꾸기")
+                swap.clicked.connect(lambda _c=False, x=x: self.swap_preset(x))
             go = QPushButton("밖으로 꺼내서 고치기" if g.params.get("source") else "열기")
             role(go, "ghost")
             go.setToolTip("목록에서 이 블록을 골라 자세히 봐요")
             go.clicked.connect(lambda _c=False, g=g, x=x: self._group_child_open(g, x))
-            v.addLayout(button_row(lb, None, go))
+            v.addLayout(button_row(lb, *([swap] if swap else []), None, go))
         return box
 
     def _group_child_set(self, x: chains.Block, key: str, value):
@@ -2410,6 +2474,22 @@ class ProcessorWindow(QMainWindow):
         b.params["ch"] = ch
         self._relabel()
         self._changed(f"적용 채널: {ch_label(ch)}")
+        if b.kind == "convolution":
+            self._show_conv_note(self.ed_conv_note, b)
+        elif b.kind == "group":                          # 안의 컨볼루션이 이 채널을 물려받음
+            self._fill_group_view(b)
+
+    def _show_conv_note(self, lb: QLabel, b: chains.Block):
+        """WAV 와 적용 채널 수가 다르면 어떻게 걸리는지. 적용 채널: 블록 → 그룹 → 바깥 그룹 → 장치의 모든 채널."""
+        g, ch = b, ""
+        while g is not None and not ch:
+            ch = " ".join(str(g.params.get("ch", "")).split())
+            ch, g = "" if ch.lower() == "all" else ch, self._parent_group(g)
+        chans = [c for c in self._dev_chans() if not ch or c in ch.split()]
+        f = b.params.get("file")
+        text = chains.convolution_note(chains.folder_of(self.info) / f, chans) if f and self.info.installed else ""
+        lb.setText(text)
+        lb.setVisible(bool(text))
 
     def _volume_device(self) -> str:
         """라우드니스 보정이 볼 장치: 이 체인의 장치 ('모든 장치'면 기본 출력)."""
@@ -2435,18 +2515,30 @@ class ProcessorWindow(QMainWindow):
         name = (b.params.get("profile") if b else "") or ""
         self.open_calibration(str(profile_path(name)) if name and profile_path(name).exists() else None)
 
+    PRESET_FILES = "EqualizerAPO 설정 (*.txt);;CamillaDSP 설정 (*.yml *.yaml);;모든 파일 (*)"
+
+    def _pick_files(self, what: str, title: str, pattern: str, many: bool = False, start: str = "") -> list[str]:
+        """파일 고르는 창. start(지금 쓰는 파일)가 있으면 거기서, 없으면 지난번에 이 종류를 고른 폴더에서 시작."""
+        last = dict(ui_prefs.get("pick_dirs") or {})
+        at = next((p for p in (start, last.get(what, "")) if p and os.path.exists(p)), "")
+        ask = QFileDialog.getOpenFileNames if many else QFileDialog.getOpenFileName
+        got, _ = ask(self, title, at, pattern)
+        files = list(got) if many else [got] if got else []
+        if files:
+            ui_prefs.put("pick_dirs", {**last, what: str(Path(files[0]).parent)})
+        return files
+
     def import_preset(self):
         if not self.info.installed:
             return
-        files, _ = QFileDialog.getOpenFileNames(self, "프리셋 가져오기", "",
-                                                "EqualizerAPO 설정 (*.txt);;CamillaDSP 설정 (*.yml *.yaml);;모든 파일 (*)")
+        files = self._pick_files("preset", "프리셋 가져오기", self.PRESET_FILES, many=True)
         if not files:
             return
         missing, warns, last = [], [], None
         for f in filter(self._plugins_ok, files):
             try:
                 r = engine_ctl.import_and_mark(Path(f), self.info)
-            except OSError as e:
+            except (OSError, ValueError) as e:
                 QMessageBox.warning(self, "가져오기", f"{Path(f).name}: {e}")
                 continue
             last = r.name
@@ -2477,17 +2569,16 @@ class ProcessorWindow(QMainWindow):
         return QMessageBox.question(self, "프리셋 가져오기", f"이 프리셋은 플러그인도 함께 가져와요:\n{', '.join(names[:6])}\n\n"
                                     "플러그인은 이 PC 에서 실행되는 프로그램이에요. 믿을 수 있는 곳에서 받았나요?") == QMessageBox.StandardButton.Yes
 
-    def _import_files(self, title: str) -> list:
+    def _import_files(self, title: str, many: bool = True) -> list:
         if not self.info.installed:
             QMessageBox.information(self, "프리셋 가져오기", "먼저 오른쪽 '장치 연결…'으로 듣는 장치를 연결해 주세요.")
             return []
-        files, _ = QFileDialog.getOpenFileNames(self, title, "",
-                                                "EqualizerAPO 설정 (*.txt);;CamillaDSP 설정 (*.yml *.yaml);;모든 파일 (*)")
+        files = self._pick_files("preset", title, self.PRESET_FILES, many)
         out = []
         for f in filter(self._plugins_ok, files):
             try:
                 out.append(engine_ctl.import_and_mark(Path(f), self.info))
-            except OSError as e:
+            except (OSError, ValueError) as e:
                 QMessageBox.warning(self, "가져오기", f"{Path(f).name}: {e}")
         return out
 
@@ -2498,7 +2589,10 @@ class ProcessorWindow(QMainWindow):
         if it is None:
             return None
         prefix = str(it.main.parent.relative_to(folder)) + "\\"
-        return chains.expand_preset(engine_ctl._decode(it.main.read_bytes()), prefix)
+        try:
+            return chains.expand_preset(engine_ctl._decode(it.main.read_bytes()), prefix)
+        except OSError:                                  # 가져온 폴더의 파일이 없어짐
+            return None
 
     def import_preset_blocks(self):
         """'+ 추가 → 프리셋 가져오기': 파일을 가져와서 그룹 안에 줄마다 블록으로 (못 펼치면 파일 통째로 거는 블록)."""
@@ -2526,6 +2620,30 @@ class ProcessorWindow(QMainWindow):
         if notes:
             self.apply_lb.setText(" · ".join(notes)[:300])
         self._changed(f"{len(results)}개 가져왔어요")
+
+    def swap_preset(self, target: chains.Block | None = None):
+        """이름 옆 폴더 아이콘: 가져온 프리셋을 다른 파일로 (자리 · 켜짐 · 적용 채널 · 직접 붙인 이름은 그대로)."""
+        b = target or self._block()
+        if b is None or b.kind != "group" or not b.params.get("source"):
+            return
+        r = next(iter(self._import_files("다른 프리셋으로 바꾸기", many=False)), None)
+        if r is None:
+            return
+        blocks, notes = self._expand(r.name), []
+        if blocks:
+            if b.params.get("name") == b.params["source"][:40]:
+                b.params["name"] = r.name[:40]
+            b.params["source"], b.children = r.name, blocks
+        else:                                           # 못 펼치는 파일 → 그 자리에서 통째로 거는 블록
+            keep = {k: b.params[k] for k in ("ch", "title") if b.params.get(k)}
+            b.kind, b.params, b.children = "preset", {**chains.Block.new("preset", name=r.name).params, **keep}, []
+            notes.append("장치 · 조건(If)에 따라 채널을 바꾸는 줄이 있어 파일 통째로 걸었어요")
+        notes += [f"찾지 못한 파일 {Path(m).name}" for m in r.missing[:3]] + r.warnings[:3]
+        self._fill_blocks()
+        self.ed_preset_msg.setText("\n".join(notes))
+        self._changed(f"'{r.name}' 프리셋으로 바꿨어요 — Ctrl+Z 로 되돌리기")
+        if notes:
+            self.apply_lb.setText(f"{r.name}: " + " · ".join(notes)[:300])
 
     def expand_preset_block(self):
         b = self._block()
@@ -2592,7 +2710,9 @@ class ProcessorWindow(QMainWindow):
         if not self.info.installed:
             QMessageBox.information(self, "컨볼루션", "먼저 오른쪽 '장치 연결…'으로 듣는 장치를 연결해 주세요.")
             return
-        f, _ = QFileDialog.getOpenFileName(self, "IR WAV 고르기", "", "WAV (*.wav);;모든 파일 (*)")
+        b = target if target is not None else self._block()
+        f = next(iter(self._pick_files("convolution", "IR WAV 고르기", "WAV (*.wav);;모든 파일 (*)",
+                                       start=b.params.get("source", "") if b is not None and b.kind == "convolution" else "")), "")
         if not f:
             return
         try:
@@ -2600,7 +2720,6 @@ class ProcessorWindow(QMainWindow):
         except OSError as e:
             QMessageBox.warning(self, "컨볼루션", str(e))
             return
-        b = target if target is not None else self._block()
         if b is not None and b.kind == "convolution":
             b.params["file"], b.params["source"] = rel, f
             self._show_detail()
@@ -2627,7 +2746,7 @@ class ProcessorWindow(QMainWindow):
 
     # ================= VST =================
     def add_plugin_file(self, target: chains.Block | None = None):
-        f, _ = QFileDialog.getOpenFileName(self, "VST 플러그인 고르기", "", "VST 플러그인 (*.vst3 *.dll);;모든 파일 (*)")
+        f = next(iter(self._pick_files("vst", "VST 플러그인 고르기", "VST 플러그인 (*.vst3 *.dll);;모든 파일 (*)")), "")
         if f:
             self.add_plugin(Path(f), target)
 
@@ -2720,6 +2839,7 @@ class ProcessorWindow(QMainWindow):
         self.ed_vst_msg.setText(f"{e.name} 편집 창이 열려 있어요 — " + ("바꾸면 잠시 뒤 바로 적용돼요" if self.chk_vst_live.isChecked()
                                                                    else "닫으면 저장하고 적용해요") + " (미터는 지금 나오는 소리로 움직여요).")
         self.ed_vst_edit.setEnabled(False)
+        self.ed_vst_swap.setEnabled(False)
         self._editor_timer.start()
 
     def _poll_editor(self):
@@ -2755,6 +2875,7 @@ class ProcessorWindow(QMainWindow):
     def editor_finished(self, b: chains.Block, text: str):
         r = engine_ctl.parse_vst_output(text)
         self.ed_vst_edit.setEnabled(True)
+        self.ed_vst_swap.setEnabled(True)
         if r["state"] is None:
             self.ed_vst_msg.setText("편집 창이 상태를 돌려주지 않았어요" + (": " + r["errors"][0] if r["errors"] else "."))
             return
@@ -3752,11 +3873,15 @@ class ProcessorWindow(QMainWindow):
         if ok:
             self._engine_old = None
             self._meter_reader.close()
-            self.apply(quiet=True)                      # 새 엔진이 읽는 눈금으로 설정을 다시 씀 (딸깍 인핸서)
-            wall = {"wallpaper32.exe", "wallpaper64.exe"} & (auto_mode.running() or set())      # 소리 서비스가 다시 시작되면 예전 연결을 붙들고 있음
-            toast(self, "엔진을 새 버전으로 바꿨어요" + ("\n월페이퍼가 음악에 반응하지 않으면 월페이퍼 엔진을 껐다 켜 주세요" if wall else ""), 7000 if wall else 2200)
+            self.engine_updated()
         self.updater.show_state()
         return ok
+
+    def engine_updated(self):
+        """엔진이 막 새것으로 바뀜 (위에서, 또는 앱을 업데이트할 때 설치 파일이 — main.py 의 --engine-updated)."""
+        self.apply(quiet=True)                      # 새 엔진이 읽는 눈금으로 설정을 다시 씀 (딸깍 인핸서)
+        wall = {"wallpaper32.exe", "wallpaper64.exe"} & (auto_mode.running() or set())      # 소리 서비스가 다시 시작되면 예전 연결을 붙들고 있음
+        toast(self, "엔진을 새 버전으로 바꿨어요" + ("\n월페이퍼가 음악에 반응하지 않으면 월페이퍼 엔진을 껐다 켜 주세요" if wall else ""), 7000 if wall else 2200)
 
     # ---------- 첫 실행 안내 ----------
     def maybe_guide(self) -> bool:

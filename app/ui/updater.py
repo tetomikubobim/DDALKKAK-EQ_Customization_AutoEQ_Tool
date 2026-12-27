@@ -100,7 +100,7 @@ class UpdateController:
             QTimer.singleShot(AUTO_DELAY_MS, lambda: self.check(manual=False))
 
     def engine_pending(self) -> bool:
-        """앱은 새 버전인데 설치된 엔진은 예전 것 (앱 업데이트 뒤 처음 켰을 때) — 엔진은 관리자 승인이 필요해서 따로 바꿈."""
+        """앱은 새 버전인데 설치된 엔진은 예전 것 — 보통은 설치 파일이 같이 바꾸고, 관리자 승인을 안 했을 때만 남음."""
         return bool(self.engine_check()) if self.engine_check is not None else False
 
     def show_state(self):
@@ -208,6 +208,7 @@ class UpdateController:
     def _ask_restart(self):
         v = f"v{self.release.version}" if self.release else "새 버전"
         r = QMessageBox.question(self.w, "업데이트", f"{v} 을 다 받았어요. 지금 프로그램을 다시 시작해서 바꿀까요?\n"
+                                 "엔진도 바뀐 버전이면 같이 바꿔요 (관리자 확인 창이 한 번 뜨고 소리가 1~2초 끊겨요).\n"
                                  "(저장 안 한 프로필이 있으면 먼저 물어봐요. '아니요'면 나중에 버튼으로 할 수 있어요)")
         if r == QMessageBox.StandardButton.Yes:
             self.pending_apply = True

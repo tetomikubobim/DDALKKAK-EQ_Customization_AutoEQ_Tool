@@ -278,6 +278,36 @@ def test_flow():
     g.children.pop()
     w.reset_group_source()
     assert len(g.children) == 3 and g.children[0].enabled
+    # 이름 옆 폴더 아이콘: 다른 프리셋 파일로 바꾸기 (자리 · 켜짐 · 채널 그대로) · 되돌리기 · 못 펼치는 파일이면 통째로
+    (src / "other.txt").write_text("Preamp: -5 dB\n", "utf-8")
+    (src / "cond.txt").write_text("Device: Speakers\nPreamp: -2 dB\n", "utf-8")
+    assert w.ed_group_swap.isVisibleTo(w)
+    gid, row = g.id, w._row_of(g)
+    g.enabled = False
+    g.params["ch"] = "L"
+    w._changed()
+    NEXT_OPEN[:] = []
+    w.ed_group_swap.click()
+    assert g.params["source"] == "spk" and len(g.children) == 3, "취소하면 그대로"
+    NEXT_OPEN[:] = [str(src / "other.txt")]
+    w.ed_group_swap.click()
+    g = w._block()
+    assert (g.id, g.enabled, g.params["ch"], g.params["name"], g.params["source"]) == (gid, False, "L", "other", "other")
+    assert [x.kind for x in g.children] == ["basic"] and w._row_of(g) == row and w.block_list.count() == nrows + 1
+    assert ui_prefs.get("pick_dirs")["preset"] == str(src), "다음에는 이 폴더에서 시작"
+    w.undo()
+    g = w._block()
+    assert g.params["source"] == "spk" and len(g.children) == 3
+    NEXT_OPEN[:] = [str(src / "cond.txt")]
+    w.ed_group_swap.click()
+    assert w._block().kind == "preset" and w._block().id == gid and w._block().params["name"] == "cond" and w._block().params["ch"] == "L"
+    w.undo()
+    g = w._block()
+    # 프리셋 안 컨볼루션도 이름 옆 폴더 아이콘으로 바꿈
+    (src / "ir2.wav").write_bytes(b"RIFF2")
+    NEXT_OPEN[:] = [str(src / "ir2.wav")]
+    next(x for x in w.grp_w.findChildren(pw.QToolButton) if "WAV" in x.toolTip()).click()
+    assert g.children[2].params["file"] == "convolution\\ir2.wav" and g.children[2].params["source"] == str(src / "ir2.wav")
     w.remove_block()
     # 예전 방식 프리셋 블록 (파일 통째로): 가져오면 알아서 한 블록 프리셋으로 · 못 펼치는 파일은 그대로 통째로
     w.add_block("preset")
@@ -1382,6 +1412,66 @@ def test_row_remove():
     w.tray.shutdown()
 
 
+def test_add_below_nested_preset():
+    """그룹 안에 든 가져온 프리셋을 고른 채 블록 추가 → 오류 없이 그 프리셋 바로 아래 (같은 그룹 안)에."""
+    w = pw.ProcessorWindow()
+    _sync(w)
+    w.setup = chains.Setup()
+    N = chains.Block.new
+    pre, inner, outer, last = N("group", name="cut", source="cut"), N("group", name="안"), N("group", name="밖"), N("text", text="# z")
+    pre.children = [N("peq")]
+    inner.children = [pre]
+    outer.children = [inner, last]
+    w.setup.main_chain().blocks[:] = [outer]
+    w._fill_chains(select=0)
+    for kind in ("convolution", "peq", "basic", "geq", "text", "vst"):
+        w.block_list.setCurrentRow(w._row_of(pre))
+        assert w._block() is pre
+        b = w.add_block(kind)
+        assert inner.children[:2] == [pre, b] and w._block() is b and len(pre.children) == 1, kind
+    w.block_list.setCurrentRow(w._row_of(pre))
+    top = w.setup.main_chain().blocks
+    assert w.add_block("group") is top[-1], "그룹은 늘 맨 위 단계"
+    w.load_measurement = lambda *a: None                 # 측정 고르는 창은 안 띄움
+    w.block_list.setCurrentRow(w._row_of(pre))
+    assert w.add_block("profile") is top[1], "Auto EQ 는 늘 그룹 밖, 그 그룹 바로 아래"
+    w.tray.shutdown()
+
+
+def test_convolution_channel_note():
+    """컨볼루션 칸: WAV 와 적용 채널 수가 다르면 알려 줌 (블록 · 그룹 안 · 그룹의 채널을 물려받을 때, 5.1 장치)."""
+    import numpy as np
+    from app.core.roomcorr import write_wav
+    w = pw.ProcessorWindow()
+    _sync(w)
+    cfg = TMP / "convui" / "config" / "config.txt"
+    cfg.parent.mkdir(parents=True)
+    w.info = engine_ctl.EngineInfo(True, "C:\\x", str(cfg), 1)
+    write_wav(cfg.parent / "four.wav", np.full((4, 3), 0.1), 48000)
+    write_wav(cfg.parent / "two.wav", np.full((2, 3), 0.1), 48000)
+    N = chains.Block.new
+    a, x, g = N("convolution", file="four.wav"), N("convolution", file="two.wav"), N("group", name="g")
+    g.children = [x]
+    w.setup = chains.Setup(chains=[chains.Chain(blocks=[a, g])])
+    w._dev_channels = {}
+    w._fill_chains(select=0)
+    w.block_list.setCurrentRow(w._row_of(a))
+    assert "앞의 2개만" in w.ed_conv_note.text() and w.ed_conv_note.isVisibleTo(w)
+    w._dev_channels = {"d": 6}
+    w._show_detail()
+    assert "RL ← 1번" in w.ed_conv_note.text(), w.ed_conv_note.text()
+    w._set_channels("L R RL RR")
+    assert not w.ed_conv_note.isVisibleTo(w)
+    w.block_list.setCurrentRow(w._row_of(g))
+    notes = lambda: [t for t in (lb.text() for lb in w.grp_w.findChildren(pw.QLabel) if not lb.isHidden()) if "← " in t or "앞의" in t]      # noqa: E731
+    assert len(notes()) == 1 and "C ← 1번" in notes()[0]
+    w._set_channels("RL RR")
+    assert not notes(), "그룹의 적용 채널을 물려받음"
+    w._set_channels("R")
+    assert "앞의 1개만" in notes()[0]
+    w.tray.shutdown()
+
+
 def test_loudness_block_and_dither():
     """라우드니스 보정: 지금 볼륨을 기준으로 넣음 · '지금 볼륨으로' · 설정 창의 디더."""
     import numpy as np
@@ -1547,6 +1637,14 @@ def test_engine_update_via_update_button():
         w.updater.show_state()
         assert w.btn_update.text() != "⬆ 엔진 업데이트"
         assert not hasattr(sdlg.EnginePanel(w), "btn_update"), "설정 창엔 따로 버튼 없음"
+        # 설치 파일이 엔진까지 바꾸고 켰을 때: 묻지 않고 설정만 새 눈금으로 다시 씀
+        n, seen, real = len(FAKE.calls), [], w.apply
+        w.apply = lambda quiet=False: seen.append(quiet)
+        LOG.clear()
+        w._offer_engine_update()
+        w.engine_updated()
+        w.apply = real
+        assert seen == [True] and len(FAKE.calls) == n and not any(k == "q" for k, _a in LOG), (seen, LOG)
     finally:
         ENGINE_OLD[0] = False
         w.tray.shutdown()
@@ -1585,6 +1683,7 @@ def test_dark_theme():
     assert theme.DARK_MODE and ui_prefs.get("theme") == "dark" and theme.PLOT_BG == theme.DARK["PLOT_BG"]
     assert app.palette().window().color().name().upper() == theme.DARK["BG"].upper()
     assert theme.DARK["GREEN"] in lb.styleSheet(), "색 글자도 바뀜"
+    assert w.ed_conv_pick.icon().cacheKey() == pw.folder_icon(theme.DARK["TEXT2"]).cacheKey(), "폴더 아이콘도 바뀜"
     assert w.plot.backgroundBrush().color().name().upper() == theme.DARK["PLOT_BG"].upper()
     sp.set_theme("light")
     assert not theme.DARK_MODE and theme.LIGHT["GREEN"] in lb.styleSheet()

@@ -1,8 +1,9 @@
 ﻿; 딸깍EQ 설치 파일 (Inno Setup 6). build.bat 이 부름:  ISCC /DAppVer=2.0.0 installer\DDALKKAK_EQ.iss
 ; - 사용자 폴더(%LOCALAPPDATA%\Programs)에 깔아서 관리자 승인이 필요 없고, 앱이 스스로 업데이트할 수 있음
-; - 엔진은 여기서 안 깜 (앱의 시작 안내에서). 제거할 때는 엔진도 같이 (관리자 승인 한 번)
-; - 앱의 업데이트: setup.exe /SILENT /UPDATE=1 /DIR="지금 폴더"  → 앱이 끝나길 기다렸다 깔고 다시 켬
-; - 시험용: /DTest=1 (다른 이름 · 다른 등록 · 엔진과 사용자 설정을 안 건드림)
+; - 엔진을 처음 까는 것은 앱의 시작 안내에서. 이미 깔려 있고 내용이 다르면 여기서 같이 바꿈 (관리자 승인 한 번, 같으면 안 물음.
+;   '아니요'를 누르면 앱이 켜진 뒤 다시 안내). 제거할 때는 엔진도 같이 (관리자 승인 한 번)
+; - 앱의 업데이트: setup.exe /SILENT /UPDATE=1 /DIR="지금 폴더"  → 앱이 끝나길 기다렸다 깔고 다시 켬 (엔진을 바꿨으면 --engine-updated)
+; - 시험용: /DTest=1 (다른 이름 · 다른 등록 · 엔진과 사용자 설정을 안 건드림. 엔진 자리는 HKCU\Software\DDALKKAK_EQ_TEST, 승인 창 없이)
 #ifndef AppVer
   #error AppVer 가 없어요 (build.bat 으로 빌드하세요)
 #endif
@@ -60,6 +61,8 @@ ko.Running=딸깍EQ 가 켜져 있어요.%n%n트레이(시계 옆) 아이콘을 
 en.Running=DDALKKAK EQ is running.%n%nRight-click its tray icon (next to the clock), choose Quit, then press Retry.
 ko.OldFolder=예전 버전(1.x)을 쓰고 있었다면, 압축을 풀어 둔 예전 폴더는 지워도 돼요. 프로필과 설정은 그대로 이어져요.
 en.OldFolder=If you used version 1.x, you can delete its unzipped folder. Your profiles and settings carry over.
+ko.EngineUpdate=엔진을 새 버전으로 바꾸는 중… (관리자 확인 창이 뜨면 '예'를 눌러 주세요. 소리가 1~2초 끊겨요)
+en.EngineUpdate=Updating the audio engine… (choose Yes if Windows asks for approval. Sound stops for 1-2 seconds)
 ko.EngineLeft=엔진을 제거하지 못했어요 (관리자 승인이 필요해요).%n%n지금 제거하지 않으면 연결한 장치에 엔진이 남아요. 다시 해 볼까요?
 en.EngineLeft=The audio engine was not removed (administrator approval is needed).%n%nIf you skip this, the engine stays on your audio devices. Try again?
 ko.DeleteData=프로필 · 설정도 지울까요?%n%n내 귀에 맞춘 프로필, EQ 블록, 설정 백업, 받아 둔 스템 분리 모델이 모두 지워지고 되살릴 수 없어요.%n다시 깔 수도 있으면 '아니요'를 누르세요.
@@ -81,8 +84,8 @@ Name: "{autoprograms}\{#Title}"; Filename: "{app}\DDALKKAK_EQ.exe"; WorkingDir: 
 Name: "{autodesktop}\{#Title}"; Filename: "{app}\DDALKKAK_EQ.exe"; WorkingDir: "{app}"; AppUserModelID: "DDALKKAK.EQ"; Tasks: desktop
 
 [Run]
-Filename: "{app}\DDALKKAK_EQ.exe"; Description: "{cm:Run}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\DDALKKAK_EQ.exe"; WorkingDir: "{app}"; Flags: nowait; Check: IsUpdate
+Filename: "{app}\DDALKKAK_EQ.exe"; Parameters: "{code:AppArgs}"; Description: "{cm:Run}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
+; 업데이트일 때는 엔진까지 바꾼 뒤 아래 CurStepChanged 에서 켬 ([Run] 은 그보다 먼저 돎)
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\_internal"
@@ -97,6 +100,9 @@ const
   AppMutexName = 'DDALKKAK_EQ_instance_lock';
 #endif
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+
+var
+  EngineUpdated: Boolean;
 
 function IsUpdate: Boolean;
 begin
@@ -148,13 +154,63 @@ begin
   Log('RefreshIcon: ' + Path);
 end;
 
-procedure CurStepChanged(Step: TSetupStep);
+{ 등록된 엔진 파일이 이번에 깐 것과 다른지 (안 깔려 있거나 못 읽으면 False — 앱의 engine_outdated 와 같은 뜻) }
+function EngineDiffers(Value, Name: String): Boolean;
+var
+  Cur: String;
+begin
+  Result := False;
+#ifdef Test
+  if not RegQueryStringValue(HKCU, 'Software\DDALKKAK_EQ_TEST', Value, Cur) then
+#else
+  if not RegQueryStringValue(HKLM64, 'SOFTWARE\DDALKKAK_EQ', Value, Cur) then
+#endif
+    Exit;
+  try
+    if FileExists(Cur) then
+      Result := GetSHA256OfFile(Cur) <> GetSHA256OfFile(ExpandConstant('{app}\engine\') + Name);
+  except
+    Log('EngineDiffers: ' + GetExceptionMessage);
+  end;
+end;
+
+{ 엔진도 같이 새것으로. 장치 연결은 그대로. 못 바꾸면 (승인 안 함 등) 그냥 지나감 — 앱이 켜질 때 다시 물어봄 }
+procedure UpdateEngine;
+var
+  Dir, Args, Verb: String;
+  Code: Integer;
+begin
+  if WizardSilent and (not IsUpdate) then
+    Exit;                                              { 사람이 안 보는 설치에서는 승인 창을 안 띄움 }
+  if not (EngineDiffers('EngineDll', 'DdalkkakEngine.dll') or EngineDiffers('AsioDll', 'DdkAsio.dll')) then
+    Exit;
+  WizardForm.StatusLabel.Caption := CustomMessage('EngineUpdate');
+  WizardForm.FilenameLabel.Caption := '';
+  Dir := ExpandConstant('{app}\engine');
+  Args := 'install "' + Dir + '\DdalkkakEngine.dll" ; restart-audio';
+#ifdef Test
+  Verb := 'open';
+#else
+  Verb := 'runas';
+#endif
+  ShellExec(Verb, Dir + '\DdkSetup.exe', Args, Dir, SW_HIDE, ewWaitUntilTerminated, Code);
+  EngineUpdated := not EngineDiffers('EngineDll', 'DdalkkakEngine.dll');
+  Log('UpdateEngine: ' + IntToStr(Code));
+end;
+
+function AppArgs(Param: String): String;
+begin
+  if EngineUpdated then
+    Result := '--engine-updated'
+  else
+    Result := '';
+end;
+
+procedure RefreshIcons;
 var
   Dir: String;
   F: TFindRec;
 begin
-  if Step <> ssPostInstall then
-    Exit;
   try
     RefreshIcon(ExpandConstant('{app}\DDALKKAK_EQ.exe'));
     Dir := ExpandConstant('{userappdata}\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\');
@@ -169,6 +225,18 @@ begin
   except
     Log('RefreshIcon: ' + GetExceptionMessage);        { 그림만의 일이라 설치는 그대로 끝냄 }
   end;
+end;
+
+procedure CurStepChanged(Step: TSetupStep);
+var
+  Code: Integer;
+begin
+  if Step <> ssPostInstall then
+    Exit;
+  RefreshIcons;
+  UpdateEngine;
+  if IsUpdate and not Exec(ExpandConstant('{app}\DDALKKAK_EQ.exe'), AppArgs(''), ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, Code) then
+    MsgBox(SysErrorMessage(Code), mbError, MB_OK);
 end;
 
 { ---- 제거 ---- }

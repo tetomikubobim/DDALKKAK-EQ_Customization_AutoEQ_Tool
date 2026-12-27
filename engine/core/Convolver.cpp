@@ -387,37 +387,135 @@ static double BesselI0(double x)
 	return s;
 }
 
-std::vector<double> ResampleIr(const std::vector<double>& x, double from, double to)
+// ln|H| (S, 칸 M/2+1 개) → 같은 크기의 최소위상 임펄스 응답 (M 샘플)
+static std::vector<double> MinPhase(RealFft& fft, std::vector<std::complex<double>>& S)
+{
+	const int M = fft.Size();
+	std::vector<double> c(M);
+	fft.Inverse(S.data(), c.data());   // 실수 켑스트럼
+	for (int n = 1; n < M / 2; n++)    // 인과 쪽으로 접기
+		c[n] *= 2;
+	for (int n = M / 2 + 1; n < M; n++)
+		c[n] = 0;
+	fft.Forward(c.data(), S.data());
+	for (auto& s : S)
+		s = std::exp(s);
+	fft.Inverse(S.data(), c.data());
+	return c;
+}
+
+namespace
+{
+// 샘플레이트 변환용 저역 통과 (카이저 창 sinc). 시간 · 차단은 입력 샘플 기준
+struct ResampleKernel
+{
+	static constexpr double kBeta = 9.0;
+	double fc, W, i0b = BesselI0(kBeta);
+	int grid;                         // 최소위상 표: 입력 샘플 하나를 이만큼 나눔 (낮은 쪽 레이트의 한 샘플을 64 로)
+	std::vector<double> table;         // 최소위상일 때만: d = 0 … 2W
+
+	explicit ResampleKernel(double r)
+		: fc(0.5 * (std::min)(1.0, r) * 0.96), W(48.0 / (std::min)(1.0, r)),
+		  grid((std::max)(8, static_cast<int>(std::ceil(64 * (std::min)(1.0, r))))) {}
+
+	double Linear(double d) const      // d = -W … W
+	{
+		double u = d / W;
+		if (u <= -1 || u >= 1)
+			return 0;
+		double a = 2 * fc * d;
+		double sinc = a == 0 ? 1.0 : std::sin(kPi * a) / (kPi * a);
+		return 2 * fc * sinc * BesselI0(kBeta * std::sqrt(1 - u * u)) / i0b;
+	}
+
+	void MakeMinPhase()
+	{
+		const int half = static_cast<int>(std::ceil(W * grid)), len = 2 * half;
+		const int M = NextPow2(len) * 4;
+		RealFft fft(M);
+		std::vector<double> p(M, 0.0);
+		for (int i = 0; i < len; i++)
+			p[i] = Linear(static_cast<double>(i - half) / grid) / grid;
+		std::vector<std::complex<double>> S(M / 2 + 1);
+		fft.Forward(p.data(), S.data());
+		for (auto& s : S)
+			s = {std::log((std::max)(std::abs(s), 1e-5)), 0.0};   // -100 dB 아래는 평평하게 (깊을수록 더 늦어짐)
+		table = MinPhase(fft, S);
+		table.resize(len + 1);
+		const int fade = len / 8;
+		for (int i = 0; i <= fade; i++)
+			table[len - fade + i] *= 0.5 * (1 + std::cos(kPi * i / fade));
+		for (double& v : table)
+			v *= grid;
+	}
+
+	double Causal(double d) const      // d = 0 … 2W
+	{
+		double at = d * grid;
+		size_t i = static_cast<size_t>(at);
+		return i + 1 < table.size() ? table[i] + (at - i) * (table[i + 1] - table[i]) : 0.0;
+	}
+};
+}  // namespace
+
+std::vector<double> ResampleIr(const std::vector<double>& x, double from, double to, bool minPhase)
 {
 	if (x.empty() || from <= 0 || to <= 0 || from == to)
 		return x;
 	const double r = to / from;
-	const double fc = 0.5 * (std::min)(1.0, r) * 0.96;     // 차단 (입력 샘플 기준 cycles/sample)
-	const double W = 48.0 / (std::min)(1.0, r);              // 반폭 (입력 샘플)
-	const double beta = 9.0, i0b = BesselI0(beta);
-	size_t outLen = static_cast<size_t>(std::ceil((x.size() + W) * r));   // 끝 sinc 꼬리까지
+	ResampleKernel kernel(r);
+	if (minPhase)
+		kernel.MakeMinPhase();
+	const double before = minPhase ? 2 * kernel.W : kernel.W, after = minPhase ? 0 : kernel.W;   // 출력 한 점이 보는 입력: t-before … t+after
+	size_t outLen = static_cast<size_t>(std::ceil((x.size() + before) * r));   // 끝 꼬리까지
 	std::vector<double> y(outLen);
 	const long long n = static_cast<long long>(x.size());
 	for (size_t m = 0; m < outLen; m++)
 	{
 		double t = m / r;
-		long long k0 = static_cast<long long>(std::ceil(t - W)), k1 = static_cast<long long>(std::floor(t + W));
-		k0 = (std::max)(k0, 0LL);
-		k1 = (std::min)(k1, n - 1);
+		long long k0 = (std::max)(static_cast<long long>(std::ceil(t - before)), 0LL);
+		long long k1 = (std::min)(static_cast<long long>(std::floor(t + after)), n - 1);
 		double acc = 0;
 		for (long long k = k0; k <= k1; k++)
-		{
-			double d = t - k;
-			double u = d / W;
-			if (u <= -1 || u >= 1)
-				continue;
-			double a = 2 * fc * d;
-			double sinc = a == 0 ? 1.0 : std::sin(kPi * a) / (kPi * a);
-			acc += x[static_cast<size_t>(k)] * 2 * fc * sinc * BesselI0(beta * std::sqrt(1 - u * u)) / i0b;
-		}
+			acc += x[static_cast<size_t>(k)] * (minPhase ? kernel.Causal(t - k) : kernel.Linear(t - k));
 		y[m] = acc / r;   // 필터 응답(합)이 그대로 남게
 	}
 	return y;
+}
+
+bool ResampleCutsStart(const WavData& w, double to)
+{
+	if (w.sampleRate <= 0 || to <= 0 || w.sampleRate == to)
+		return false;
+	const double r = to / w.sampleRate;
+	ResampleKernel kernel(r);
+	std::vector<double> all;
+	double top = 0;
+	for (auto& x : w.data)
+	{
+		double e = 0;
+		for (double v : x)
+			e += v * v;
+		all.push_back(e);
+		top = (std::max)(top, e);
+	}
+	for (size_t c = 0; c < w.data.size(); c++)
+	{
+		auto& x = w.data[c];
+		if (all[c] <= top * 1e-10)
+			continue;   // 사실상 빈 채널
+		double cut = 0;
+		for (int m = 1; m < kernel.W * r; m++)   // 0번 앞에 나와야 할 샘플들
+		{
+			double t = -m / r, acc = 0;
+			for (size_t k = 0; k < x.size() && k < t + kernel.W; k++)
+				acc += x[k] * kernel.Linear(t - static_cast<double>(k));
+			cut += acc * acc / (r * r);
+		}
+		if (cut > 1e-5 * all[c] / r)
+			return true;
+	}
+	return false;
 }
 
 // ---------- GraphicEQ ----------
@@ -455,18 +553,7 @@ std::vector<double> GraphicEqFir(const std::vector<std::pair<double, double>>& n
 		double db = GraphicEqDb(nodes, f > 0 ? f : 1e-9);
 		S[k] = {db * std::log(10.0) / 20.0, 0.0};   // ln|H|
 	}
-	std::vector<double> c(M);
-	fft.Inverse(S.data(), c.data());   // 실수 켑스트럼
-	// 최소위상: 인과 쪽으로 접기
-	for (int n = 1; n < M / 2; n++)
-		c[n] *= 2;
-	for (int n = M / 2 + 1; n < M; n++)
-		c[n] = 0;
-	fft.Forward(c.data(), S.data());
-	for (auto& s : S)
-		s = std::exp(s);
-	std::vector<double> h(M);
-	fft.Inverse(S.data(), h.data());
+	std::vector<double> h = MinPhase(fft, S);
 	h.resize(taps);
 	int fade = taps / 8;   // 끝을 부드럽게 (반쪽 해닝)
 	for (int i = 0; i < fade; i++)

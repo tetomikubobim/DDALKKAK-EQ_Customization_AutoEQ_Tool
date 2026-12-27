@@ -439,6 +439,122 @@ def test_auto_preamp_per_device():
         assert abs(max(got.values()) - 8) < 0.1, got
 
 
+def test_auto_preamp_convolution():
+    """자동 프리앰프가 컨볼루션 · 채널 섞기까지 봄 (블록 · 가져온 프리셋 · 파일 통째 프리셋) · 넘는 게 없으면 안 내림."""
+    if not CHECK.is_file():
+        return
+    from app.core.roomcorr import write_wav
+    info = _info("preconv")
+    d = chains.folder_of(info)
+    d.mkdir(parents=True)
+    src = TMP / "preconv_src"
+    src.mkdir()
+    write_wav(src / "loud.wav", np.array([[2.0, 0.0, 0.0], [0.5, 0.0, 0.0]]), 48000)       # 왼쪽 +6.02 · 오른쪽 -6.02
+    write_wav(src / "quiet.wav", np.array([[0.5, 0.0, 0.0]] * 2), 48000)
+    N = chains.Block.new
+    peq = lambda g, ch="": N("peq", ch=ch, filters=[chains.new_filter(fc=1000, gain=g, q=1.0)])
+    loud, quiet = (chains.import_convolution(src / n, info) for n in ("loud.wav", "quiet.wav"))
+
+    def pre(*blocks, dev=False):
+        c = chains.Chain(GUID, "d", True, list(blocks)) if dev else chains.Chain(blocks=list(blocks))
+        s = chains.Setup(preamp_auto=True, chains=[chains.Chain(), c] if dev else [c])
+        chains.set_auto_preamp(s, d, channels={GUID: 2})
+        return s.preamp_for(c)
+    near = lambda a, b: abs(a - b) < 0.1                                                  # noqa: E731
+    assert near(pre(N("convolution", file=loud)), -6.02) and near(pre(N("convolution", file=loud), dev=True), -6.02)
+    assert pre(N("convolution", file=quiet)) == 0
+    assert near(pre(N("convolution", file=quiet), peq(9)), -(9 - 6.02)), "줄인 만큼은 덜 내림"
+    assert near(pre(N("convolution", file=loud), peq(9, "R")), -6.02), "귀마다 따로 더함"
+    off = N("convolution", file=loud)
+    off.enabled = False
+    assert pre(off) == 0
+    assert near(pre(N("basic", items=[chains.new_item("copy", expr="L=L+R R=R")])), -6.02), "모노 소리가 두 배"
+    # 프리셋: 블록으로 펼친 것 = 파일 통째 (Include)
+    (src / "p.txt").write_text("Preamp: -2 dB\nConvolution: loud.wav\nFilter: ON PK Fc 1000 Hz Gain 3 dB Q 1\n", "utf-8")
+    r = engine_ctl.import_and_mark(src / "p.txt", info)
+    g = N("group", name="p", source=r.name)
+    g.children = chains.expand_preset((r.folder / "p.txt").read_text("utf-8"), f"imported\\{r.name}\\")
+    assert near(pre(g), -7.02) and near(pre(N("preset", name=r.name)), -7.02), (pre(g), pre(N("preset", name=r.name)))
+    # 크로스피드는 스스로 내려 두므로 거의 그대로 · 리버브는 조금만
+    assert pre(N("crossfeed")) > -0.6 and -6 < pre(N("crossfeed"), N("reverb")) <= 0, (pre(N("crossfeed")), pre(N("crossfeed"), N("reverb")))
+    # 5.1 · 7.1: 채널마다 그 채널에 걸리는 WAV 로 (C · RL 만 커도 앎), 그래프도 채널 이름을 앎
+    write_wav(src / "six.wav", np.array([[g, 0.0, 0.0] for g in (1, 1, 1, 1, 4.0, 1)]), 48000)      # 다섯째(RL)만 +12.04
+    six = chains.import_convolution(src / "six.wav", info)
+    at = lambda n, *bs: chains.auto_preamp_db(chains.Setup(chains=[chains.Chain(blocks=list(bs))]), d, channels=(n,))      # noqa: E731
+    assert at(2, N("convolution", file=six)) == 0 and near(at(6, N("convolution", file=six)), -12.04) and near(at(8, N("convolution", file=six)), -12.04)
+    for ch, n, want in (("C", 6, -6.02), ("C", 2, 0), ("RL RR", 6, -6.02), ("SL", 8, -6.02), ("R", 8, -6.02)):
+        assert near(at(n, N("convolution", file=loud, ch=ch)), want), (ch, n, at(n, N("convolution", file=loud, ch=ch)))
+    # WAV 내용이 바뀌면 다시 잼
+    write_wav(d / loud, np.array([[4.0, 0.0, 0.0, 0.0]] * 2), 48000)
+    assert near(pre(N("convolution", file=loud)), -12.04)
+
+
+def test_convolution_multichannel():
+    """컨볼루션: WAV 채널이 적용 채널에 차례로 (모자라면 돌아가며) — 스테레오 · 5.1 · 7.1, 채널끼리 안 섞임."""
+    if not CHECK.is_file():
+        return
+    from concurrent.futures import ThreadPoolExecutor
+    from app.core import apo_response as ar
+    from app.core.roomcorr import write_wav
+    d = TMP / "multich"
+    d.mkdir()
+    for wc in (1, 2, 6, 8):
+        write_wav(d / f"w{wc}.wav", np.array([[10 ** (-(i + 1) / 20), 0.0, 0.0] for i in range(wc)]), 48000)      # 채널 i 는 -(i+1) dB
+
+    def one(case):
+        n, wc, ch = case
+        s = chains.Setup(chains=[chains.Chain(blocks=[chains.Block.new("convolution", file=f"w{wc}.wav", ch=ch)])])
+        cfg = d / f"c{n}_{wc}_{ch}.txt"
+        cfg.write_text(chains.build_text(s, d)[0], "utf-8")
+        out = subprocess.run([str(CHECK), str(cfg), "--rate", "48000", "--channels", str(n), "--mask", ar.MASKS[n], "--response", "1000"],
+                             capture_output=True).stdout.decode("utf-8", "replace")
+        return case, {(int(a), int(b)): float(v) for _, a, b, _f, v in (ln.split("\t") for ln in out.splitlines() if ln.startswith("response"))}
+    cases = [(n, wc, ch) for n in (2, 6, 8) for wc, ch in ((1, ""), (2, ""), (6, ""), (8, ""), (2, "RL RR"), (1, "C"), (2, "R"))]
+    with ThreadPoolExecutor(6) as ex:
+        for (n, wc, ch), got in ex.map(one, cases):
+            names = ar.LAYOUTS[n]
+            sel = [c for c in names if not ch or c in ch.split()]
+            for i, c in enumerate(names):
+                want = -(sel.index(c) % wc + 1) if c in sel else 0
+                assert abs(got[i, i] - want) < 0.01, (n, wc, ch, c, got[i, i], want)
+            assert max(v for (a, b), v in got.items() if a != b) < -200
+
+
+def test_convolution_note():
+    """WAV 채널 수 ≠ 적용 채널 수일 때의 설명."""
+    from app.core.roomcorr import write_wav
+    d = TMP / "convnote"
+    d.mkdir()
+    for n in (1, 2, 4):
+        write_wav(d / f"{n}.wav", np.full((n, 3), 0.1), 48000)
+    note, five = lambda n, *c: chains.convolution_note(d / f"{n}.wav", list(c)), ("L", "R", "C", "LFE", "RL", "RR")
+    assert note(2, "L", "R") == note(1, *five) == note(9, "L") == note(4, "L", "R", "RL", "RR") == ""
+    assert "4채널" in note(4, "L", "R") and "앞의 2개만" in note(4, "L", "R")
+    assert "C ← 1번" in note(2, *five) and "RR ← 2번" in note(2, *five)
+
+
+def test_bad_preset_files():
+    """깨진 프리셋: 이상한 숫자가 있는 줄은 그대로 '직접 쓰기'로 · 읽을 수 없는 파일은 알 수 있는 오류로 (폴더도 안 남김)."""
+    bs = chains.expand_preset("Preamp: 1.2.3 dB\nFilter: ON PK Fc 1.2.3 Hz Gain 2 dB Q 1\nDelay: 1..2 ms\nFilter: ON PK Fc .5 Hz Gain -2. dB Q 1", "x\\")
+    assert [b.kind for b in bs] == ["text", "peq"] and bs[0].params["text"].count("\n") == 2 and bs[1].params["filters"][0]["fc"] == 0.5
+    info = _info("badpre")
+    src = TMP / "badpre_src"
+    src.mkdir()
+    for name, text in (("a.yml", "filters: [\n"), ("b.yml", "- 1\n"), ("c.yml", ""), ("d.yml", "pipeline: 3\n")):
+        (src / name).write_text(text, "utf-8")
+        try:
+            engine_ctl.import_and_mark(src / name, info)
+            raise AssertionError(name)
+        except ValueError as e:
+            assert "CamillaDSP" in str(e)
+    try:
+        engine_ctl.import_and_mark(src / "gone.txt", info)
+        raise AssertionError("gone")
+    except OSError:
+        pass
+    assert not engine_ctl.list_imported_all(chains.folder_of(info)) and not (chains.folder_of(info) / "imported" / "gone").exists()
+
+
 def test_dsp_blocks_at_tail():
     """크로스피드 · 리버브 · 라우드니스 보정은 체인 맨 끝에 정해진 차례로 (그룹 안의 것 · 두 번째 것은 그대로)."""
     N = chains.Block.new

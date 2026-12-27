@@ -60,9 +60,12 @@ bool ReadWav(const std::wstring& path, WavData& out, std::wstring& err);
 int TrimSilentTail(WavData& w, double belowDb = 140.0);
 
 // 샘플레이트 바꾸기 (임펄스 응답용, 카이저 창 sinc, 반폭 48 샘플). 크기는 비율만큼 바뀜.
-// 지연을 안 넣으므로 IR 이 0번 샘플에서 바로 시작하면 sinc 앞쪽이 잘려 초고역이 조금 틀어짐 (19k 에서 ~1 dB).
-// 앞에 48 샘플 이상 무음이 있으면 오차 없음. (EqualizerAPO 는 샘플레이트가 다르면 아예 안 씀)
-std::vector<double> ResampleIr(const std::vector<double>& x, double from, double to);
+// 보통(직선위상)은 지연이 없는 대신, IR 이 0번 샘플 가까이에서 바로 시작하면 sinc 앞쪽이 잘려 작아지고 음색이 바뀜
+// (48k → 96k 에서 -1 ~ -6 dB). 그럴 때는 minPhase: 같은 크기 응답의 최소위상 필터라 앞이 안 잘림 (대신 0.08 ms 안쪽으로 늦음).
+// (EqualizerAPO 는 샘플레이트가 다르면 아예 안 씀)
+std::vector<double> ResampleIr(const std::vector<double>& x, double from, double to, bool minPhase = false);
+// 직선위상으로 바꾸면 앞이 잘려 소리가 달라지는지 (한 채널이라도 잘리는 에너지가 -50 dB 를 넘으면)
+bool ResampleCutsStart(const WavData& w, double to);
 
 // GraphicEQ 마디 (Hz, dB) → 최소위상 FIR (taps 개). 로그 주파수에서 dB 선형 보간, 범위 밖은 끝값.
 std::vector<double> GraphicEqFir(const std::vector<std::pair<double, double>>& nodes, double fs, int taps = 16384);

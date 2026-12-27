@@ -755,6 +755,56 @@ static void TestConvolution()
 		Check(std::fabs(MagDb(h, f, 48000) - want) < 0.05 && !e2.Notes().empty(),
 			L"IR at another sample rate is resampled, response kept");
 
+		// 앞에 무음이 없는 IR (최소위상 EQ 등)도 크기가 그대로 · 거의 안 늦음
+		std::vector<double> eq(400), one = {1.0};
+		for (size_t i = 0; i < eq.size(); i++)
+			eq[i] = (i == 0 ? 1.0 : 0.0) + 0.05 * std::pow(0.98, static_cast<double>(i));   // 저음을 올리는 바로 시작하는 IR
+		auto delayMs = [](const std::vector<double>& h, double fs) {   // 100 Hz 에서 위상으로 잰 늦음
+			std::complex<double> acc = 0;
+			for (size_t n = 0; n < h.size(); n++)
+				acc += h[n] * std::polar(1.0, -2 * 3.14159265358979323846 * 100 * n / fs);
+			return -std::arg(acc) / (2 * 3.14159265358979323846 * 100) * 1000;
+		};
+		for (double from : {44100.0, 48000.0, 96000.0, 192000.0})
+			for (double to : {44100.0, 48000.0, 88200.0, 96000.0, 192000.0, 384000.0})
+			{
+				if (from == to)
+					continue;
+				double worst = 0, late = 0;
+				for (auto& x : {one, eq})
+				{
+					WavData w;
+					w.channels = 1, w.sampleRate = from, w.data = {x};
+					Check(ResampleCutsStart(w, to), L"IR that starts at once is noticed");
+					std::vector<double> y = ResampleIr(x, from, to, true);
+					for (double hz : {20.0, 100.0, 1000.0, 5000.0, 10000.0, 16000.0, 19000.0})
+						worst = (std::max)(worst, std::fabs(MagDb(y, hz, to) - MagDb(x, hz, from)));
+					late = (std::max)(late, std::fabs(delayMs(y, to) - delayMs(x, from)));
+				}
+				Check(worst < 0.05 && late < 0.08, L"IR that starts at once keeps its response " + std::to_wstring(from) + L" -> " +
+					std::to_wstring(to) + L", worst " + std::to_wstring(worst) + L" dB, late " + std::to_wstring(late) + L" ms");
+			}
+		{
+			std::vector<double> led(300, 0.0), quiet(300, 0.0);
+			led[100] = 1;
+			WavData w;
+			w.channels = 2, w.sampleRate = 48000, w.data = {led, quiet};
+			Check(!ResampleCutsStart(w, 96000) && !ResampleCutsStart(w, 48000), L"IR with silence in front stays linear phase");
+			// 좌우가 다른 파일: 왼쪽만 바로 시작해도 둘의 간격 그대로
+			WriteWav(dir + L"\\now.wav", {one}, 48000, 32);
+			WriteWav(dir + L"\\led.wav", {led}, 48000, 32);
+			Context c96 = Stereo(96000);
+			Program q = LoadConfigText(L"Channel: L\nConvolution: now.wav\nChannel: R\nConvolution: led.wav", L"t", dir, c96);
+			Engine e4;
+			e4.Build(q, 96000, 512);
+			std::vector<std::vector<double>> hit = {std::vector<double>(2048, 0.0), std::vector<double>(2048, 0.0)};
+			hit[0][0] = hit[1][0] = 1;
+			e4.ProcessPlanar(hit, 512);
+			double gap = delayMs(hit[1], 96000) - delayMs(hit[0], 96000);
+			Check(std::fabs(gap - 100 / 48.0) < 0.001, L"separate left/right IR files keep their time gap, " + std::to_wstring(gap));
+			Check(std::fabs(MagDb(hit[0], 1000, 96000)) < 0.05 && std::fabs(MagDb(hit[1], 1000, 96000)) < 0.05, L"separate IR files keep their level");
+		}
+
 		// GraphicEQ 명령
 		p = LoadConfigText(L"GraphicEQ: 20 -6; 20000 -6", L"t", dir, ctx);
 		Engine e3;

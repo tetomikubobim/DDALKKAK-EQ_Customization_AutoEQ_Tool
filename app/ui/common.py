@@ -595,6 +595,7 @@ class ElideLabel(QLabel):
     def set_full(self, text: str):
         self._full = text
         self._fit()
+        self.updateGeometry()
 
     def _fit(self):
         self.setText(self.fontMetrics().elidedText(self._full, Qt.TextElideMode.ElideRight, max(0, self.width())))

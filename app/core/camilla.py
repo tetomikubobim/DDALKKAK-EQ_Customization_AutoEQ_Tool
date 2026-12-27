@@ -154,9 +154,17 @@ def _combo_lines(p: dict, out: Converted, name: str) -> list[str]:
 
 
 def convert(path: Path) -> Converted:
+    """CamillaDSP 설정(yml) → EqualizerAPO 글. 못 읽는 내용이면 ValueError."""
+    import yaml
+    try:
+        return _convert(Path(path))
+    except (yaml.YAMLError, AttributeError, TypeError, KeyError, ValueError) as e:
+        raise ValueError("CamillaDSP 설정이 아니거나 내용이 깨져 있어요") from e
+
+
+def _convert(path: Path) -> Converted:
     import yaml
 
-    path = Path(path)
     cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
     out = Converted("")
     devices = cfg.get("devices") or {}
