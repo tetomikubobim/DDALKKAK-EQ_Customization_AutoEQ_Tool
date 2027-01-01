@@ -42,8 +42,8 @@ def sing(ns, off=0.0, lag=0.0, key=0.0, amp=0.2, seconds=43, seed=1):
     return (sum(np.sin(k * ph) / k for k in range(1, 6)) * np.isfinite(m) * amp + g.normal(0, 0.001, len(m))).astype(np.float32)
 
 
-def frames(x):
-    s = K.PitchStream()
+def frames(x, measure=None):
+    s = K.PitchStream(measure)
     for i in range(0, len(x), R // 10):
         s.push(x[i:i + R // 10], (i + R // 10) / R, R)
     return list(s.frames)
@@ -83,6 +83,57 @@ def test_score():
         assert (ROOT / "assets" / "ui" / "karaoke" / f"{name}.png").is_file(), name
 
 
+def test_score_ends():
+    """'바로 결과': 늦게 부르기 시작했거나 그만 부르고 나서 누른 몫은 안 깎음 (사용자: 중간에 누르면 점수가 박살남)."""
+    ns = notes(60)
+    ref = frames(sing(ns, seconds=63))
+    talk = [(t, 0.3, 50 + int(t * 7) % 13 + 0.5) for t in np.arange(0.5, 60, 0.9)]
+
+    def mic(a, b):
+        x = sing([q for q in ns if a <= q[0] < b], off=0.8, lag=0.2, seconds=63)
+        return frames(x + sing([q for q in talk if not a - 1 <= q[0] < b], amp=0.12, seconds=63, seed=3))
+    part = mic(22, 42)
+    plain, got = K.score(ref, part), K.score(ref, part, ends=True)
+    assert plain.pitch < 75 and got.pitch >= 90 and got.timing >= 90 and got.sung >= 90, (plain, got)
+    assert K.score(ref, mic(0, 0), ends=True).total < 30, "떠들기만 하면 그대로 낮음"
+    whole = mic(0, 99)
+    assert K.score(ref, whole, ends=True) == K.score(ref, whole), "다 불렀으면 같음"
+    gap = [f for f in whole if not 20 < f[0] < 35]
+    assert K.score(ref, gap, ends=True).sung < 85, "가운데를 안 부른 것은 봐주지 않음"
+
+
+def test_score_harmony():
+    """원곡에 화음 · 코러스가 겹쳐도 주 멜로디를 맞게 부르면 점수가 나옴 (사용자: 음정이 짜다). 딴 가락까지 봐주지는 않음."""
+    ns = notes()
+    lead, mine = sing(ns), frames(sing(ns, off=0.25, lag=0.15))
+    other = frames(sing([(t, d, 60 + (i * 5 + 1) % 12) for i, (t, d, _p) in enumerate(ns)]))
+    for ups in ((3,), (4,), (-3,), (-4,), (-3, 4)):
+        both = lead + 0.6 * sum(sing([(t, d, p + up) for t, d, p in ns], seed=2) for up in ups)
+        ref = frames(both, K.voices)
+        good, bad = K.score(ref, mine), K.score(ref, other)
+        assert good.pitch >= 90 and good.total >= 95, (ups, good, K.score(frames(both), mine))
+        assert 0 <= bad.pitch < 30 and bad.total < 60, (ups, bad)
+        x = K.Session()                                   # 반주의 키를 옮기면 같이 나는 음도 옮김
+        x.ref.frames.extend(ref)
+        x.mine.frames.extend(frames(sing(ns, off=0.25, lag=0.15, key=5)))
+        x.key, x._keys = 5, type(x._keys)([(0.0, 5)])
+        assert x.result(0, 45).pitch >= 90
+    alone, old = np.array(frames(lead, K.voices)), np.array(frames(lead))
+    sure = np.isfinite(alone[:, 1]) & np.isfinite(old[:, 1])
+    assert np.mean(alone[sure, 1] == old[sure, 1]) > 0.97 and np.isfinite(alone[:, 3]).mean() < 0.05, "혼자 부르는 곳은 예전 그대로"
+
+    def tone(*ps, rate=R):
+        t = np.arange(int(rate * K.WIN_S)) / rate
+        return sum(np.sin(2 * np.pi * 440 * 2 ** ((p - 69) / 12) * k * t) / k for p in ps for k in range(1, 8)) * 0.05
+    for rate in (16000, 44100, 48000, 96000):
+        m, _db, *more = K.voices(tone(64, 60, rate=rate), rate)
+        got = [q % 12 for q in (m, *more) if q == q]
+        assert all(any(K._apart(q, p) < 0.5 for q in got) for p in (64, 60)), (rate, got)
+    for x in (np.zeros(3072), np.random.default_rng(0).normal(0, .1, 3072)):
+        m, _db, *more = K.voices(x, R)
+        assert np.isnan([m, *more]).all(), "조용함 · 잡음"
+
+
 def test_score_rap():
     """랩: 음 높이가 없거나 빠르게 흔들림 → 음정은 안 보고 박자로. 안 부르면 (반주만 새어 들어오면) 0점."""
     g = np.random.default_rng(3)
@@ -110,6 +161,7 @@ def test_score_rap():
     back = list(back.frames)
     good = K.score(ref, frames(rap(2, 0.15)), back=back)
     assert good.pitch == -1 and good.total >= 90 and abs(good.lag - 0.15) < 0.11, good
+    assert K.score(frames(rap(1) + 0.6 * rap(8), K.voices), frames(rap(2, 0.15)), back=back).pitch == -1, "여럿이 하는 랩도 랩"
     assert K.score(ref, frames(rap(2, 0.15, 0.015)), back=back).total >= 90, "마이크 소리가 작아도"
     assert K.score(ref, frames(rap(2, 0.15) + drums * 0.3), back=back).total >= 80, "반주가 새어 들어와도"
     assert K.score(ref, frames(drums * 0.5 + rap(1, amp=0)), back=back).tier == K.NONE, "반주만"

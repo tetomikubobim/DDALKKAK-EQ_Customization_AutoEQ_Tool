@@ -29,6 +29,54 @@ static void Out(const std::wstring& s)
 	fwrite(u.data(), 1, u.size(), stdout);
 }
 
+// 입력 하나에 임펄스를 넣고 나온 것 (n × 채널)
+static std::vector<float> Impulse(Engine& e, int input, int n, int ch, int block)
+{
+	e.Reset();
+	std::vector<float> buf(static_cast<size_t>(n) * ch, 0.0f);
+	buf[input] = 1.0f;
+	for (int off = 0; off < n; off += block)
+	{
+		float* at = buf.data() + static_cast<size_t>(off) * ch;
+		e.Process(at, ch, at, ch, (std::min)(block, n - off));
+	}
+	return buf;
+}
+
+static double Energy(const std::vector<float>& x)
+{
+	double s = 0;
+	for (float v : x)
+		s += static_cast<double>(v) * v;
+	return s;
+}
+
+// 플러그인은 필터 파일을 뒤에서 늦게 불러오기도 함 (그동안 무음이거나 원음) → 두 번 잰 것이 같아질 때까지 다시 잼.
+// 계속 무음인 입력이 있으면 아직 불러오는 중일 수 있어 3초까지, 늘 조금씩 달라지는 플러그인은 2초까지만.
+static void WaitSteady(Engine& e, std::vector<std::vector<float>>& irs, int n, int ch, int block)
+{
+	const ULONGLONG t0 = GetTickCount64();
+	while (true)
+	{
+		Sleep(200);
+		bool steady = true, silent = false;
+		for (size_t c = 0; c < irs.size(); c++)
+		{
+			std::vector<float> now = Impulse(e, static_cast<int>(c), n, ch, block);
+			double diff = 0;
+			for (size_t i = 0; i < now.size(); i++)
+				diff += (static_cast<double>(now[i]) - irs[c][i]) * (static_cast<double>(now[i]) - irs[c][i]);
+			const double en = Energy(now);
+			silent = silent || en < 1e-14;
+			steady = steady && diff <= 1e-4 * en + 1e-16;
+			irs[c] = std::move(now);
+		}
+		const ULONGLONG ms = GetTickCount64() - t0;
+		if ((steady && !silent && ms >= 400) || ms >= (silent ? 3000u : 2000u))
+			return;
+	}
+}
+
 int wmain(int argc, wchar_t** argv)
 {
 	if (argc < 2)
@@ -152,18 +200,13 @@ int wmain(int argc, wchar_t** argv)
 			irEng.Build(p, ctx.sampleRate, irBlock);
 			irEng.SetVolume(volume);
 			irEng.SetMeasuring(true);
+			std::vector<std::vector<float>> irs;
 			for (int c = 0; c < ins; c++)
-			{
-				irEng.Reset();
-				std::vector<float> buf(static_cast<size_t>(n) * ch, 0.0f);
-				buf[c] = 1.0f;
-				for (int off = 0; off < n; off += irBlock)
-				{
-					int len = (std::min)(irBlock, n - off);
-					irEng.Process(buf.data() + static_cast<size_t>(off) * ch, ch, buf.data() + static_cast<size_t>(off) * ch, ch, len);
-				}
-				fwrite(buf.data(), sizeof(float), buf.size(), f);
-			}
+				irs.push_back(Impulse(irEng, c, n, ch, irBlock));
+			if (std::any_of(p.ops.begin(), p.ops.end(), [](const Op& o) { return o.kind == Op::Kind::Vst; }))
+				WaitSteady(irEng, irs, n, ch, irBlock);
+			for (auto& x : irs)
+				fwrite(x.data(), sizeof(float), x.size(), f);
 			fclose(f);
 			Out(L"ir\t" + irPath);
 		}

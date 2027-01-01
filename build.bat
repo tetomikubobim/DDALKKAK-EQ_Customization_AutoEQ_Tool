@@ -25,6 +25,7 @@ python tests\test_mobile.py || goto :err
 python tests\test_engine.py || goto :err
 python tests\test_camilla.py || goto :err
 python tests\test_chains.py || goto :err
+python tests\test_vst_files.py || goto :err
 python tests\test_spatial.py || goto :err
 python tests\test_cpu_floor.py || goto :err
 python tests\test_room.py || goto :err

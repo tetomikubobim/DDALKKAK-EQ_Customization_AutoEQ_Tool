@@ -173,6 +173,7 @@ class _Window(QWidget):
 class Backdrop(QObject):
     """main(앱 창)에 배경을 붙임. set_wallpaper(None) = 끔. 상태 글은 status 로 알림."""
     status = Signal(str)
+    engine_changed = Signal()                             # 월페이퍼 엔진이 꺼져서 기본 테마로 · 켜져서 다시 월페이퍼로
 
     def __init__(self, main: QWidget):
         super().__init__(main)
@@ -197,7 +198,8 @@ class Backdrop(QObject):
         self._again = False
         self._we_id = ""                                  # 엔진 창에 지금 그려진 월페이퍼
         self._opened_at = 0.0
-        self._waiting = False                             # 엔진이 꺼져 있어서 기다리는 중 (2초마다 같은 글을 또 안 보내게)
+        self._waiting = False                             # 엔진이 꺼져 있어서 기다리는 중 (그동안 배경을 치워 기본 테마로 보임)
+        self._gone = False                                # 방금 엔진 창이 없어짐 (엔진이 꺼지는 중일 수 있어 한 번 더 보고 엶)
         self._failed = ""                                 # 열지 못한 월페이퍼 (다시 고를 때까지 안 엶)
         self._glass = 0                                   # 투명하게 만든 앱 창 번호 (창이 다시 만들어지면 또 해야 함)
         self._poll = QTimer(self)                         # 엔진 창을 여는 스레드가 끝났는지
@@ -229,17 +231,34 @@ class Backdrop(QObject):
     def active(self) -> bool:
         return self.wall is not None
 
+    @property
+    def shown(self) -> bool:
+        """지금 탭에 배경이 깔려 있는지 (월페이퍼 엔진이 꺼져 있으면 멈춘 그림 대신 기본 테마)."""
+        return self.active and self.here and not self._waiting
+
+    def _set_waiting(self, on: bool):
+        if on == self._waiting:
+            return
+        self._waiting = on
+        if on:
+            self._clear_window()
+        self.engine_changed.emit()
+
+    def _clear_window(self):
+        """배경 창을 치우고 앱 창을 원래대로 불투명하게."""
+        if self.win is not None:
+            self.win.hide()
+        if self._glass:
+            set_see_through(self._glass, False)
+            self._glass = 0
+
     def set_wallpaper(self, wall: Wallpaper | None, preview: QPixmap | None = None):
         old, self.wall = self.wall, wall
-        self._failed, self._waiting = "", False
+        self._failed, self._waiting, self._gone = "", False, False
         if wall is None:
             self.set_interactive(False)
             self._drop_source()
-            if self.win is not None:
-                self.win.hide()
-            if self._glass:
-                set_see_through(self._glass, False)
-                self._glass = 0
+            self._clear_window()
             self._watch.stop()
             self.status.emit("")
             return
@@ -380,7 +399,7 @@ class Backdrop(QObject):
 
     def sync(self):
         """배경 창을 앱 창 바로 뒤 같은 자리에."""
-        if self.win is None or self.wall is None or not self._visible():
+        if self.win is None or self.wall is None or self._waiting or not self._visible():
             return
         hm = int(self.main.winId())
         if self._glass != hm:
@@ -428,11 +447,12 @@ class Backdrop(QObject):
             return
         exe = we.running_exe(self.engine_dir)
         if exe is None:
-            self._waiting = True                          # 켜지면 알아서 이어짐
-            self.status.emit("월페이퍼 엔진이 꺼져 있어요 — 켜면 바로 움직여요." if self.engine_dir else
+            self._set_waiting(True)                       # 켜지면 알아서 이어짐
+            self.status.emit("월페이퍼 엔진이 꺼져 있어서 기본 테마로 보여요 — 켜면 다시 깔려요." if self.engine_dir else
                              "월페이퍼 엔진 폴더를 찾지 못했어요.")
             return
-        self._waiting = False
+        self._set_waiting(False)
+        self.sync()
         self.status.emit("월페이퍼를 여는 중…")
         x, y, w, h = client_rect(int(self.main.winId()))
         sw, sh = self._src_size(w, h)
@@ -459,6 +479,9 @@ class Backdrop(QObject):
         hwnd = job.get("hwnd", 0)
         if self.wall is None or not self.wall.needs_engine:
             we.close(hwnd)
+            return
+        if not hwnd and we.running_exe(self.engine_dir) is None:      # 여는 사이에 엔진이 꺼짐
+            self.load_source()
             return
         if not hwnd:
             self._failed = job["id"]
@@ -508,12 +531,17 @@ class Backdrop(QObject):
             self.sync()                                   # 다른 창이 사이에 끼었으면 다시 바로 뒤로
         if not self.wall.needs_engine or self._job is not None or (self.we_hwnd and we.alive(self.we_hwnd)):
             return
-        if self.we_hwnd and time.monotonic() - self._opened_at < 10:      # 열자마자 닫힘: 되풀이해 열지 않음
+        off = we.running_exe(self.engine_dir) is None
+        if self.we_hwnd and not off and not self._gone:   # 창이 먼저 닫히고 엔진은 조금 늦게 꺼짐 → 바로 열면 꺼지던 엔진을 다시 켜게 됨
+            self._gone = True
+            return
+        self._gone = False
+        if self.we_hwnd and not off and time.monotonic() - self._opened_at < 10:      # 열자마자 닫힘: 되풀이해 열지 않음
             self._failed = self.wall.id
             self.status.emit("월페이퍼가 열리자마자 닫혔어요. 다시 고르면 또 열어 봐요.")
         self.we_hwnd = 0
         self._set_thumb(0)
-        if self._failed != self.wall.id and not (self._waiting and we.running_exe(self.engine_dir) is None):
+        if self._failed != self.wall.id and not (self._waiting and off):
             self.load_source()
 
     def _drop_source(self):

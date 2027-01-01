@@ -17,6 +17,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
@@ -26,9 +27,11 @@ STEP_S, WIN_S = 0.05, 0.064              # 음정을 재는 간격 · 한 번에
 F_LOW, F_HIGH = 70.0, 1100.0
 MIN_S = 8.0                              # 원곡 보컬이 이만큼은 나와야 점수를 냄
 KEEP_S = 1800.0                          # 이보다 오래된 것은 버림
+TUNED = 0.6                              # 소리의 이만큼이 찾은 음들의 배음이면 pitch 가 못 찾았어도 여럿이 부르는 것
 SILENT = 0.10                            # 원곡 보컬의 이만큼도 안 불렀으면 '안 부름'
 LAG_MAX = 20                             # 마이크가 이만큼(칸)까지 늦어도 맞춰 봄 (1초)
 CHANCE, FULL = 0.50, 0.95                # 아무렇게나 불러도 맞는 정도 · 이만큼 맞으면 만점
+LUCK = 0.15                              # 원곡에 같이 나는 음이 하나 늘 때마다 아무렇게나 불러도 더 맞는 정도
 # 보컬을 얼마나 남길지 (dB)
 OFF_DB = -100.0
 GUIDES = ((OFF_DB, "보컬 없애기"), (-24.0, "아주 작게 남기기"), (-12.0, "작게 남기기"), (-6.0, "반쯤 남기기"))
@@ -67,13 +70,58 @@ def pitch(x: np.ndarray, rate: int) -> tuple[float, float]:
     return 69 + 12 * float(np.log2(rate / lag / 440)), db
 
 
+def _apart(a, b):
+    """두 음이 떨어진 정도 (반음, 옥타브는 달라도 됨) 0~6."""
+    return np.abs((a - b + 6) % 12 - 6)
+
+
+@lru_cache(maxsize=4)
+def _combs(rate: int) -> tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """음(0.25 반음씩)마다 배음 열 개의 자리: (FFT 길이, 음, 자리, 배음과 배음 사이, 무게)."""
+    n = 1 << math.ceil(math.log2(rate / 6))
+    notes = np.arange(37.0, 86.0, 0.25)
+    f = 440 * 2 ** ((notes[:, None] - 69) / 12) * np.arange(1, 11) * n / rate
+    w = 0.84 ** np.arange(10) * (f < n // 2 - 2)
+    f = np.minimum(f, n // 2 - 2)
+    return n, notes, f.astype(int), (f - f[:, :1] / 2).astype(int), w
+
+
+def voices(x: np.ndarray, rate: int) -> tuple[float, float, float, float]:
+    """원곡 보컬 한 토막 → (높이, 크기, 같이 나는 다른 음 둘 — 없으면 nan). 화음 · 코러스가 겹치면 pitch 는 어느 목소리도 아닌 음을
+    내는 일이 많아서 (잘 불러도 음정이 0~70점), 배음을 더한 크기가 가장 큰 음부터 찾고 지우기를 세 번."""
+    m, db = pitch(x, rate)
+    if db < -65:
+        return m, db, m, m
+    n, notes, at, mid, w = _combs(rate)
+    x = np.asarray(x, np.float64)
+    a = np.sqrt(np.abs(np.fft.rfft((x - x.mean()) * np.hanning(len(x)), n)))
+    a = np.maximum(a - np.percentile(a[:int(5000 * n / rate)], 40), 0.0)
+    got, first, wide, low = [], 0.0, int(22 * n / rate) + 1, int(4000 * n / rate)
+    whole = a[:low].sum()
+    for _ in range(3):
+        s = ((np.maximum(a[at], a[at + 1]) - 0.5 * a[mid]) * w).sum(1)      # 배음 사이에도 소리가 있으면 한 옥타브 낮게 본 것
+        k = int(np.argmax(s))
+        first = first or float(s[k])
+        if s[k] <= 0 or s[k] < 0.55 * first:
+            break
+        got.append(float(notes[k]))
+        for b in at[k][w[k] > 0]:
+            a[max(0, b - wide):b + wide + 2] *= 0.15
+    if m != m and (not got or a[:low].sum() > (1 - TUNED) * whole):         # 숨 · 자음 · 잡음
+        return m, db, m, m
+    if got and not _apart(m, got[0]) <= 0.7:
+        m = got[0]
+    more = [q for i, q in enumerate(got) if all(_apart(q, o) > 0.7 for o in (m, *got[:i]))]
+    return m, db, *(more + [float("nan")] * 2)[:2]
+
+
 def level(x: np.ndarray, _rate: int) -> tuple[float, float]:
     """크기만 (반주): (nan, dB)."""
     return float("nan"), 10 * float(np.log10(np.mean(np.square(x, dtype=np.float64)) + 1e-12))
 
 
 class PitchStream:
-    """이어지는 소리 → frames 에 (들린 때, 높이, 크기) 를 STEP_S 마다."""
+    """이어지는 소리 → frames 에 (들린 때, 높이, 크기 — voices 면 같이 나는 음 둘도) 를 STEP_S 마다."""
 
     def __init__(self, measure=None):
         self.frames: deque = deque(maxlen=int(KEEP_S / STEP_S))
@@ -323,14 +371,14 @@ class Score:
         return NONE if self.sung < SILENT * 100 else next(n for at, n in TIERS if self.total >= at)
 
 
-def _grid(frames, t0: float, n: int) -> tuple[np.ndarray, np.ndarray]:
-    m, db = np.full(n, np.nan), np.full(n, np.nan)
-    if len(frames):
-        a = np.asarray(frames, float)
-        i = np.round((a[:, 0] - t0) / STEP_S).astype(int)
-        ok = (i >= 0) & (i < n)
-        m[i[ok]], db[i[ok]] = a[ok, 1], a[ok, 2]
-    return m, db
+def _grid(frames, t0: float, n: int) -> np.ndarray:
+    """자리마다의 (높이, 크기, …같이 나는 음). 없는 자리는 nan."""
+    a = np.asarray(frames, float) if len(frames) else np.zeros((0, 3))
+    out = np.full((a.shape[1] - 1, n), np.nan)
+    i = np.round((a[:, 0] - t0) / STEP_S).astype(int)
+    ok = (i >= 0) & (i < n)
+    out[:, i[ok]] = a[ok, 1:].T
+    return out
 
 
 def _shift(x: np.ndarray, k: int) -> np.ndarray:
@@ -345,17 +393,17 @@ def _shift(x: np.ndarray, k: int) -> np.ndarray:
 
 def _credit(ref: np.ndarray, mine: np.ndarray) -> np.ndarray:
     """맞은 정도 0~1 (옥타브는 달라도 됨, 반음 안팎이면 거의 1, 3 반음이면 0). 어느 쪽이든 없으면 0."""
-    err = np.abs((mine - ref + 6) % 12 - 6)
-    return np.nan_to_num(np.clip((3.0 - err) / 2.4, 0.0, 1.0))
+    return np.nan_to_num(np.clip((3.0 - _apart(mine, ref)) / 2.4, 0.0, 1.0))
 
 
 def _sung_notes(m: np.ndarray) -> np.ndarray:
-    """음을 끌며 부르는 자리 (0.15초 넘게 음 높이가 거의 그대로). 말 · 랩에는 거의 없음."""
-    same = np.abs(np.diff(m, prepend=np.nan)) < 0.35
-    out, i = np.zeros(len(m), bool), 0
-    while i < len(m):
+    """음을 끌며 부르는 자리 (어느 목소리든 0.15초 넘게 음 높이가 거의 그대로). 말 · 랩에는 거의 없음. m: 목소리마다 한 줄."""
+    same = np.zeros(m.shape[1], bool)
+    same[1:] = (np.abs(m[:, None, 1:] - m[None, :, :-1]) < 0.35).any((0, 1))
+    out, i = np.zeros(len(same), bool), 0
+    while i < len(same):
         j = i
-        while j < len(m) and same[j]:
+        while j < len(same) and same[j]:
             j += 1
         if j - i >= 3:
             out[max(0, i - 1):j] = True
@@ -435,15 +483,17 @@ def _spill(mdb: np.ndarray, bdb: np.ndarray) -> np.ndarray:
     return np.full(len(mdb), -120.0) if best is None else np.nan_to_num(best[1], nan=-120.0)
 
 
-def score(ref, mine, on=None, back=None) -> Score | None:
+def score(ref, mine, on=None, back=None, ends=False) -> Score | None:
     """원곡 보컬과 마이크의 (때, 높이, 크기) 들 → 점수. 가사가 있는 자리만 봄 (on: _outside). 원곡 보컬이 너무 적으면 None.
     back = 반주의 크기 (스피커로 들으면 마이크에 새어 들어오므로 그만큼은 안 부른 것으로 봄).
-    노래하는 자리는 음정과 박자, 랩처럼 음을 안 끄는 자리는 박자만. 실제 노래방처럼 후하게."""
+    노래하는 자리는 음정과 박자, 랩처럼 음을 안 끄는 자리는 박자만. 실제 노래방처럼 후하게.
+    원곡에 여러 목소리가 겹친 자리는 그 가운데 하나와 맞으면 맞은 것 (voices).
+    ends = 처음 부른 소절부터 마지막으로 부른 소절까지만 ('바로 결과': 늦게 부르기 시작했거나 그만 부르고 나서 누른 몫은 안 깎음)."""
     if len(ref) < MIN_S / STEP_S:
         return None
     t0 = ref[0][0]
     n = int((ref[-1][0] - t0) / STEP_S) + 1
-    r, rdb = _grid(ref, t0, n)
+    r, rdb, *others = _grid(ref, t0, n)
     top = float(np.percentile(rdb[np.isfinite(rdb)], 95))
     if top < -45:                                            # 보컬이 없는 곡 (나누고 남은 찌꺼기뿐)
         return None
@@ -455,15 +505,15 @@ def score(ref, mine, on=None, back=None) -> Score | None:
     voice = voice & ~_outside(on, t0, n)
     if voice.sum() * STEP_S < MIN_S:
         return None
-    r = np.where(voice, r, np.nan)
-    sing = _melody(r, voice)
+    r, *others = (np.where(voice, q, np.nan) for q in (r, *others))
+    sing = _melody(np.array([r, *others]), voice)
     mine_on = np.nan_to_num(mdb, nan=-120.0) >= gate
     if back:
         mine_on &= mdb >= _spill(mdb, _grid(back, t0, n)[1]) + 7
     mdb = np.where(mine_on, mdb, np.minimum(np.nan_to_num(mdb, nan=-120.0), gate))
     m = np.where(mine_on, m, np.nan)
     shifts = {k: _shift(m, k) for k in range(-7, LAG_MAX + 6)}
-    hit = {k: _credit(r, x) for k, x in shifts.items()}
+    hit = {k: np.max([_credit(q, x) for q in (r, *others)], axis=0) for k, x in shifts.items()}
     _b, beat = _rhythm(rdb, mdb, voice, floor, gate, range(-2, LAG_MAX + 1))
     much = float((sing * np.isfinite(r)).sum())
     lag = max(beat, key=lambda k: (float((hit[k] * sing).sum()) / voice.sum() + beat[k] * (1 - 0.7 * much / voice.sum()), -abs(k - 2)))
@@ -477,9 +527,23 @@ def score(ref, mine, on=None, back=None) -> Score | None:
         best = max(range(-4, 5), key=lambda k: (float(hit[lag + k][a:b].sum()), -abs(k)))
         right[a:b] = np.max([hit[lag + best + k][a:b] for k in (0, -1, 1)], axis=0)
         tried[a:b] = np.any([np.isfinite(shifts[lag + best + k][a:b]) for k in (0, -1, 1)], axis=0)
+    if ends:
+        tune, did = sing * np.isfinite(r), []
+        for a, b in zip(go, [*go[1:], n]):
+            size, notes = float(voice[a:b].sum()), float(tune[a:b].sum())
+            on_key = float((tune * right)[a:b].sum()) / notes >= 0.55 if notes > 0.3 * size else True      # 랩은 소리를 냈는지만
+            did.append(on_key and float(sang[a:b].sum()) >= 0.5 * size)
+        if any(did) and not (did[0] and did[-1]):
+            i, j = did.index(True), len(did) - 1 - did[::-1].index(True)
+            a = t0 + (go[i] - 6) * STEP_S
+            b = t0 + (go[j] + np.nonzero(voice[go[j]:go[j + 1] if j + 1 < len(go) else n])[0][-1] + 2) * STEP_S
+            part = score([f for f in ref if a <= f[0] < b], [f for f in mine if a <= f[0] < b + 1.1], on, back and [f for f in back if a <= f[0] < b])
+            if part is not None or cover < 0.5:              # 부른 것이 너무 짧으면 None
+                return part
     w = sing * (sang & np.isfinite(r))
     heard = float((w * tried).sum())
-    p = float(np.clip(((w * right).sum() / heard - CHANCE) / (FULL - CHANCE), 0, 1)) * min(1.0, heard / max(1e-9, w.sum()) / 0.5) if heard > 0 else 0.0
+    luck = CHANCE + LUCK * float((w * tried * np.isfinite(others).sum(0)).sum()) / max(1e-9, heard) if others else CHANCE
+    p = float(np.clip(((w * right).sum() / heard - luck) / (FULL - luck), 0, 1)) * min(1.0, heard / max(1e-9, w.sum()) / 0.5) if heard > 0 else 0.0
     same, _e = _rhythm(rdb, mdb, voice, floor, gate, range(lag - 5, lag + 6))
     share = float(sing[sang].mean())                         # 노래하는 자리의 몫
     quiet = mdb[np.convolve(sounding, np.ones(17), "same") == 0]
@@ -603,7 +667,7 @@ class Session:
     MUTE_S = 8.0                                       # 연 뒤로 이만큼 0 만 오면 음소거된 것
 
     def __init__(self, tap=VocalTap, open_mic=Mic):
-        self.ref, self.mine, self.back = PitchStream(), PitchStream(), PitchStream(level)
+        self.ref, self.mine, self.back = PitchStream(voices), PitchStream(), PitchStream(level)
         self.device = ""                               # 듣는 장치 (화면이 넣음)
         self.key = 0                                   # 옮긴 음정 (반음)
         self._keys: deque = deque([(0.0, 0)], maxlen=200)      # (들리기 시작한 때, 음정)
@@ -626,7 +690,7 @@ class Session:
     def start(self, mic_name: str) -> bool:
         self.stop()
         self.error, self.live, self.since = "", None, time.monotonic()
-        self.ref, self.mine, self.back = PitchStream(), PitchStream(), PitchStream(level)       # 앞의 스레드가 끝나는 중일 수 있으므로 새것으로
+        self.ref, self.mine, self.back = PitchStream(voices), PitchStream(), PitchStream(level)       # 앞의 스레드가 끝나는 중일 수 있으므로 새것으로
         try:
             self._mic = self._open_mic(mic_name)
         except Exception as e:  # noqa: BLE001 - 빠짐 · 권한 없음 · 다른 앱이 독점
@@ -698,19 +762,19 @@ class Session:
             self.key = key
             self._keys.append((time.monotonic() + 0.15, key))      # 엔진이 설정을 읽고 바꿀 때까지
 
-    def heard(self, frames) -> list[tuple[float, float, float]]:
+    def heard(self, frames) -> list[tuple[float, ...]]:
         """원곡 보컬을 그때 들린 음정으로 (키를 옮겨 부르면 그 음이 맞는 음)."""
         out, keys, i = [], list(self._keys), 0
-        for t, m, d in frames:
+        for t, m, d, *more in frames:
             while i + 1 < len(keys) and keys[i + 1][0] <= t:
                 i += 1
-            out.append((t, m + keys[i][1], d))
+            out.append((t, m + keys[i][1], d, *(q + keys[i][1] for q in more)))
         return out
 
-    def result(self, a: float, b: float) -> Score | None:
-        """a ~ b 사이에 들린 것의 점수."""
+    def result(self, a: float, b: float, ends: bool = False) -> Score | None:
+        """a ~ b 사이에 들린 것의 점수. ends = 그 안에서 부른 데만 (score)."""
         return score(self.heard(f for f in list(self.ref.frames) if a <= f[0] < b), [f for f in list(self.mine.frames) if a <= f[0] < b + 1.1],
-                     list(self.on), [f for f in list(self.back.frames) if a <= f[0] < b])
+                     list(self.on), [f for f in list(self.back.frames) if a <= f[0] < b], ends)
 
 
 class Rounds:

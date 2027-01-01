@@ -219,6 +219,7 @@ class WallpaperPage(QWidget):
         self.view.itemClicked.connect(lambda it: self.choose(self.shown[self.view.row(it)]))
         self.view.currentRowChanged.connect(lambda _r: self._buttons())
         win.backdrop.status.connect(lambda t: self.set_status(t))
+        win.backdrop.engine_changed.connect(lambda: self.tab_changed())
         self._labels()
         self._buttons()
         self._show_current()
@@ -262,18 +263,18 @@ class WallpaperPage(QWidget):
         self.spacer.setVisible(view)
         win.set_viewing(view)
         win.fold_handle.set_folded(view)
-        win.fold_handle.setVisible(win.backdrop.active and win.tabs.currentIndex() == win._wall_tab)
+        win.fold_handle.setVisible(win.backdrop.shown and win.tabs.currentIndex() == win._wall_tab)
         self._glass()
 
     def viewing(self) -> bool:
         """지금 배경만 보여야 하는지 (월페이퍼 탭이고, 배경이 깔려 있고, 접어 둠)."""
         b, win = self.win.backdrop, self.win
-        return bool(prefs()["view"]) and b.active and b.here and win.tabs.currentIndex() == win._wall_tab
+        return bool(prefs()["view"]) and b.shown and win.tabs.currentIndex() == win._wall_tab
 
     def _glass(self):
         b = self.win.backdrop
-        self.win.lyrics.set_glass(b.active and b.here)
-        self.win.set_glass(b.active and b.here, 0 if self.viewing() else self.tint.value(), self.card.value())
+        self.win.lyrics.set_glass(b.shown)
+        self.win.set_glass(b.shown, 0 if self.viewing() else self.tint.value(), self.card.value())
 
     @staticmethod
     def engine_dir():

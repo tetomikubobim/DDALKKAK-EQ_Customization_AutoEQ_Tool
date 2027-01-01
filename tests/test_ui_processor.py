@@ -2018,8 +2018,9 @@ def test_lyrics_page():
         w.tabs.setCurrentIndex(w._lyrics_tab)
         # 자동 싱크: 다른 가사와 비교는 곡마다 한 번, 보컬(스템)이 있으면 그것이 우선, 직접 맞춘 곡은 손 뗌
         from app.core import lyrics_sync as ls_
-        assert not hasattr(p, "act_sync") and not p.act_vocal.isChecked() and "스템 필요" in p.act_vocal.text(), "보컬은 기본 끔"
-        p.act_vocal.setChecked(True)
+        assert not hasattr(p, "act_sync") and not p.btn_vocal.isChecked() and p.btn_vocal.isVisible(), "보컬은 기본 끔"
+        p.btn_vocal.click()
+        assert lp.prefs()["vsync"] is True
         asked, old_check, old_vo, old_delay = [], p.finder.check_sync, ls_.vocal_offset, w.stems.delay_s
         p.finder.check_sync = lambda t, r: asked.append(t.key)
         try:
@@ -2047,12 +2048,19 @@ def test_lyrics_page():
             p.finder._sync_out.append((p.track, 2.0, 3, 3))
             p.poll()
             assert p.offset == 0.4, "보컬로 맞춘 곡은 비교 결과로 안 바꿈"
+            p.btn_vocal.click()                                  # 끄면 보컬로 맞춘 값도 안 씀, 켜면 다시
+            assert p.offset == 1.2 and p.offset_lb.text() == "+1.2초" and "꺼서" in p.offset_lb.toolTip()
+            p.set_result(p.finder.store.get(p.track))
+            assert p.offset == 1.2, "곡을 다시 틀어도"
+            p.btn_vocal.click()
+            assert p.offset == 0.4 and p.offset_lb.text() == "+0.4초"
             p.nudge(0.5)
             assert p.finder.store.offset_by(p.track) == "user" and "직접 맞춘 곡" in p.offset_lb.toolTip()
         finally:
             p.finder.check_sync, ls_.vocal_offset, w.stems.delay_s = old_check, old_vo, old_delay
             w.stems.helper.vocal.clear()
-            p.act_vocal.setChecked(False)
+            lp.put(vsync=None)
+            p.vsync_changed()
         state(11.0)
         p.offset = 0.0
         p.finder.store.set_offset(p.track, 0.0, by="")
@@ -2613,6 +2621,66 @@ def test_wallpaper_page():
         wp.steam_dir = steam
         from app.core import ui_prefs
         ui_prefs.put("wallpaper", {})
+
+
+def test_wallpaper_engine_off():
+    """월페이퍼 엔진이 꺼지면 멈춘 그림 대신 기본 테마 · 켜지면 저절로 다시 · 꺼지는 중인 엔진을 다시 켜지 않음."""
+    from app.core import wallpapers as wp
+    from app.ui import backdrop as bd, wallpaper_page as wpg
+    eng = _fake_engine(TMP / "steam3")
+    run, alive, opened = [True], [True], []
+    names = ("running_exe", "open_window", "alive", "close", "place", "set_hit")
+    keep = {n: getattr(bd.we, n) for n in names}
+    keep2 = wp.steam_dir, bd.supported, bd.set_see_through, bd.client_rect
+    wp.steam_dir = lambda: None
+    bd.we.running_exe = lambda _d: Path("wallpaper64.exe") if run[0] else None
+    bd.we.open_window = lambda *_a: (opened.append(1), alive.__setitem__(0, True), 77)[2]
+    bd.we.alive = lambda _h: alive[0]
+    bd.we.close = bd.we.place = bd.we.set_hit = lambda *_a, **_k: None
+    bd.supported, bd.set_see_through, bd.client_rect = lambda: True, lambda *_a: None, lambda _h: (0, 0, 0, 0)
+    try:
+        w = pw.ProcessorWindow()
+        p, b = w.wall_page, w.backdrop
+        assert p.set_engine(str(eng))
+        _wait(lambda: p._box is None)
+        w.show()
+        w.tabs.setCurrentIndex(w._wall_tab)
+        p.choose(next(x for x in p.shown if x.needs_engine))
+        _wait(lambda: b.we_hwnd == 77)
+        b._watch.stop()                                          # 1초마다 보는 것을 손으로
+        b._opened_at -= 60
+        assert b.shown and w._glass is not None and w.fold_handle.isVisible()
+        p.set_folded(True)
+        assert w._viewing
+        alive[0] = False                                         # 창이 먼저 닫히고
+        b._check_engine()
+        assert len(opened) == 1, "꺼지는 중일 수 있어 바로 안 엶"
+        run[0] = False                                           # 엔진도 꺼짐
+        b._check_engine()
+        assert not b.shown and w._glass is None and b.win.isHidden() and not w.fold_handle.isVisible()
+        assert not w._viewing and p.top_card.isVisible() and "기본 테마" in p.status_lb.text() and not p.btn_start.isHidden()
+        w.tabs.setCurrentIndex(0)
+        w.tabs.setCurrentIndex(w._wall_tab)
+        b._check_engine()
+        assert w._glass is None and b.win.isHidden() and b.active, "탭을 옮겨도 그대로, 고른 것은 기억"
+        run[0] = True
+        b._check_engine()
+        _wait(lambda: b.we_hwnd == 77)
+        b._watch.stop()
+        assert len(opened) == 2 and b.shown and w._glass is not None and w._viewing and p.btn_start.isHidden(), "접어 둔 것도 그대로"
+        run[0] = alive[0] = False                                # 연 지 얼마 안 돼 엔진이 꺼져도 '다시 골라 주세요'가 아님
+        b._check_engine()
+        assert not b.shown and not b._failed
+        p.set_on(False)
+        assert not b.active and w._glass is None
+        w.hide()
+        b.shutdown()
+        w.tray.shutdown()
+    finally:
+        for n, f in keep.items():
+            setattr(bd.we, n, f)
+        wp.steam_dir, bd.supported, bd.set_see_through, bd.client_rect = keep2
+        pw.ui_prefs.put("wallpaper", {})
 
 
 def test_stems():
@@ -4361,7 +4429,27 @@ def test_karaoke():
         assert shots[0] != shots[1] != shots[2], "부른 만큼 색이 바뀜"
         v.letters, v.clock = keep_letters, clock
         v._settle()
-        # 키네틱: 부른 만큼 글자가 진해짐 (지금 줄만)
+        # 키네틱은 노래방에서 안 씀: 켜 두었어도 기본 화면, 단추와 메뉴는 숨김
+        assert p.chk_art.isHidden() and not p.theme_menu.menuAction().isVisible() and p.stack.currentWidget() is p.view
+        p.chk_art.setChecked(True)
+        assert p.stack.currentWidget() is p.view and not p.art_here()
+        # 보컬 싱크: 노래방에서는 안 골랐으면 켜짐, 끄면 글자로 맞추지도 않음
+        assert p.btn_vocal.isChecked() and p.vocal_on()
+        lag, k.letters.lag = k.letters.lag, lambda *_a: (-1.0, 6)
+        p.finder.store.set_offset(p.track, 0.0, by="")
+        p.offset, p._sync = 0.0, p._sync_state("")
+        p.btn_vocal.click()
+        p._sync_poll()
+        assert p.offset == 0 and p.finder.store.offset_by(p.track) == "", "꺼 두면 그대로"
+        p.btn_vocal.click()
+        p._sync_poll()
+        assert p.offset == 1.0 and p.finder.store.offset_by(p.track) == "vocal"
+        p.btn_vocal.click()
+        assert p.offset == 0
+        k.letters.lag = lag
+        p.finder.store.set_offset(p.track, 0.0, by="")
+        lp.put(vsync=None)
+        p.vsync_changed()
         t0 = v.rows[v.index].t
         assert 0 <= p.stage.fill(t0) <= 1 and p.stage.fill(99.0) is None
         fill = p.stage.fill
@@ -4425,7 +4513,7 @@ def test_karaoke():
             k.poll(W.state, at)
         good, let, outs = karaoke.Score(90, 90, 90, 95), karaoke.let_out, []
         karaoke.let_out = outs.append
-        k.session.result = lambda a, b: good
+        k.session.result = lambda a, b, ends=False: good
         k.session.live, k.rounds = good, karaoke.Rounds()
         now = time.monotonic()
         play("곡", 1.0, True, now)
@@ -4585,6 +4673,8 @@ def test_karaoke():
         assert p.watcher.running and p._poll.isActive(), "다른 탭에 가도 계속"
         k.btn.click()
         assert not p.view.flow and not p.stage.lead and p.stage.fill(t0) is None
+        assert not p.chk_art.isHidden() and p.stack.currentWidget() is p.stage and not p.btn_vocal.isChecked(), "끄면 고른 대로"
+        p.chk_art.setChecked(False)
         assert not k.on and k.isHidden() and w.setup.key == 0 and "StemSplit" not in chains_txt() and FakeMic.open == 0 and not p.watcher.running and w.setup.mr == 0
         assert k.scores.isHidden()
         # 켠 채로 끄면 보컬이 돌아옴, 갑자기 꺼졌어도 다음에 켤 때
@@ -4763,7 +4853,7 @@ def test_karaoke_trouble():
             k.poll(W.state, at)
         k.mic_cb.setCurrentIndex(1)
         k._mic_picked()
-        k.session.result = lambda a, b: good
+        k.session.result = lambda a, b, ends=False: good
         k.rounds, now = karaoke.Rounds(), time.monotonic()
         k.session.live = good
         play("곡", 5.0, True, now)
@@ -4921,6 +5011,114 @@ def test_phone_remote():
         rm.start, lw.start, lw.stop = real
         ui_prefs.put(rm.PREF, False)
         _gone(w)
+
+
+def test_vst_files():
+    """플러그인이 쓰는 폴더를 재생할 때 못 읽음: 블록에 글과 버튼 · 편집 창을 닫으면 한 번 물어봄 · 허용하면 다시 적용."""
+    import base64
+    from app.core import vst_files as V
+    w = _fresh()
+    chunk = base64.b64encode(b"state").decode()
+    bad, allowed, asked, answer = [r"C:\me\Documents\profile-1"], [], [], [QMessageBox.StandardButton.No]
+    keep = V.unreadable, V.allow, pw.QMessageBox.question, w.apply, pw.toast
+    applied = []
+    V.unreadable = lambda c, _plugin="": list(bad) if c == chunk else []
+    V.allow = lambda files: (allowed.append(list(files)), bad.clear(), [])[2]
+    pw.QMessageBox.question = staticmethod(lambda *a, **k: (asked.append(a[2]), answer[0])[1]
+                                           if a[1] == "플러그인 파일을 읽을 수 없어요" else QMessageBox.StandardButton.No)   # 다른 창의 질문은 안 셈
+    pw.ui_prefs.put("vst_files_skip", [])
+
+    def wait():
+        for _ in range(100):
+            app.processEvents()
+            if not w._vst_scan and w.ed_vst_allow.isEnabled():
+                break
+            time.sleep(0.02)
+    try:
+        b = w.add_block("vst", name="MIMO", path=r"C:\p\M.vst3", kind="VST3", layout=0, chunk="")
+        wait()
+        assert w.ed_vst_files.isHidden() and w.ed_vst_allow.isHidden() and not asked
+        w.editor_finished(b, f"name\tMIMO\nstate\t{chunk}\n")
+        wait()
+        assert len(asked) == 1 and "profile-1" in asked[0] and not allowed, asked
+        assert "profile-1" in w.ed_vst_files.text() and not w.ed_vst_allow.isHidden()      # '아니요' 여도 블록에는 남음
+        w.editor_finished(b, f"name\tMIMO\nstate\t{chunk}\n")
+        wait()
+        assert len(asked) == 1, "같은 폴더는 다시 안 물어봄"
+        w.apply = lambda *a, **k: applied.append(1)
+        w.ed_vst_allow.click()
+        wait()
+        assert allowed == [[r"C:\me\Documents\profile-1"]] and applied and w.ed_vst_files.isHidden() and w.ed_vst_allow.isHidden()
+        # 물어볼 때 '예' → 바로 허용
+        bad.append(r"C:\me\Documents\profile-2")
+        answer[0] = QMessageBox.StandardButton.Yes
+        w.editor_finished(b, f"name\tMIMO\nstate\t{chunk}\n")
+        wait()
+        for _ in range(20):
+            app.processEvents()
+            time.sleep(0.02)
+        assert len(asked) == 2 and allowed[-1] == [r"C:\me\Documents\profile-2"] and w.ed_vst_files.isHidden()
+        # 그룹 안의 플러그인에도 글과 버튼
+        bad.append(r"C:\me\Documents\profile-3")
+        w._vst_files.clear()
+        g = w.add_block("group")
+        g.children.append(chains.Block.new("vst", name="in", path=r"C:\p\M.vst3", kind="VST3", layout=0, chunk=chunk))
+        w._show_detail()
+        wait()
+        from PySide6.QtWidgets import QLabel, QPushButton
+        box = w.editors["group"]
+        assert any("profile-3" in x.text() for x in box.findChildren(QLabel))
+        assert any(x.text() == "읽을 수 있게 하기" for x in box.findChildren(QPushButton))
+    finally:
+        V.unreadable, V.allow, pw.QMessageBox.question, _a, pw.toast = keep
+        w.__dict__.pop("apply", None)
+
+
+def test_vst_silence_notice():
+    """VST 를 거치며 소리가 사라지면 한 줄 · 바이패스 버튼 · 닫으면 VST 가 바뀔 때까지 다시 안 뜸 · 소리가 나면 저절로 없어짐."""
+    w = _fresh()
+    dead = engine_ctl.MeterLevels(2, 48000, [0.3, 0.3], [0.0, 0.0], 0, 5)
+    live = engine_ctl.MeterLevels(2, 48000, [0.3, 0.3], [0.2, 0.2], 0, 5)
+    now, lv = [100.0], [dead]
+    w._meter_reader.read = lambda _g: lv[0]
+    w._run_bg = lambda _fn, _done: None
+    keep, pw.time.monotonic = pw.time.monotonic, lambda: now[0]
+
+    def play(x, sec):
+        lv[0] = x
+        for _ in range(int(sec * 10)):
+            now[0] += 0.1
+            w._tick_meter()
+    try:
+        play(dead, 5)
+        assert w.gone.isHidden(), "VST 가 없으면 안 알림"
+        b = w.add_block("vst", name="Silent", path=r"C:\p\S.vst3", kind="VST3", layout=0, chunk="")
+        play(live, 1)
+        play(dead, 2)
+        assert w.gone.isHidden(), "3초는 지켜봄"
+        play(dead, 2)
+        assert not w.gone.isHidden() and "Silent" in w.gone_lb.text()
+        play(live, 0.2)
+        assert w.gone.isHidden()
+        play(dead, 4)
+        w._gone_dismiss()
+        play(dead, 4)
+        assert w.gone.isHidden(), "닫으면 그대로"
+        b.params["name"] = "Other"
+        play(dead, 1)
+        assert not w.gone.isHidden()
+        w.setup.mr = 0.5                                        # 노래방: 소리가 몇 초 늦게 나옴
+        play(live, 0.2)
+        play(dead, 8)
+        assert w.gone.isHidden()
+        w.setup.mr = 0.0
+        play(dead, 1)
+        w.btn_gone.click()
+        assert w.setup.vst_bypass
+        play(dead, 4)
+        assert w.gone.isHidden(), "바이패스 중에는 안 알림"
+    finally:
+        pw.time.monotonic = keep
 
 
 def test_phone_setup_dialog():

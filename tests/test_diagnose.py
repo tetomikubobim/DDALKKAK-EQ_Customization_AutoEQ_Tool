@@ -128,6 +128,10 @@ def test_sound():
     assert c.state == D.BAD and c.fix == "restart" and "독점" in c.how
     c = got(Fake(sound={B: {"peak": 0.2}}))["소리 길"]
     assert (c.state, c.fix, c.arg) == (D.WARN, "connect", B)
+    silent = Fake(sound={A: {"peak": 0.0, "engine": 0.5, "out": 0.0}})
+    c = got(silent, vsts=["Room"])["소리 길"]
+    assert c.state == D.BAD and "Room" in c.text and "바이패스" in c.how, "엔진에 들어온 소리가 VST 에서 사라짐"
+    assert got(silent)["소리 길"].state == D.WARN and got(Fake(sound=PLAY), vsts=["Room"])["소리 길"].state == D.OK
     c = got(Fake(sound={A: {"engine": 0.5, "out": 2.0}}))["크기"]
     assert c.state == D.WARN and "6.0 dB" in c.text
     assert "7번" in got(Fake(sound={A: {"engine": 0.5, "out": 0.5, "clips": 7}}))["크기"].text

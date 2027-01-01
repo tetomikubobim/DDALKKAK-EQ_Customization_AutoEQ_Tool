@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (QGraphicsDropShadowEffect, QMainWindow, QWidget, 
                                QListWidgetItem, QMessageBox, QComboBox, QPlainTextEdit, QFileDialog, QMenu, QLabel,
                                QLineEdit, QSplitter, QToolButton, QDialog, QScrollArea, QInputDialog)
 
-from ..core import auto_mode, chains, engine_ctl, llm, paths, ui_prefs
+from ..core import auto_mode, chains, engine_ctl, llm, paths, ui_prefs, vst_files
 from ..core.cpu_floor import CpuFloor
 from ..core.export import equalizer_apo_text
 from ..core.filters import Biquad
@@ -225,6 +225,9 @@ class ProcessorWindow(QMainWindow):
         self._measuring = False                # 라우드니스 보정을 소음계로 맞추는 중 (그동안 보정 끔)
         self._editor = None
         self._adding = False
+        self._vst_files = {}              # 플러그인 설정 → (살펴본 때, 재생할 때 못 읽는 파일 · 폴더)
+        self._vst_scan = set()
+        self._vst_opened = set()               # 엔진이 읽을 수 있는지 살펴본 플러그인 파일
         self._filling = False
         self._folded: set[str] = set(ui_prefs.get("folded_groups", []) or [])   # 접어 둔 그룹 (블록 id)
         self._history: list[tuple[str, dict]] = []   # 되돌리기: (적용한 설정, 쓰던 개인화 프로필의 필터)
@@ -296,6 +299,28 @@ class ProcessorWindow(QMainWindow):
         self._dev_gen = 0
         self._dev_reading = False
         root.addWidget(self.notice)
+
+        # ---- VST 를 거치며 소리가 사라질 때 한 줄 (인증이 끝남 · 파일을 못 읽음 — 플러그인은 오류를 안 내고 조용하기만 함) ----
+        self.gone = QFrame()
+        self.gone.setObjectName("notice")
+        self.gone_lb = StatusLine(theme.ORANGE, bold=True)
+        self.btn_gone = role(QPushButton("VST/DSP 바이패스"), "soft")
+        self.btn_gone.setToolTip("VST 와 DSP 를 모두 빼고 들어요. 소리가 나면 VST 때문이에요")
+        self.btn_gone.clicked.connect(lambda: self.chk_bypass.setChecked(True))
+        btn_gone_off = role(QPushButton("✕"), "ghost")
+        btn_gone_off.setObjectName("cardBtn")
+        btn_gone_off.setToolTip("닫기")
+        btn_gone_off.setAccessibleName("닫기")
+        btn_gone_off.clicked.connect(self._gone_dismiss)
+        gl = button_row(self.gone_lb, self.btn_gone, btn_gone_off, stretch=False)
+        gl.setContentsMargins(theme.SP3, 4, 6, 4)
+        gl.setStretch(0, 1)
+        self.gone.setLayout(gl)
+        self.gone.hide()
+        self._gone_watch = vst_files.Vanishing()
+        self._gone_guid = ""                             # 마지막으로 본 장치
+        self._gone_off: list[str] = []                   # 닫았을 때 걸려 있던 VST (달라지면 다시 알림)
+        root.addWidget(self.gone)
 
         self.pages = QStackedWidget()
         mid = QHBoxLayout()
@@ -838,6 +863,13 @@ class ProcessorWindow(QMainWindow):
         lay.addWidget(hint("편집 창을 닫으면 그 상태가 저장돼요. 채널은 플러그인과 장치에 맞춰 알아서 잡아요."))
         self.ed_vst_msg = status_label(theme.ORANGE, bold=False)
         lay.addWidget(self.ed_vst_msg)
+        self.ed_vst_files = status_label(theme.ORANGE, bold=False)
+        lay.addWidget(self.ed_vst_files)
+        self.ed_vst_allow = QPushButton("읽을 수 있게 하기")
+        self.ed_vst_allow.setToolTip(self.ALLOW_TIP)
+        self.ed_vst_allow.hide()
+        lay.addLayout(button_row(self.ed_vst_allow, None))
+        self.ed_vst_allow.clicked.connect(lambda: self.allow_vst_files(self._block()))
         self.ed_vst_edit.clicked.connect(lambda: self.edit_plugin())
         self.ed_vst_swap.clicked.connect(lambda: self.show_swap_menu())
         self.chk_vst_live.toggled.connect(lambda on: ui_prefs.put("vst_live", bool(on)))
@@ -2241,6 +2273,8 @@ class ProcessorWindow(QMainWindow):
             if self._editor is None:
                 self.ed_vst_msg.setText("" if p.get("chunk") or not p.get("path") else
                                         "저장된 설정이 없어서 플러그인 기본값으로 돌아요 — '편집 창'에서 맞추고 닫으면 저장돼요.")
+            self._show_vst_files(b)
+            self._scan_vst_files(b)
         elif k == "convolution":
             self.ed_conv_lb.set_full(p.get("file") or "파일을 고르세요")
             self.ed_conv_lb.setToolTip(p.get("source") or p.get("file") or "")
@@ -2348,6 +2382,18 @@ class ProcessorWindow(QMainWindow):
             v.addLayout(button_row(lb, swap, None, ed))
             if not x.params.get("chunk"):
                 v.addWidget(hint("저장된 설정이 없어서 플러그인 기본값으로 돌아요 — '편집 창'에서 맞추고 닫으면 저장돼요."))
+            files = self._vst_bad(x)
+            if files:
+                msg = status_label(theme.ORANGE, bold=False)
+                msg.setText(self._vst_files_text(files))
+                msg.setToolTip("\n".join(files))
+                v.addWidget(msg)
+                if not all(map(vst_files.is_remote, files)):
+                    go = QPushButton("읽을 수 있게 하기")
+                    go.setToolTip(self.ALLOW_TIP)
+                    go.clicked.connect(lambda _c=False, x=x: self.allow_vst_files(x))
+                    v.addLayout(button_row(go, None))
+            self._scan_vst_files(x)
         else:
             lb = name_label(x.label())
             role(lb, "hint")
@@ -2801,9 +2847,12 @@ class ProcessorWindow(QMainWindow):
         layout = upmix_layout(info["channels"], dev_ch)
         params = dict(name=info["name"] or engine_ctl.plugin_display_name(src), path=path, kind=info["kind"],
                       layout=layout, source=str(src) if path != str(src) else "")
-        if target is not None and target.kind == "vst":      # 블록은 그대로, 플러그인만 바꿈 (이전 설정은 버림)
+        if target is not None and target.kind == "vst":      # 블록은 그대로, 플러그인만 바꿈 (이전 설정은 버림 — 같은 플러그인의 새 버전이면 그대로)
+            old = Path(target.params.get("path") or "")
+            newer = old.name.lower() == Path(path).name.lower() and str(old).lower() != path.lower()
             target.params.update(params)
-            target.params["chunk"] = ""
+            if not newer:
+                target.params["chunk"] = ""
             self.apply_lb.setText("")
             self._relabel()
             self._show_detail()
@@ -2884,6 +2933,131 @@ class ProcessorWindow(QMainWindow):
         self.ed_vst_msg.setText("")
         if changed:
             self._changed(f"{b.params.get('name', '')} 설정을 저장하고 적용했어요")
+        self._scan_vst_files(b, ask=True)
+
+    # ---------- 플러그인이 쓰는 파일을 재생할 때 읽을 수 있는지 ----------
+    ALLOW_TIP = "이 파일 · 폴더만 Windows 오디오 서비스가 읽을 수 있게 해요 (읽기만). 파일은 옮기거나 바꾸지 않아요."
+
+    def _vst_bad(self, b) -> list[str]:
+        """마지막으로 살펴본, 재생할 때 못 읽는 파일 · 폴더."""
+        return self._vst_files.get(self._vst_key(b), (0, []))[1]
+
+    @staticmethod
+    def _vst_key(b) -> tuple[str, str]:
+        return b.params.get("path", ""), b.params.get("chunk", "")
+
+    @staticmethod
+    def _vst_file(path: str) -> str:
+        """플러그인 파일 (묶음이면 묶음 폴더). 프리셋 안의 상대 경로는 앱이 복사해 둔 것이라 안 봄."""
+        return str(engine_ctl._vst_bundle(Path(path))) if path and Path(path).is_absolute() else ""
+
+    def _open_plugins(self):
+        """걸려 있는 플러그인을 엔진이 읽을 수 있게 (새로 보이는 것만, 뒤에서). 고친 게 있으면 다시 적용해서 엔진이 새로 열게."""
+        new = {b.params.get("path", "") for _c, b in self.setup.blocks("vst")} - self._vst_opened - {""}
+        if not new:
+            return
+        self._vst_opened |= new
+
+        def work():
+            bad = [p for p in map(self._vst_file, new) if p and not vst_files.readable(p)]
+            return len(bad) - len(vst_files.allow(bad)) if bad else 0
+        self._run_bg(work, lambda fixed, _err: self.apply(quiet=True) if fixed else None)
+
+    # ---------- VST 를 거치며 소리가 사라지는지 ----------
+    def live_vsts(self, guid: str) -> list[str]:
+        """이 장치에 지금 걸린 VST 이름들."""
+        s = self.setup
+        if not s.enabled or s.vst_bypass or s.raw_ab:
+            return []
+        return [b.params.get("name", "") for c, b in s.blocks("vst", enabled_only=True)
+                if b.params.get("path") and (not c.device or c.device.lower() == (guid or "").lower())]
+
+    def _watch_gone(self, guid: str, lv):
+        if lv is None:
+            self._gone_watch.reset()
+        names = self.live_vsts(guid) if lv is not None else []
+        # 스템 분리 · 노래방은 소리를 몇 초 늦춰서 재생을 시작할 때 원래 조용함
+        late = bool(self.setup.mr) or bool(self.setup.stems_for(self.setup.chain_for(guid)))
+        secs = self._gone_watch.feed(time.monotonic(), lv.inp, lv.out) if lv is not None else 0.0
+        on = bool(names) and names != self._gone_off and secs >= (12 if late else 3)
+        if on:
+            self.gone_lb.setText(f"소리가 VST 를 거치면서 사라지고 있어요: {', '.join(names[:3])}. 인증이나 쓰는 파일을 확인해 보세요.")
+        on = on and not self._viewing
+        if on == self.gone.isHidden():
+            self.gone.setVisible(on)
+
+    def _gone_dismiss(self):
+        self._gone_off = self.live_vsts(self._gone_guid)
+        self.gone.hide()
+
+    @staticmethod
+    def _vst_files_text(files: list[str]) -> str:
+        names = ", ".join(Path(p).name for p in files[:3]) + (f" 밖에 {len(files) - 3}개" if len(files) > 3 else "")
+        text = f"이 플러그인이 쓰는 파일이나 폴더를 재생할 때 읽을 수 없어요: {names}\n소리가 안 나거나 효과가 빠질 수 있어요."
+        if all(map(vst_files.is_remote, files)):
+            text += " 네트워크 드라이브에 있어서 그래요 — 이 PC 로 복사한 뒤 편집 창에서 다시 골라 주세요."
+        return text
+
+    def _show_vst_files(self, b):
+        files = self._vst_bad(b)
+        self.ed_vst_files.setText(self._vst_files_text(files) if files else "")
+        self.ed_vst_files.setToolTip("\n".join(files))
+        self.ed_vst_allow.setVisible(bool(files) and not all(map(vst_files.is_remote, files)))
+
+    def _scan_vst_files(self, b, ask: bool = False):
+        """따로 스레드에서 살펴보고, 달라졌으면 화면을 다시. ask: 편집 창을 막 닫음 → 못 읽는 게 있으면 물어봄."""
+        chunk = self._vst_key(b)
+        at, old = self._vst_files.get(chunk, (None, []))
+        if not any(chunk) or (not ask and (chunk in self._vst_scan or (at is not None and time.monotonic() - at < 3))):
+            return
+        self._vst_scan.add(chunk)
+
+        def done(files, _err):
+            self._vst_scan.discard(chunk)
+            files = files or []
+            while len(self._vst_files) > 50:                # 편집할 때마다 늘지 않게
+                self._vst_files.pop(next(iter(self._vst_files)))
+            self._vst_files[chunk] = (time.monotonic(), files)
+            if self._vst_key(b) != chunk or not any(x is b for _c, x in self.setup.blocks()):
+                return                                      # 그 사이에 바꾸거나 지움
+            if files != old:
+                self._show_detail()
+            if ask and files:
+                self._ask_vst_files(b, files)
+        self._run_bg(lambda: vst_files.unreadable(chunk[1], self._vst_file(chunk[0])), done)
+
+    def _ask_vst_files(self, b, files: list[str]):
+        skip = ui_prefs.get("vst_files_skip", []) or []
+        if all(p in skip for p in files):                   # 전에 '아니요' 라고 함 (블록에 글은 남아 있음)
+            return
+        title, text = "플러그인 파일을 읽을 수 없어요", self._vst_files_text(files) + "\n\n" + "\n".join(files[:5])
+        if all(map(vst_files.is_remote, files)):
+            QMessageBox.warning(self, title, text)
+        elif QMessageBox.question(self, title, text + "\n\n지금 읽을 수 있게 할까요?\n" + self.ALLOW_TIP) \
+                == QMessageBox.StandardButton.Yes:
+            self.allow_vst_files(b)
+            return
+        ui_prefs.put("vst_files_skip", (skip + [p for p in files if p not in skip])[-50:])
+
+    def allow_vst_files(self, b):
+        files = self._vst_bad(b) if b is not None else []
+        if not files:
+            return
+        chunk = self._vst_key(b)
+        self.ed_vst_allow.setEnabled(False)
+
+        def done(left, err):
+            self.ed_vst_allow.setEnabled(True)
+            left = files if err is not None else left
+            self._vst_files[chunk] = (time.monotonic(), left)
+            self._show_detail()
+            if left:
+                QMessageBox.warning(self, "플러그인 파일", "이 파일이나 폴더는 읽을 수 있게 하지 못했어요:\n" + "\n".join(left[:5]) +
+                                    "\n\nC:\\ 아래에 새 폴더를 만들어 복사한 뒤, 편집 창에서 다시 골라 주세요.")
+            if len(left) < len(files):
+                self.apply(quiet=True)                      # 설정을 다시 써야 엔진이 플러그인을 새로 열고 파일을 읽음
+                toast(self, "이제 읽을 수 있어요")
+        self._run_bg(lambda: vst_files.allow(files), done)
 
     # ================= 적용 =================
     def _changed(self, msg: str = ""):
@@ -3001,6 +3175,7 @@ class ProcessorWindow(QMainWindow):
                 self.apply(quiet=True)
             else:
                 self._kick_engine_graph()                  # 저장이 끝났으니 엔진으로 그래프 재기
+                self._open_plugins()
             self.tray.refresh_tip()
         self._run_bg(job, done)
         return True
@@ -3968,10 +4143,12 @@ class ProcessorWindow(QMainWindow):
 
     def _tick_meter(self):
         try:
-            lv = next((x for x in map(self._meter_reader.read, self._meter_devices()) if x is not None), None) \
-                if self.info.installed else None
+            guid, lv = next(((g, x) for g, x in ((g, self._meter_reader.read(g)) for g in self._meter_devices()) if x is not None),
+                            ("", None)) if self.info.installed else ("", None)
         except (OSError, ValueError):
-            lv = None
+            guid, lv = "", None
+        self._gone_guid = guid or self._gone_guid
+        self._watch_gone(guid, lv)
         self.meter_lb.setText("입력" if self.meter.show_input else "출력")
         if lv is None and self.info.installed:
             if self.engine_outdated():

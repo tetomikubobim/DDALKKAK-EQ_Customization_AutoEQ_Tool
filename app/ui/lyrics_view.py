@@ -242,13 +242,13 @@ class LyricsView(QWidget):
             y += r.h + px * 0.72
 
     def _target(self) -> float:
-        """지금 줄이 화면의 40 % 높이 (작은 창은 가운데)에 오는 스크롤 위치."""
+        """지금 줄이 화면 정가운데에 오는 스크롤 위치 (노래방은 띠 자리)."""
         if not self.rows:
             return 0.0
         if self.flow:
             return self._flow_y(self.clock()) - self.height() * self._band_at()
         r = self.rows[max(0, self.index)]
-        return r.y + r.h / 2 - self.height() * (0.5 if self.mini else 0.40)
+        return r.y + r.h / 2 - self.height() * 0.5
 
     def _band_at(self) -> float:
         """띠의 자리 (화면 높이의 몇 배)."""
@@ -335,7 +335,7 @@ class LyricsView(QWidget):
         if self.flow and not self._hold:
             self._to = self._pos
         to = self._to - e.angleDelta().y() * 0.9
-        self._go(max(-self.height() * 0.4, min(last.y + last.h - self.height() * 0.5, to)))
+        self._go(max(-self.height() * 0.5, min(last.y + last.h - self.height() * 0.5, to)))
         self._hold = time.monotonic() + MANUAL_S
         self._timer.setInterval(16)
         self.update()

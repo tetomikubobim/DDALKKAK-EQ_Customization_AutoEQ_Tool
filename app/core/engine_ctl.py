@@ -25,7 +25,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import paths
+from . import paths, vst_files
 
 SETUP_EXE = "DdkSetup.exe"
 ASIO_DLL = "DdkAsio.dll"                  # ASIO 드라이버를 감싸는 DLL (GPLv3 — engine/asio)
@@ -903,6 +903,7 @@ def import_preset(src: Path, info: EngineInfo | None = None, name: str | None = 
                     pass
                 if cmd == "VSTPlugin":
                     if _service_readable(target) and target.exists():
+                        open_plugin(_vst_bundle(target))
                         out_lines.append(line)              # Program Files 등: 서비스가 읽을 수 있음
                         continue
                     bundle = _vst_bundle(target)
@@ -1188,15 +1189,36 @@ def plugin_display_name(p: Path) -> str:
     return b.stem if b.suffix.lower() in (".vst3", ".dll") else b.name
 
 
+def open_plugin(bundle: Path):
+    """공용 폴더에 있어도 내 폴더에서 '잘라내기'로 옮긴 것은 권한이 따라와서 오디오 서비스가 못 읽음 → 읽기만 허용."""
+    if not vst_files.readable(str(bundle)):
+        vst_files.allow([str(bundle)])
+
+
+def _same_files(a: Path, b: Path) -> bool:
+    """두 플러그인(파일 또는 묶음 폴더)의 내용이 같은지."""
+    if a.is_dir() != b.is_dir():
+        return False
+    if not a.is_dir():
+        return not _differs(a, b)
+    fa, fb = ({str(f.relative_to(r)).lower(): f for f in r.rglob("*") if f.is_file()} for r in (a, b))
+    return fa.keys() == fb.keys() and not any(_differs(fa[k], fb[k]) for k in fa)
+
+
 def place_plugin(src: Path, info: EngineInfo | None = None) -> str:
-    """오디오 서비스가 못 읽는 곳(사용자 폴더 등)의 플러그인은 설정 폴더로 복사. 엔진이 열 경로를 돌려줌."""
+    """오디오 서비스가 못 읽는 곳(사용자 폴더 등)의 플러그인은 설정 폴더로 복사. 엔진이 열 경로를 돌려줌.
+    예전에 복사한 것과 내용이 다르면 (새 버전) 번호 폴더에 따로 둠 — 엔진이 쓰는 중인 파일은 덮어쓸 수 없고 다른 블록 · 모드가 쓸 수 있음."""
     src = Path(src)
     bundle = _vst_bundle(src)
     if _service_readable(bundle):
+        open_plugin(bundle)
         return str(src)
     dest_dir = config_path(info).parent / PLUGINS_DIR
     dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / bundle.name
+    dest, k = dest_dir / bundle.name, 2
+    while dest.exists() and not _same_files(bundle, dest):
+        dest, k = dest_dir / str(k) / bundle.name, k + 1
+    dest.parent.mkdir(exist_ok=True)
     if not dest.exists():
         if bundle.is_dir():
             shutil.copytree(bundle, dest)

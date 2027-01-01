@@ -15,7 +15,7 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import engine_ctl, paths, ui_prefs
+from . import engine_ctl, paths, ui_prefs, vst_files
 
 OK, WARN, BAD, SKIP = "ok", "warn", "bad", "skip"
 QUIET = 1e-4                    # 이보다 작으면 (-80 dB) 소리가 없는 것으로
@@ -41,6 +41,7 @@ class Check:
 class Facts:
     """앱이 지금 들고 있는 것."""
     enabled: bool = True
+    vsts: list = field(default_factory=list)        # 지금 걸린 VST 이름들
     chains: list = field(default_factory=list)      # [(장치 id, 이름, 블록 수)] — id "" = 모든 장치
     stems: dict = field(default_factory=dict)       # {} = 안 씀. why · state · gpu · ms · error · late · missed · delay
     playing: bool | None = None                     # 재생 앱이 알려 준 것 (None = 모름)
@@ -250,6 +251,13 @@ def check_sound(f: Facts, devs, sound: dict) -> Check:
     through = [by[g] for g, s in sound.items() if by[g].attached and (s["engine"] or 0) > QUIET]
     around = [by[g] for g, s in sound.items() if by[g].attached and s["peak"] > QUIET and not (s["engine"] or 0) > QUIET]
     other = [by[g] for g, s in sound.items() if not by[g].attached and s["peak"] > QUIET]
+    gone = [d for d in through if sound[d.id]["engine"] > vst_files.Vanishing.LOUD and sound[d.id]["out"] < vst_files.Vanishing.GONE]
+    if gone and f.vsts:
+        return Check(t, BAD, f"{gone[0].label}: 들어온 소리가 엔진에서 사라지고 있어요 (VST: {', '.join(f.vsts[:3])}).",
+                     "'VST/DSP 바이패스'를 켜서 소리가 나면 VST 때문이에요. 인증이 끝났는지, 쓰는 파일이 그대로 있는지 편집 창에서 보세요.")
+    if gone:
+        return Check(t, WARN, f"{gone[0].label}: 들어온 소리가 엔진에서 사라지고 있어요.",
+                     "방금 재생을 시작했으면 몇 초 뒤 다시 점검하세요. 계속되면 블록을 하나씩 꺼 보세요.")
     if through:
         return Check(t, OK, f"소리가 엔진을 거쳐 나가고 있어요 · {through[0].label}")
     if around:

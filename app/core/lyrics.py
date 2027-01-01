@@ -159,6 +159,7 @@ class Store:
         by = self.offset_by(track) if old is not None and r.offset == old.offset else ""
         self._write(track.key, {"provider": r.provider, "title": r.title, "artist": r.artist, "item": r.item_id, "offset": r.offset,
                                 "offset_by": by if r.offset else "", "chosen": r.chosen, "duration": track.duration, "lines": [x.to_json() for x in r.lines], "look": self.look(track),
+                                "offset_base": self.base_offset(track) if by == "vocal" else 0.0,
                                 "checked": True, "sync_checked": same and self.sync_checked(track)})
 
     def checked(self, track: Track) -> bool:
@@ -173,7 +174,12 @@ class Store:
     def set_offset(self, track: Track, sec: float, by: str = "user"):
         d = self.read(track.key)
         if d:
-            self._write(track.key, {**d, "offset": sec, "offset_by": by, "duration": track.duration or d.get("duration", 0)})
+            base = (self.base_offset(track) if self.offset_by(track) == "vocal" else float(d.get("offset") or 0)) if by == "vocal" else 0.0
+            self._write(track.key, {**d, "offset": sec, "offset_by": by, "offset_base": base, "duration": track.duration or d.get("duration", 0)})
+
+    def base_offset(self, track: Track) -> float:
+        """보컬로 맞추기 전의 싱크 ('보컬 싱크'를 끄면 이 값으로 돌아감)."""
+        return float((self.read(track.key) or {}).get("offset_base") or 0)
 
     def offset_by(self, track: Track) -> str:
         """싱크를 누가 맞췄는지: user · auto (다른 가사와 비교) · vocal (보컬로) · "" (안 맞춤).

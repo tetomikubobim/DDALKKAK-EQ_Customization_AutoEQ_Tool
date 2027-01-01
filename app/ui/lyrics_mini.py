@@ -121,6 +121,7 @@ class MiniLyrics(QWidget):
         self.btn_bg = QPushButton("배경")
         role(self.btn_bg, "ghost")
         self.btn_bg.setToolTip("배경 진하기")
+        self.plain = False
         self.chk_art = QCheckBox("키네틱")
         self.chk_art.setToolTip("키네틱 타이포그래피로 보기 (배경은 테마 그림)")
         self.chk_art.setChecked(bool(self.opts["art"]))
@@ -157,7 +158,15 @@ class MiniLyrics(QWidget):
 
     @property
     def art(self) -> bool:
-        return self.chk_art.isChecked()
+        return self.chk_art.isChecked() and not self.plain
+
+    def set_plain(self, on: bool):
+        """노래방: 키네틱을 안 씀 (고른 것은 남겨 둠)."""
+        if on != self.plain:
+            self.plain = on
+            self.chk_art.setVisible(not on)
+            self._look()
+            self.changed.emit()
 
     def _look(self):
         self.view.panel = self.bg.value() / 100
@@ -176,7 +185,7 @@ class MiniLyrics(QWidget):
     def save(self):
         self._later.stop()
         g = self.geometry()
-        self.opts = {"rect": [g.x(), g.y(), g.width(), g.height()], "bg": self.bg.value(), "art": self.art}
+        self.opts = {"rect": [g.x(), g.y(), g.width(), g.height()], "bg": self.bg.value(), "art": self.chk_art.isChecked()}
         self._save(self.opts)
 
     # ---------- 창 ----------

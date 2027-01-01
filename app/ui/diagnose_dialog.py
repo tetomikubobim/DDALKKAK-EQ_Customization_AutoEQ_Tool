@@ -22,6 +22,7 @@ FIXES = {"install": "엔진 설치", "update": "엔진 업데이트", "repair": 
 def facts(win) -> diagnose.Facts:
     """점검에 쓸 앱 상태 (화면 스레드에서)."""
     f = diagnose.Facts(enabled=win.setup.enabled, chains=[(c.device, c.name, len(c.blocks)) for c in win.setup.chains])
+    f.vsts = win.live_vsts(win._volume_device())
     d = win.setup.stems_for(win.setup.chain_for(win._volume_device()))
     if d:
         h = win.stems.helper

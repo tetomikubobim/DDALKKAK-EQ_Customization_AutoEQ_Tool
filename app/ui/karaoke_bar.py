@@ -57,7 +57,7 @@ class PitchLine(QWidget):
         out, last = [], None
         loud = sorted(f[2] for f in fs)
         floor = max(-45.0, loud[int(len(loud) * 0.95)] - 20) if loud else 0.0
-        for t, m, d in fs:
+        for t, m, d, *_more in fs:
             if m == m and d > -50:
                 last = (t, m)
             elif d <= floor:
@@ -189,7 +189,7 @@ class KaraokeBar(QFrame):
         self._wait, self._stopped, self._wait_at = "", False, 0.0      # 점수를 보라고 멈춰 둠: next = 끝난 곡에서 · play = 막 나온 다음 곡에서
         self._after: tuple = ("", 0.0)                       # (다음으로 넘긴 곡, 때): 다음 곡이 멈춘 채로 나오면 틀어 줌
         self.btn_now = QPushButton("바로 결과")
-        self.btn_now.setToolTip("노래를 여기서 멈추고 지금까지 부른 점수를 봐요")
+        self.btn_now.setToolTip("노래를 여기서 멈추고 지금까지 부른 점수를 봐요. 부르기 전 · 그만 부른 뒤는 점수에 안 넣어요")
         self.btn_now.clicked.connect(lambda: self.finish_now())
         self.btn_score = QPushButton("점수 보기")
         self.btn_score.setToolTip("노래방을 켠 뒤로 부른 곡들의 점수")
@@ -244,6 +244,7 @@ class KaraokeBar(QFrame):
         page._run_state()
         page.pron_changed()
         page.lead_changed()
+        page.kara_changed()
         self._show()
 
     def _begin(self):
@@ -492,7 +493,7 @@ class KaraokeBar(QFrame):
         """부르다 말고 바로 결과: 노래를 멈추고 지금까지의 점수."""
         now, w = time.monotonic(), self.page.watcher
         s = w.state
-        r = self.session.result(self.session.since, now) if self._can_finish() else None
+        r = self.session.result(self.session.since, now, ends=True) if self._can_finish() else None
         if r is None or r.tier == karaoke.NONE:
             toast(self.win, "아직 부른 것이 적어서 점수를 낼 수 없어요", 3000)
             return

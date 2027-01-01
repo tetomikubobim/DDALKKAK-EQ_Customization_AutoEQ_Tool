@@ -17,7 +17,8 @@
 #include <cstdlib>
 #include <cstring>
 
-// 시험용 고장 (mode): 1 = 접근 위반, 2 = 스택 넘침, 3 = CPU 계산 설정(MXCSR)을 바꿔 놓고 안 돌려놓음, 4 = 준비(setActive)에서 터짐
+// 시험용 고장 (mode): 1 = 접근 위반, 2 = 스택 넘침, 3 = CPU 계산 설정(MXCSR)을 바꿔 놓고 안 돌려놓음, 4 = 준비(setActive)에서 터짐,
+// 5 = 필터를 뒤에서 늦게 불러오는 플러그인 흉내 (처음 소리가 들어온 뒤 0.7초 동안 무음)
 #pragma warning(disable : 4717)   // 2 는 일부러 끝없이 부름
 static int Recurse(int n)
 {
@@ -59,6 +60,7 @@ public:
 	std::atomic<uint32> refs{1};
 	float gain = 1.0f;
 	int32 mode = 0;
+	ULONGLONG first = 0;
 	int32 nin = 2, nout = 2;
 	tresult PLUGIN_API queryInterface(const TUID _iid, void** obj) override
 	{
@@ -183,12 +185,15 @@ public:
 			return kResultOk;
 		AudioBusBuffers& in = d.inputs[0];
 		AudioBusBuffers& out = d.outputs[0];
+		if (!first)
+			first = GetTickCount64();
+		const float g = mode == 5 && GetTickCount64() - first < 700 ? 0.0f : gain;
 		for (int32 c = 0; c < out.numChannels; c++)
 		{
 			const float* x = in.channelBuffers32[c % in.numChannels];
 			float* y = out.channelBuffers32[c];
 			for (int32 i = 0; i < d.numSamples; i++)
-				y[i] = x[i] * gain;
+				y[i] = x[i] * g;
 		}
 		return kResultOk;
 	}

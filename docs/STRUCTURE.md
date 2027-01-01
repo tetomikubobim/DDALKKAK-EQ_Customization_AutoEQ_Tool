@@ -23,7 +23,7 @@ release/             설치 파일과 같이 나가는 글 · 라이선스 고�
 
 | 화면 | 화면 파일 (`app/ui`) | 속 (`app/core`) |
 |---|---|---|
-| 메인 창 (장치 · 블록 · 그래프) | `processor_window.py` · `block_list.py` · `block_editors.py` · `graph_points.py` · `quick_panel.py` | `chains.py` (체인 ↔ 엔진 설정) · `apo_response.py` (그래프) · `engine_ctl.py` |
+| 메인 창 (장치 · 블록 · 그래프) | `processor_window.py` · `block_list.py` · `block_editors.py` · `graph_points.py` · `quick_panel.py` | `chains.py` (체인 ↔ 엔진 설정) · `apo_response.py` (그래프) · `engine_ctl.py` · `vst_files.py` (플러그인이 쓰는 파일을 엔진이 읽을 수 있는지) |
 | Auto EQ · 측정 불러오기 | `autoeq_window.py` · `squig_dialog.py` · `capture_dialog.py` | `fitting.py` · `fr.py` · `targets.py` · `squig.py` · `digitize.py` |
 | 개인화 보정 창 (4단계) | `main_window.py` · `tab_device.py` · `tab_calibration.py` · `tab_preference.py` · `tab_export.py` | `app/state.py` · `calibration.py` · `bandmatch.py` · `balance.py` · `export.py` · `profile.py` |
 | AI EQ | `ai_eq_dialog.py` · `ai_settings.py` | `ai_eq.py` · `llm.py` · `secret_store.py` |
